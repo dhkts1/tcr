@@ -1085,6 +1085,9 @@ pub(super) fn account_status_rows_at(
                 // both paths, like `groups`.
                 org_uuid: a.org_uuid.clone(),
                 org_name: a.org_name.clone(),
+                // Live only: the serving process asked the model selector. Absent offline
+                // and until the first probe answered.
+                access: a.access.clone(),
             }
         })
         .collect()

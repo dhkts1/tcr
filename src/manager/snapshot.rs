@@ -273,6 +273,7 @@ impl Manager {
                     plan_display_name: a.plan_display_name.clone(),
                     org_uuid: a.org_uuid.clone(),
                     org_name: a.org_name.clone(),
+                    access: a.access.clone(),
                     priority: a.priority,
                     // `Throttled` is cleared from the enum only when the account
                     // next serves a non-429 (proxy.rs), so a naturally-expired hold

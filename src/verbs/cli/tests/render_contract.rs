@@ -453,6 +453,7 @@ fn reserved_groups_snapshot() -> (StatsSnapshot, Vec<f64>) {
         plan_display_name: None,
         org_uuid: None,
         org_name: None,
+        access: None,
         priority: 0,
         status: "active".to_string(),
         disabled: false,

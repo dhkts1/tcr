@@ -1104,3 +1104,89 @@ async fn probe_transport_failure_is_visible_error() {
         "a transport failure must stay a visible error, not a soft busy"
     );
 }
+
+/// A plan prober whose access read answers `access` (or nothing) and counts its calls.
+struct CountingAccessProber {
+    access: Option<tcr_status_wire::AccountAccess>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl PlanProber for CountingAccessProber {
+    fn plan(&self, _access_token: String) -> crate::records::probe::PlanFuture {
+        Box::pin(async { crate::records::probe::Plan::default() })
+    }
+
+    fn access(&self, _access_token: String) -> crate::records::probe::AccessFuture {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let access = self.access.clone();
+        Box::pin(async move { access })
+    }
+}
+
+fn cyber_member() -> tcr_status_wire::AccountAccess {
+    tcr_status_wire::AccountAccess {
+        programs: Some(vec![tcr_status_wire::MemberProgram {
+            name: tcr_status_wire::CYBER_VERIFICATION_PROGRAM.to_string(),
+            lines: vec!["Defense Access. SOC and incident response.".to_string()],
+        }]),
+        models: vec!["claude-mythos-5-2".to_string()],
+    }
+}
+
+/// The access read runs once per account per process, lands on the snapshot the panel
+/// reads, and never reaches the config file: membership is Anthropic's to change.
+#[tokio::test]
+async fn probing_learns_access_once_shows_it_and_never_writes_it() {
+    let path = config_file("access-once", ALICE_WITHOUT_A_PLAN);
+    let manager = manager_on_file(&path, Arc::new(NoProber));
+    let calls = Arc::new(AtomicUsize::new(0));
+    manager.set_plan_prober(Arc::new(CountingAccessProber {
+        access: Some(cyber_member()),
+        calls: Arc::clone(&calls),
+    }));
+
+    manager.probe_account(0).await;
+    manager.probe_account(0).await;
+
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "an answered read is not asked again"
+    );
+    let snap = manager.snapshot(OffsetDateTime::now_utc());
+    let access = snap.accounts[0]
+        .access
+        .as_ref()
+        .expect("the snapshot carries it");
+    assert_eq!(
+        access.cyber_verification().and_then(|p| p.level()),
+        Some("Defense Access")
+    );
+    let on_disk = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        !on_disk.contains("Cyber Verification"),
+        "access is runtime only; the config must not carry it"
+    );
+}
+
+/// A read that learned nothing records nothing and is asked again on the next probe.
+#[tokio::test]
+async fn an_access_read_that_learned_nothing_is_asked_again() {
+    let path = config_file("access-retry", ALICE_WITHOUT_A_PLAN);
+    let manager = manager_on_file(&path, Arc::new(NoProber));
+    let calls = Arc::new(AtomicUsize::new(0));
+    manager.set_plan_prober(Arc::new(CountingAccessProber {
+        access: None,
+        calls: Arc::clone(&calls),
+    }));
+
+    manager.probe_account(0).await;
+    manager.probe_account(0).await;
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(
+        manager.snapshot(OffsetDateTime::now_utc()).accounts[0]
+            .access
+            .is_none()
+    );
+}

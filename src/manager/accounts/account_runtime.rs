@@ -75,6 +75,9 @@ pub struct AccountRuntime {
     /// Runtime only: a profile read answered for this row in this process, so a row
     /// with a plan and no display name is not asked again (`backfill_plan_if_unknown`).
     pub plan_display_name_asked: bool,
+    /// Runtime only: the account's programs and selectable models, read once per process by
+    /// [`Manager::probe_account`] (`learn_access_if_unknown`). `None` until a read answers.
+    pub access: Option<tcr_status_wire::AccountAccess>,
     pub switch_threshold: Option<f64>,
     pub access_token: String,
     pub refresh_token: Option<String>,
@@ -333,6 +336,7 @@ impl AccountRuntime {
             seat_tier: account.seat_tier.clone(),
             plan_display_name: account.plan_display_name.clone(),
             plan_display_name_asked: false,
+            access: None,
             switch_threshold: account.switch_threshold,
             access_token: account.access_token.clone(),
             refresh_token: account.refresh_token.clone(),
