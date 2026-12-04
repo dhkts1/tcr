@@ -12,6 +12,7 @@ fn snapshot_with_counters() -> StatsSnapshot {
             plan_display_name: None,
             org_uuid: Some("11111111-1111-1111-1111-111111111111".to_string()),
             org_name: Some("Example Org".to_string()),
+            access: None,
             priority: 0,
             status: "active".to_string(),
             disabled: false,

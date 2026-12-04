@@ -65,6 +65,7 @@ fn base(name: &str, priority: i64) -> AccountRuntime {
         seat_tier: None,
         plan_display_name: None,
         plan_display_name_asked: false,
+        access: None,
         switch_threshold: None,
         access_token: "demo-access-token".to_string(),
         refresh_token: Some("demo-refresh-token".to_string()),

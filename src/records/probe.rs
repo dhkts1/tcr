@@ -493,7 +493,19 @@ pub type PlanFuture = Pin<Box<dyn Future<Output = Plan> + Send>>;
 /// paint a red probe on a perfectly healthy account), and try again next time.
 pub trait PlanProber: Send + Sync {
     fn plan(&self, access_token: String) -> PlanFuture;
+
+    /// The account's verification programs and selectable models
+    /// ([`crate::clients::oauth::fetch_access`]), `None` when nothing was learned. Infallible
+    /// for the same reason [`Self::plan`] is. The default learns nothing, so a test prober
+    /// that only fakes a plan never reaches the network.
+    fn access(&self, _access_token: String) -> AccessFuture {
+        Box::pin(async { None })
+    }
 }
+
+/// Future returned by [`PlanProber::access`].
+pub type AccessFuture =
+    Pin<Box<dyn Future<Output = Option<tcr_status_wire::AccountAccess>> + Send>>;
 
 /// The production plan prober: [`crate::clients::oauth::fetch_profile`], the same HTTP
 /// body login already uses. Deliberately not a second client with a second set
@@ -512,6 +524,10 @@ impl PlanProber for LivePlanProber {
                 plan_display_name: profile.plan_display_name,
             }
         })
+    }
+
+    fn access(&self, access_token: String) -> AccessFuture {
+        Box::pin(async move { crate::clients::oauth::fetch_access(&access_token).await })
     }
 }
 

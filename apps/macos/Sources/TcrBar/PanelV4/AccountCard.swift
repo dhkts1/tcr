@@ -137,6 +137,19 @@ struct AccountCard<Actions: View>: View {
                     V4Pill(text: waiting, role: .warn, help: exitWaitingPillHelp)
                 }
             }
+            // What the account may use beyond its plan: the Cyber Verification Program and
+            // the Mythos models. Its own line for the reason the waiting pill has one: the
+            // header has no room for a third badge. Drawn only when there is something to
+            // say, so the fleet's ordinary cards keep their height.
+            if !accessPills.isEmpty {
+                HStack(spacing: V4.pillGap) {
+                    Spacer(minLength: 0)
+                    ForEach(accessPills, id: \.text) { pill in
+                        V4Pill(text: pill.text, role: pill.role, help: pill.help)
+                    }
+                }
+                .accessibilityElement(children: .combine)
+            }
             // One row per window in BOTH shapes, which is what the comment
             // here has claimed since #248 while the code drew them in one.
             // `if shape == .full` read as if it were the density switch it
@@ -385,6 +398,36 @@ struct AccountCard<Actions: View>: View {
         if let rotation = rotationPillText { words.append(rotation) }
         if exitWaitingPillText == nil { words.append(statePillText) }
         return words
+    }
+
+    /// The pills of the access line under the header, in draw order: `CVP · <level>` for a
+    /// member of the Cyber Verification Program, `CVP ?` when Anthropic answered without
+    /// saying (never drawn as "not a member"), and `Mythos` when the account may pick a
+    /// Mythos model. Empty, and no line drawn, when the access read has not answered or
+    /// found none of these.
+    var accessPills: [(text: String, role: V4Pill.Role, help: String)] {
+        guard let access = account.access else { return [] }
+        var pills: [(text: String, role: V4Pill.Role, help: String)] = []
+        if let cvp = access.cyberVerification {
+            pills.append((
+                text: cvp.level.map { "CVP · \($0)" } ?? "CVP",
+                role: .ok,
+                help: ([cvp.name] + cvp.lines).joined(separator: "\n")))
+        } else if access.programs == nil {
+            pills.append((
+                text: "CVP ?",
+                role: .neutral,
+                help: "Anthropic answered without listing this account's programs, the case "
+                    + "Claude Code's /access shows as \"programs can't be shown\". "
+                    + "It may or may not be in the Cyber Verification Program."))
+        }
+        let mythos = access.mythosModels
+        if !mythos.isEmpty {
+            pills.append((
+                text: "Mythos", role: .ok,
+                help: "Can pick " + mythos.joined(separator: ", ") + "."))
+        }
+        return pills
     }
 
     /// One outlined pill: the word uppercased at the pill font, its tracking

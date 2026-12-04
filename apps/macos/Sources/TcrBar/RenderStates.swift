@@ -98,6 +98,11 @@ enum RenderStates {
             ("01d-unmeasured-window-proof", .loaded(fleet(unmeasuredWindowJSON)), false, nil),
             ("01e-plan-labels", .loaded(fleet(planLabelsJSON)), false, nil),
             ("01f-duplicate-email", .loaded(fleet(duplicateEmailJSON)), false, nil),
+            // The access line under a card's header, every card kept open by
+            // ``keptOpenFixture(for:)``: a Cyber Verification Program member with
+            // Mythos, an account Anthropic would not list programs for (`CVP ?`), and
+            // one in no program, which draws no line at all.
+            ("01h-access-pills", .loaded(fleet(accessPillsJSON)), false, nil),
             // The control account is pinned to the worst row deliberately: the
             // CONTROL pill is one of the six things competing for its width,
             // and a fixture that left it off would not be the row that
@@ -788,6 +793,8 @@ enum RenderStates {
         switch sceneName {
         case "02e-mixed-thirteen-kept-open":
             return KeptOpenCards(["ok-2@example.com", "spent-2@example.com"])
+        case "01h-access-pills":
+            return KeptOpenCards(["alice@example.com", "bob@example.com", "carol@example.com"])
         // The Codex card scenes keep their accounts' cards open, so each state
         // draws as the card it is.
         case "25-codex-cards":
@@ -4812,6 +4819,31 @@ enum RenderStates {
     /// The fourth row is the point as much as the first three: an account that
     /// has never been profiled must draw no tag, not a guessed one, and a
     /// screenshot is the only place that negative is actually visible.
+    /// Scene 01h: the three answers the access read can give, in the wire shape
+    /// `tcr_status_wire::AccountAccess` serializes.
+    private static var accessPillsJSON: String {
+        let member: [String: Any] = [
+            "access": [
+                "programs": [[
+                    "name": "Cyber Verification Program",
+                    "lines": [
+                        "Defense Access. SOC and incident response, malware analysis, and validating vulnerabilities.",
+                        "Doesn't apply to Fable 5.2.",
+                    ],
+                ]],
+                "models": ["claude-opus-5-5", "claude-mythos-5-2", "claude-mythos-5-1"],
+            ]
+        ]
+        let unknown: [String: Any] = ["access": ["models": ["claude-opus-5-5"]]]
+        let none: [String: Any] = ["access": ["programs": [], "models": ["claude-opus-5-5"]]]
+        let rows = [
+            account("alice@example.com", quota: "0.12", state: "ok", plan: "Ultra", extra: member),
+            account("bob@example.com", quota: "0.31", state: "ok", plan: "Ultra", extra: unknown),
+            account("carol@example.com", quota: "0.44", state: "ok", plan: "Ultra", extra: none),
+        ]
+        return "[\(rows.joined(separator: ","))]"
+    }
+
     private static var planLabelsJSON: String {
         let rows = [
             account(

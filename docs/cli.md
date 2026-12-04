@@ -1669,6 +1669,24 @@ the background quota probe fetches the profile once for any account that has no 
 records it, and writes it to the config. So a fresh checkout shows `null` until each account's first
 probe, not forever.
 
+### The `access` key on `--json`: verification programs and Mythos
+
+A live row carries `access` once the serving process has asked Anthropic's model selector what the
+account may use. It's the same request Claude Code's `/access` command makes. The background probe
+asks once per account per process and does not write the answer to the config, because Anthropic
+grants and revokes program membership on its side, so a restart re-reads it.
+
+| key | shape | what it is |
+|---|---|---|
+| `access.programs` | array or `null` | the verification programs the account is in, each `{name, lines}`, e.g. `Cyber Verification Program` with the line `Defense Access. SOC and incident response, …`. `[]` means none. `null` means Anthropic answered without saying, which is NOT the same as none |
+| `access.models` | array of strings | the model ids the account may pick, Mythos ones (`claude-mythos-5-2`) included when it has them |
+
+The key is absent offline, on Codex rows and until the account's first probe answers.
+
+```
+tcr status --json | jq -r '.[] | "\(.name)\t\(.access.programs // "unknown" | if type == "array" then (map(.name) | join(",")) else . end)\t\([.access.models[]? | select(startswith("claude-mythos"))] | join(","))"'
+```
+
 ### Codex rows on `--json`
 
 The output stays a bare array of rows. A Codex account's row carries `"provider": "codex"`; an

@@ -80,6 +80,7 @@ fn snap_gate(name: &str, gate: GateReason, free_at: Option<OffsetDateTime>) -> A
         plan_display_name: None,
         org_uuid: None,
         org_name: None,
+        access: None,
         priority: 0,
         status: "active".to_string(),
         disabled: matches!(gate, GateReason::Disabled),

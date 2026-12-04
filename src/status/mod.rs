@@ -624,6 +624,10 @@ pub struct AccountStatus {
     pub org_uuid: Option<String>,
     #[serde(default)]
     pub org_name: Option<String>,
+    /// See [`AccountSnapshot::access`]. Skipped when `None`, so an older client reads
+    /// nothing new; a newer client of an older server reads `None`, "not asked".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<tcr_status_wire::AccountAccess>,
     /// Proxy-computed usage and cost — see [`AccountSnapshot::usage`].
     ///
     /// Both skew directions degrade HONESTLY, which is exactly what
@@ -883,6 +887,7 @@ impl StatusPayload {
                 plan_display_name: a.plan_display_name.clone(),
                 org_uuid: a.org_uuid.clone(),
                 org_name: a.org_name.clone(),
+                access: a.access.clone(),
                 usage: a.usage.clone(),
                 quota_windows: a.codex.quota_windows.clone(),
                 five_hour_window_minutes: a.codex.five_hour_window_minutes,
@@ -1004,6 +1009,7 @@ impl StatusPayload {
                     plan_display_name: a.plan_display_name,
                     org_uuid: a.org_uuid,
                     org_name: a.org_name,
+                    access: a.access,
                     priority: a.priority,
                     status: a.status,
                     disabled: a.disabled,

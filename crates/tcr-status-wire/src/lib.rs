@@ -1002,6 +1002,72 @@ pub struct AccountStatusRow {
     pub org_uuid: Option<String>,
     #[serde(default)]
     pub org_name: Option<String>,
+    /// The verification programs this account is in and the models it may pick, as
+    /// Claude Code's `/access` reads them. `None` until the serving process has asked,
+    /// on an older server, and on a Codex row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<AccountAccess>,
+}
+
+/// What Anthropic's model selector says one account has access to: its verification
+/// programs (the Cyber Verification Program, for one) and the models it may pick.
+///
+/// Read from `GET /api/model_selector/cc?programs=1`, the request Claude Code's `/access`
+/// makes. Measured 2026-12-04 across 18 accounts: the `member_programs` key is sent only
+/// when the request carries `anthropic-client-platform: claude_code_cli`, and two accounts
+/// got a 200 without the key on every try, which Claude Code shows as "programs can't be
+/// shown in this session". That case is [`Self::programs`] `None`, never an empty list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountAccess {
+    /// The programs the account is in. `Some(vec![])` is "none"; `None` is "Anthropic
+    /// would not say", which must never render as "none".
+    #[serde(default)]
+    pub programs: Option<Vec<MemberProgram>>,
+    /// Model ids the account's model selector offers (`claude-mythos-5-2`, ...).
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
+impl AccountAccess {
+    /// The Cyber Verification Program entry, when the account is in it.
+    pub fn cyber_verification(&self) -> Option<&MemberProgram> {
+        self.programs
+            .as_deref()?
+            .iter()
+            .find(|p| p.name == CYBER_VERIFICATION_PROGRAM)
+    }
+
+    /// The Mythos models the account may pick, in the selector's order.
+    pub fn mythos_models(&self) -> impl Iterator<Item = &str> {
+        self.models
+            .iter()
+            .map(String::as_str)
+            .filter(|m| m.starts_with("claude-mythos"))
+    }
+}
+
+/// [`MemberProgram::name`] of the Cyber Verification Program, as the endpoint sends it.
+pub const CYBER_VERIFICATION_PROGRAM: &str = "Cyber Verification Program";
+
+/// One program an account is in: its name and the lines Claude Code prints under it
+/// ("Defense Access. SOC and incident response, ...", "Doesn't apply to Fable 5.2.").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberProgram {
+    pub name: String,
+    #[serde(default)]
+    pub lines: Vec<String>,
+}
+
+impl MemberProgram {
+    /// The access level, the first sentence of the first line ("Defense Access"), or
+    /// `None` when there is no line or it has no sentence before its first period.
+    pub fn level(&self) -> Option<&str> {
+        let first = self.lines.first()?;
+        let (level, _) = first.split_once('.')?;
+        let level = level.trim();
+        (!level.is_empty()).then_some(level)
+    }
 }
 
 /// The customer-facing plan label for one account: the provider's own plan name

@@ -307,6 +307,7 @@ impl Manager {
         };
 
         self.backfill_plan_if_unknown(idx).await;
+        self.learn_access_if_unknown(idx).await;
 
         if !self.is_still_bound(idx, &identity) {
             return false;
@@ -391,6 +392,57 @@ impl Manager {
             access_token,
             account_id,
         })
+    }
+
+    /// Learn account `idx`'s verification programs and selectable models ONCE per process,
+    /// with the token the probe loop already holds, and keep them on the runtime row only.
+    ///
+    /// Not persisted: program membership is granted and revoked on Anthropic's side, so a
+    /// restart asking again is the refresh. Like [`Self::backfill_plan_if_unknown`], a read
+    /// that learns nothing writes nothing and fails nothing, and is asked again on the next
+    /// probe; one that answers is never asked again in this process, so the steady state is
+    /// zero extra requests.
+    async fn learn_access_if_unknown(&self, idx: usize) {
+        match self.provider(idx) {
+            Some(crate::base::provider::Provider::Anthropic) => {}
+            Some(crate::base::provider::Provider::Codex) | None => return,
+        }
+        let (name, token) = {
+            let accounts = self.accounts.read().unwrap_or_else(PoisonError::into_inner);
+            let Some(account) = accounts.get(idx) else {
+                return;
+            };
+            if account.access.is_some() || account.access_token.is_empty() {
+                return;
+            }
+            (account.name.clone(), account.access_token.clone())
+        };
+        let prober = {
+            let guard = self
+                .plan_prober
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        };
+        let Some(access) = prober.access(token).await else {
+            return;
+        };
+        // Re-resolve under the write lock and match on NAME, for the reason
+        // `backfill_plan_if_unknown` gives: the await released every lock.
+        let mut accounts = self
+            .accounts
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(account) = accounts.get_mut(idx).filter(|a| a.name == name) else {
+            return;
+        };
+        tracing::info!(
+            account = %account.name,
+            programs = ?access.programs.as_ref().map(|p| p.iter().map(|p| p.name.as_str()).collect::<Vec<_>>()),
+            mythos = access.mythos_models().next().is_some(),
+            "learned this account's programs from the model selector"
+        );
+        account.access = Some(access);
     }
 
     /// Learn account `idx`'s plan ONCE, from the profile endpoint, using the

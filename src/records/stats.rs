@@ -252,6 +252,9 @@ pub struct AccountSnapshot {
     /// takes that name alone.
     pub org_uuid: Option<String>,
     pub org_name: Option<String>,
+    /// The account's verification programs and selectable models, carried from
+    /// [`crate::manager::AccountRuntime::access`]; `None` until the serving process asked.
+    pub access: Option<tcr_status_wire::AccountAccess>,
     pub priority: i64,
     pub status: String,
     pub disabled: bool,
@@ -767,6 +770,7 @@ mod tests {
             plan_display_name: None,
             org_uuid: None,
             org_name: None,
+            access: None,
             priority: 0,
             status: "error".to_string(),
             disabled: false,

@@ -2056,6 +2056,11 @@ public struct Account: Decodable, Equatable, Identifiable, Sendable {
     public let orgUuid: String?
     public let orgName: String?
 
+    /// The verification programs this account is in and the models it may pick, read by the
+    /// serving process from Anthropic's model selector (`tcr_status_wire::AccountAccess`).
+    /// `nil` until that read answered, offline, and from an older server.
+    public let access: AccountAccess?
+
     /// The SERVER's own reason this account is out of rotation, decoded from
     /// the wire's `gate` — see ``GateReason``. Optional for the same
     /// forward-compat reason every field above it is: a server built before the
@@ -2190,6 +2195,7 @@ public struct Account: Decodable, Equatable, Identifiable, Sendable {
         seatTier: String? = nil,
         orgUuid: String? = nil,
         orgName: String? = nil,
+        access: AccountAccess? = nil,
         gate: GateReason? = nil,
         freeAtMs: Int64? = nil,
         provider: Provider = .anthropic,
@@ -2248,6 +2254,7 @@ public struct Account: Decodable, Equatable, Identifiable, Sendable {
         self.seatTier = seatTier
         self.orgUuid = orgUuid
         self.orgName = orgName
+        self.access = access
         self.gate = gate
         self.freeAtMs = freeAtMs
         self.provider = provider
@@ -2274,7 +2281,7 @@ public struct Account: Decodable, Equatable, Identifiable, Sendable {
         case requests, inputTokens, outputTokens, cacheReadTokens, cacheHitRatio, usage
         case probeStatus, probeError, lastStreamError, streamErrorCount, source, serverSha, serverDirty
         case groups, reservedGroups, parkedGroups, controlAllowedGroups, groupColors
-        case plan, organizationType, rateLimitTier, seatTier, orgUuid, orgName, gate, freeAtMs
+        case plan, organizationType, rateLimitTier, seatTier, orgUuid, orgName, access, gate, freeAtMs
         case provider, quotaWindows, fiveHourWindowMinutes, sevenDayWindowMinutes
         case limitReachedType, spendControlReached, credits, loginError, codexHome, tokenSyncPending
         case resetCredits, bankedResets, autoReset
@@ -2337,6 +2344,7 @@ public struct Account: Decodable, Equatable, Identifiable, Sendable {
         seatTier = try c.decodeIfPresent(String.self, forKey: .seatTier)
         orgUuid = try c.decodeIfPresent(String.self, forKey: .orgUuid)
         orgName = try c.decodeIfPresent(String.self, forKey: .orgName)
+        access = try c.decodeIfPresent(AccountAccess.self, forKey: .access)
         gate = try c.decodeIfPresent(GateReason.self, forKey: .gate)
         freeAtMs = try c.decodeIfPresent(Int64.self, forKey: .freeAtMs)
         quotaWindows = try QuotaWindowKind.decoding(
