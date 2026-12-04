@@ -12,13 +12,13 @@ use tcr_status_wire::{AccountAccess, MemberProgram};
 use super::OAUTH_USAGE_BETA;
 
 /// Model-selector endpoint, asked with `programs=1` so it lists the account's programs.
-pub const ACCESS_URL: &str = "https://api.anthropic.com/api/model_selector/cc?programs=1";
+const ACCESS_URL: &str = "https://api.anthropic.com/api/model_selector/cc?programs=1";
 
 /// The `anthropic-client-platform` Claude Code's CLI sends. Without it the endpoint
 /// answers 200 and leaves `member_programs` out for every account (measured 2026-12-04).
 const CLIENT_PLATFORM: &str = "claude_code_cli";
 
-/// Fetch `access_token`'s programs and models from [`ACCESS_URL`].
+/// Fetch `access_token`'s programs and models from the model selector (`ACCESS_URL`).
 ///
 /// `None` when the request did not complete, came back non-2xx or did not parse: the
 /// caller learns nothing and may ask again. A 200 without `member_programs` is
