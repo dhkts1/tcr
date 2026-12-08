@@ -8580,7 +8580,9 @@ const SWITCH_WARNING_RETRY_AFTER_SECS: i64 = 3;
 /// that moves ([`Manager::first_switch_warning`] answers no the second time, and
 /// [`Manager::switch_warned`] releases it even if the account crept back meanwhile).
 ///
-/// `None`, and the request moves silently as it did before, in three cases:
+/// `None`, and the request moves silently as it did before, in four cases:
+/// - the request asked for a strict group the held account is not in
+///   ([`Manager::bound_outside_strict_group`]): nothing is out, so there is nothing to report;
 /// - this session was already told about this account;
 /// - there is no session key to remember the warning by, so warning would warn the retry too,
 ///   forever;
@@ -8603,6 +8605,11 @@ fn switch_warning(
     if is_fable
         && manager.bound_account_holds(bound_idx, now, false, group, manager.warm_window(Some(key)))
     {
+        return None;
+    }
+    // The account is fine; the request asked for a strict group it is not in. Nothing is "out"
+    // to report, and the move is the group the operator chose for this session.
+    if manager.bound_outside_strict_group(bound_idx, group) {
         return None;
     }
     if !manager.first_switch_warning(key, bound_idx, crate::now_ms()) {

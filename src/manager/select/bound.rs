@@ -21,6 +21,13 @@ impl Manager {
     /// or out of this model class's weekly bucket. None of those clears soon, and the client
     /// recovers from the one rejection a sibling gives (see the `sessions::bound_tokens` module
     /// doc). An index that names no account is a no too: there is nothing to hold the request to.
+    ///
+    /// No, too, when the request asked for a STRICT group the account is not in
+    /// ([`Self::bound_outside_strict_group`]). A hold benches every other account, and
+    /// [`Self::select_bound`] never serves from outside a strict group, so holding there left no
+    /// account at all: every turn was a 429 naming a hold that never ended. Seen 2026-12-07, a
+    /// session moved into a one-account strict group with history made on an ungrouped seat,
+    /// refused 3-7 times a minute while the group's own account sat idle.
     pub fn bound_account_holds(
         &self,
         idx: usize,
@@ -29,6 +36,9 @@ impl Manager {
         group: Option<&str>,
         warm: WarmWindow,
     ) -> bool {
+        if self.bound_outside_strict_group(idx, group) {
+            return false;
+        }
         let now_ms = odt_to_ms(now);
         let reserved = self.reserved_groups();
         let parked = self.parked_groups();
@@ -50,6 +60,20 @@ impl Manager {
                     is_fable,
                 )
         })
+    }
+
+    /// Whether `group` is a strict group (`Self::is_group_strict`) that the account at `idx` is
+    /// not a member of: the one place a held conversation can never be served, so it must not be
+    /// held there. `false` with no group, a group that spills, or an index naming no account.
+    pub fn bound_outside_strict_group(&self, idx: usize, group: Option<&str>) -> bool {
+        let Some(group) = group.filter(|g| self.is_group_strict(g)) else {
+            return false;
+        };
+        self.accounts
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(idx)
+            .is_some_and(|account| !account.groups.iter().any(|carried| carried == group))
     }
 
     /// Serve a held request on the account its history is bound to, over the soft threshold if

@@ -1314,3 +1314,67 @@ async fn a_bound_request_on_a_long_hold_answers_429_with_that_holds_retry_after(
     assert_eq!(status, StatusCode::OK);
     assert_eq!(seen.lock().expect("recorder")[1], pinned_auth);
 }
+
+/// Reported 2026-12-07: a session moved into a one-account STRICT group, carrying history
+/// made on an account outside it, got a 429 on every turn ("held on the account that produced
+/// it, which is briefly unavailable") while the group's own account sat idle. The hold benched
+/// every account but the bound one, and a strict group never serves from outside itself, so
+/// nothing could answer. Outside the asked-for strict group the history is not held: the turn
+/// goes to the group's member, first time, with no warning, since no account is out.
+#[tokio::test]
+async fn a_hold_outside_a_strict_group_releases_the_conversation() {
+    use tower::ServiceExt as _;
+    let (upstream, hits, seen) = spawn_bound_upstream().await;
+    let mut config = two_accounts_over(&upstream, &[false, false]);
+    config.accounts[1].groups = Some(vec!["safe".to_string()]);
+    let manager = Manager::with_live_refresher(config, None);
+    assert!(
+        manager.is_group_strict("safe"),
+        "precondition: the group is strict"
+    );
+    manager.record_bound_tokens(
+        &[(BoundTokenKind::ThinkingSignature, "sig_fake_1".to_string())],
+        0,
+        crate::now_ms(),
+    );
+    assert!(
+        manager.bound_account_holds(
+            0,
+            OffsetDateTime::now_utc(),
+            false,
+            None,
+            manager.warm_window(None)
+        ),
+        "control: with no group asked for, the bound account holds the conversation"
+    );
+
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/messages")
+        .header("content-type", "application/json")
+        .header(GROUP_HEADER_NAME, "safe")
+        .body(Body::from(thinking_turn_body("sess-safe", &["sig_fake_1"])))
+        .expect("build request");
+    req.extensions_mut().insert(ClientAddr(loopback_peer()));
+    req.extensions_mut().insert(SessionKey(1));
+    let response = app(Arc::clone(&manager))
+        .oneshot(req)
+        .await
+        .expect("router response");
+    let status = response.status();
+    let body = to_bytes(response.into_body(), MAX_BODY_BYTES)
+        .await
+        .expect("read body");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the group's own account serves the turn: {}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        seen.lock().expect("recorder")[0],
+        "Bearer at-bbbbbbbbbbbb",
+        "served by the strict group's member, not the account outside it"
+    );
+}

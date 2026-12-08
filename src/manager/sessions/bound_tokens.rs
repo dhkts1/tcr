@@ -1455,9 +1455,9 @@ mod tests {
     }
 
     /// `select_bound` serves the held account only where this request may go. Its strict-group
-    /// check is the only thing keeping a group-scoped request inside its group on this path,
-    /// because `bound_account_holds` passes an account outside a strict group (found in review,
-    /// 2026-09-24).
+    /// check and `bound_account_holds`'s must agree: when only the serve side had it (found in
+    /// review 2026-09-24, live 2026-12-07), a hold outside a strict group benched every member
+    /// and nothing could serve (`a_hold_outside_a_strict_group_releases_the_conversation`).
     #[test]
     fn select_bound_serves_the_held_account_only_where_this_request_may_go() {
         let mut member = account("a@example.com", "uuid-a");
