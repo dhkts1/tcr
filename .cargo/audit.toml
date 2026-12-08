@@ -1,0 +1,15 @@
+# cargo-audit's configuration, read by the `audit` job in `.github/workflows/ci.yml`.
+#
+# Every ignore names the one locked copy it covers and why that copy cannot reach the bug. Remove
+# an ignore once `rg -n -A1 'name = "<crate>"' Cargo.lock` shows no unpatched version.
+
+[advisories]
+ignore = [
+    # curve25519-dalek 4.1.3: a scalar-multiplication bug in the AVX-512 backend. AVX-512 is an
+    # x86 instruction set. The one locked 4.x copy comes from `tailscale =0.6.1` (via
+    # `crypto_box 0.9.1`), which is optional, compiled only on Apple silicon (aarch64), and
+    # behind the `tailnet-node` feature that no release build turns on. So the vulnerable backend
+    # is never compiled. Every other path uses 5.1.0, which is patched. Drops out with the move
+    # to tailscale 0.7, whose API changed (see the pin's comment in Cargo.toml).
+    "RUSTSEC-2026-0620",
+]
