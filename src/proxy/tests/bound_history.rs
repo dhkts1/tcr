@@ -1343,7 +1343,7 @@ async fn a_hold_outside_a_strict_group_releases_the_conversation() {
             OffsetDateTime::now_utc(),
             false,
             None,
-            WarmWindow::DEFAULT
+            manager.warm_window(None)
         ),
         "control: with no group asked for, the bound account holds the conversation"
     );
