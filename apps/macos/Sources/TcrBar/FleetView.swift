@@ -119,6 +119,10 @@ struct FleetView: View {
     /// the disagreement `PeersSnapshot`'s own header exists to prevent.
     @StateObject private var peers = PeerController()
     @StateObject private var resets = CodexResetController()
+    /// The Disk tab's scanner owner: inert until the tab is selected with the panel on screen.
+    @StateObject private var disk = DiskController()
+    /// Which of Disk and Peers the strip shows (Settings), the shell's one instance.
+    @ObservedObject private var panelTabs: PanelTabsPreference
 
     /// Surfaced in place rather than swallowed: a button that silently does
     /// nothing is worse than one that says why.
@@ -368,6 +372,7 @@ struct FleetView: View {
         runOpenPanel: @escaping (NSOpenPanel) -> URL? = { _ in nil },
         onFindingTurnedOn: @escaping () -> Void = {},
         initialTab: PanelTab = .accounts,
+        panelTabs: PanelTabsPreference? = nil,
         // Found in review (2026-09-12): `snapshotMode` never reads
         // real session files (comment above, `body`'s `.onAppear`), so every
         // render-states Sessions/Tools fixture used to join to NOTHING and
@@ -462,6 +467,7 @@ struct FleetView: View {
         self.runOpenPanel = runOpenPanel
         self.onFindingTurnedOn = onFindingTurnedOn
         self._selectedTab = State(initialValue: initialTab)
+        self.panelTabs = panelTabs ?? PanelTabsPreference()
         self._sessionFiles = State(initialValue: initialSessionFiles)
         self._machine = State(initialValue: initialMachineStats)
         self._runningProcesses = State(initialValue: initialRunningProcesses)
@@ -789,12 +795,21 @@ struct FleetView: View {
     /// operator's standing choice (and a persisted preference), and a fleet
     /// coming back should return them to the tab they were on, not to
     /// whatever an outage picked for them.
-    private var v4Tabs: [PanelTab] { hasFleet ? PanelTab.allCases : [.accounts] }
+    ///
+    /// Disk and Peers show as Settings says (``PanelTabsPreference``). The
+    /// render harness keeps the four tabs its existing scenes were drawn with;
+    /// the Disk scenes compose their own strip.
+    private var v4Tabs: [PanelTab] {
+        guard hasFleet else { return [.accounts] }
+        if snapshotMode { return PanelTab.allCases.filter { $0 != .disk } }
+        let shown = Set(panelTabs.shown(from: PanelTab.allCases.map(\.rawValue)))
+        return PanelTab.allCases.filter { shown.contains($0.rawValue) }
+    }
 
     /// The tab whose body, summary, footer text and actions are actually
     /// drawn. Reading ``selectedTab`` directly is the bug: it can name a tab
-    /// the strip is not offering.
-    private var visibleTab: PanelTab { hasFleet ? selectedTab : .accounts }
+    /// the strip is not offering, which a tab hidden in Settings now also is.
+    private var visibleTab: PanelTab { v4Tabs.contains(selectedTab) ? selectedTab : .accounts }
 
     /// A badge per tab, from the same counts on EVERY tab — including the one
     /// being looked at, which the pre-v4 strip dropped: it drew zero badge
@@ -862,8 +877,9 @@ struct FleetView: View {
                 }
             // No summary line: a summary of nothing is a fabricated
             // measurement, which is the same refusal the two tabs above make
-            // when the server predates the sessions wire.
-            case .peers:
+            // when the server predates the sessions wire. Disk's headline is
+            // inside its own tab, beside the figures it sums.
+            case .peers, .disk:
                 EmptyView()
             }
         }
@@ -971,6 +987,10 @@ struct FleetView: View {
                     // card cannot start a second kind of update check.
                     onCheckForUpdates: { updater.checkForUpdates() },
                     onFindingTurnedOn: onFindingTurnedOn)
+            case .disk:
+                // Drawn hidden under the selected tab like Peers, so it starts
+                // its scanner on being selected, not on appearing.
+                DiskTabV4(controller: disk, snapshotMode: snapshotMode, isActive: visibleTab == .disk)
             }
         default:
             // Every not-a-fleet state keeps the banner it already had: those
@@ -1292,11 +1312,13 @@ struct FleetView: View {
             }
             return "request bodies only · nothing logged"
         case .peers: return "peer mesh · nothing built yet"
+        case .disk: return DiskTab.footerLeading(roots: disk.roots.roots.count, progress: disk.progress)
         }
     }
 
     private func v4FooterTrailing(_ tab: PanelTab) -> String? {
         if tab == .sessions { return "sparkline: req/min, 30m" }
+        if tab == .disk { return DiskTab.footerTrailing(disk.progress) }
         guard case .loaded(let fleet) = poller.state, let sha = fleet.serverSha else { return nil }
         // With a Codex account the Tools footer's provenance sentence says
         // "request and response bodies · nothing logged", 268.8 pt, and beside
@@ -1730,6 +1752,8 @@ struct FleetView: View {
                     snapshotMode: snapshotMode, onOpenSettings: onSettings,
                     onCheckForUpdates: { updater.checkForUpdates() },
                     onFindingTurnedOn: onFindingTurnedOn)
+            case .disk:
+                DiskTabV4(controller: disk, snapshotMode: snapshotMode)
             }
         }
     }
@@ -1775,7 +1799,7 @@ struct FleetView: View {
         // No badge until there is something countable to badge, and a peer
         // count is not it: a pinned peer that is asleep is the normal state,
         // so a "2" here would read as activity when it means membership.
-        case .peers: return nil
+        case .peers, .disk: return nil
         }
     }
 
@@ -4636,7 +4660,7 @@ struct FleetView: View {
 /// ``DefaultTabPreference/validTabs``, which `DefaultTabPreferenceTests` and
 /// `PeersPanelWiringTests` both pin.
 enum PanelTab: String, Equatable, CaseIterable {
-    case accounts, sessions, tools, peers
+    case accounts, sessions, tools, disk, peers
 
     var title: String {
         switch self {
@@ -4653,6 +4677,7 @@ enum PanelTab: String, Equatable, CaseIterable {
         case .accounts: return "Accts"
         case .sessions: return "Sessions"
         case .tools: return "Tools"
+        case .disk: return "Disk"
         case .peers: return "Peers"
         }
     }
@@ -4662,6 +4687,7 @@ enum PanelTab: String, Equatable, CaseIterable {
         case .accounts: return "gauge"
         case .sessions: return "person.2"
         case .tools: return "terminal"
+        case .disk: return "internaldrive"
         case .peers: return "network"
         }
     }

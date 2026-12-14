@@ -53,8 +53,29 @@ final class DiskScanMeasurementTests: XCTestCase {
         let rssBefore = Self.maxRSS()
         let scanner = DiskScanner(roots: roots, cache: cache) { _, _ in }
         var progress = DiskScanProgress()
+        let passStart = Date().addingTimeInterval(-1)
         let pass = Self.cost { progress = scanner.tick(budget: budget) }
+        // What this pass re-sized, so an unchanged pass can be told from a busy Mac.
+        for item in scanner.items() where (item.scannedAt ?? .distantPast) >= passStart {
+            print(
+                "DISK-MEASURE resized kind=\(item.ref.kind.rawValue) other=\(roots.isRest(item.ref))"
+                    + " method=\(item.method?.rawValue ?? "none")"
+                    + " name=\(item.ref.kind == .caches ? item.ref.name : "<redacted>")")
+        }
         let open = Self.cost { _ = DiskScanner(roots: roots, cache: cache) { _, _ in }.items() }
+        // Straight after: what a pass costs when next to nothing moved, and the
+        // signal check alone (a pass with no time to size anything).
+        let againStart = Date().addingTimeInterval(-1)
+        let again = Self.cost { _ = DiskScanner(roots: roots, cache: cache) { _, _ in }.tick(budget: budget) }
+        let againSized = DiskScanner(roots: roots, cache: cache) { _, _ in }.items()
+            .filter { ($0.scannedAt ?? .distantPast) >= againStart }.count
+        let signals = Self.cost { _ = DiskScanner(roots: roots, cache: cache) { _, _ in }.tick(budget: 0) }
+        let listing = Self.cost { _ = roots.list() }
+        let decode = Self.cost { _ = cache.load() }
+        print("DISK-MEASURE real listing_cpu=\(listing.cpu)s decode_cpu=\(decode.cpu)s")
+        print(
+            "DISK-MEASURE real again_wall=\(again.wall)s again_cpu=\(again.cpu)s again_resized=\(againSized)"
+                + " signals_only_wall=\(signals.wall)s signals_only_cpu=\(signals.cpu)s")
         let items = scanner.items()
         let methods = Dictionary(grouping: items.compactMap(\.method), by: { $0 }).mapValues(\.count)
         let kinds = Dictionary(grouping: items, by: { $0.ref.kind.rawValue }).mapValues(\.count)
@@ -94,11 +115,17 @@ final class DiskScanMeasurementTests: XCTestCase {
         scanner.open()
         sleep(8)
         scanner.close()
-        _ = scanner.items()  // waits for the close on the scanner's queue
+        // The kernel call in flight at the close runs to its end; reported on
+        // its own, then the closed tab is measured from there.
+        let tail = Self.cost {
+            scanner.waitUntilStopped()
+            _ = scanner.items()  // waits for the close on the scanner's queue
+        }
         let threadsAfter = Self.threadCount()
         let closed = Self.cost { sleep(seconds) }
         print(
-            "DISK-MEASURE idle seconds=\(seconds) baseline_cpu=\(baseline.cpu)s closed_cpu=\(closed.cpu)s"
+            "DISK-MEASURE idle seconds=\(seconds) baseline_cpu=\(baseline.cpu)s close_tail_wall=\(tail.wall)s"
+                + " close_tail_cpu=\(tail.cpu)s closed_cpu=\(closed.cpu)s"
                 + " threads_before=\(threadsBefore) threads_after_close=\(threadsAfter)")
         XCTAssertLessThan(closed.cpu, baseline.cpu + 0.05, "the closed tab cost CPU")
     }

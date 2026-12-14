@@ -488,6 +488,8 @@ enum RenderSettings {
                 defaults: UserDefaults(suiteName: "tcrbar.render-settings")!),
             defaultTabPreference: DefaultTabPreference(),
             panelDensityPreference: PanelDensityPreference(),
+            panelTabsPreference: PanelTabsPreference(
+                defaults: UserDefaults(suiteName: "tcr.render-settings") ?? .standard),
             groupController: GroupController(),
             updater: Updater(startingUpdater: false),
             claudeRoute: ClaudeRouteController(pinned: .status(ClaudeRouteStatus(route: .shell))),

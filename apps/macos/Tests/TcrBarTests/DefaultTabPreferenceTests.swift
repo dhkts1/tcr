@@ -31,7 +31,7 @@ final class DefaultTabPreferenceTests: XCTestCase {
     /// on the other is exactly what this test exists to catch.
     func testValidTabsMatchPanelTabsCases() {
         XCTAssertEqual(
-            DefaultTabPreference.validTabs, ["accounts", "sessions", "tools", "peers"])
+            DefaultTabPreference.validTabs, ["accounts", "sessions", "tools", "disk", "peers"])
     }
 
     /// `peers` is a real tab now, so the preference must accept it rather than

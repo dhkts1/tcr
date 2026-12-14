@@ -165,7 +165,7 @@ extension PanelTab {
     var listFillsPanel: Bool {
         switch self {
         case .sessions, .tools: return true
-        case .accounts, .peers: return false
+        case .accounts, .peers, .disk: return false
         }
     }
 }

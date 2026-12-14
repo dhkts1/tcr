@@ -1,0 +1,120 @@
+import XCTest
+
+@testable import TcrBarCore
+
+/// The Disk tab's rules as values: the order moves once, the texts fit their
+/// fixed columns, the footer states only what was measured, and a hidden tab
+/// runs nothing.
+final class DiskTabTests: XCTestCase {
+    private func item(_ name: String, size: Int64?, touched: TimeInterval) -> DiskItem {
+        var item = DiskItem(
+            ref: .init(path: "/Users/alice/worktrees/" + name, kind: .worktrees, name: name),
+            touched: Date(timeIntervalSince1970: touched))
+        item.size = size
+        return item
+    }
+
+    private func progress(stale: Int) -> DiskScanProgress {
+        var progress = DiskScanProgress()
+        progress.stale = stale
+        return progress
+    }
+
+    /// By last touched while sizes arrive, by size once every row has one,
+    /// and after that nothing moves: a new size stays in place, a new row
+    /// goes to the end, a gone row leaves.
+    func testTheListIsByTouchedUntilEverySizeIsInThenBySizeOnceAndNeverAgain() {
+        var order = DiskTabOrder()
+        var rows = [
+            item("old-big", size: 50, touched: 100), item("new-small", size: nil, touched: 300),
+            item("mid", size: 20, touched: 200),
+        ]
+        order.update(rows, progress: progress(stale: 1))
+        XCTAssertEqual(order.ids.map { ($0 as NSString).lastPathComponent }, ["new-small", "mid", "old-big"])
+        XCTAssertFalse(order.bySize)
+
+        rows[1].size = 5
+        order.update(rows, progress: progress(stale: 0))
+        XCTAssertEqual(order.ids.map { ($0 as NSString).lastPathComponent }, ["old-big", "mid", "new-small"])
+        XCTAssertTrue(order.bySize)
+
+        rows[1].size = 900
+        rows.append(item("brand-new", size: 1_000, touched: 400))
+        rows.removeAll { $0.ref.name == "mid" }
+        order.update(rows, progress: progress(stale: 0))
+        XCTAssertEqual(
+            order.ids.map { ($0 as NSString).lastPathComponent }, ["old-big", "new-small", "brand-new"],
+            "the open list re-sorted after its one sort")
+    }
+
+    /// The columns are sized from "999.9 GB" and "11mo"; no text may be wider.
+    func testSizeAndAgeTextsStayWithinTheirWorstCases() {
+        XCTAssertEqual(DiskTab.sizeText(999_949_999_999), "999.9 GB")
+        XCTAssertEqual(DiskTab.sizeText(48_600_000_000), "48.6 GB")
+        XCTAssertEqual(DiskTab.sizeText(812_000_000), "812 MB")
+        XCTAssertEqual(DiskTab.shortSizeText(891_200_000_000), "891 GB")
+        XCTAssertEqual(DiskTab.shortSizeText(44_200_000_000), "44.2 GB")
+        let now = Date(timeIntervalSince1970: 1_000_000_000)
+        let ages: [(TimeInterval, String)] = [
+            (120, "2m"), (3_600, "1h"), (23 * 86_400, "23d"), (42 * 86_400, "6w"), (330 * 86_400, "11mo"),
+        ]
+        for (ago, text) in ages {
+            XCTAssertEqual(DiskTab.ageText(since: now.addingTimeInterval(-ago), now: now), text)
+        }
+        for days in stride(from: 0, through: 3_000, by: 1) {
+            let text = DiskTab.ageText(since: now.addingTimeInterval(-Double(days) * 86_400), now: now)
+            XCTAssertLessThanOrEqual(text.count, 4, "\(text) is wider than 11mo")
+        }
+    }
+
+    /// The footer says "live" only while the stream is held and gives a time
+    /// only once one was measured.
+    func testTheFooterStatesOnlyWhatWasMeasured() {
+        var progress = DiskScanProgress()
+        XCTAssertEqual(DiskTab.footerLeading(roots: 8, progress: progress), "8 roots")
+        XCTAssertNil(DiskTab.footerTrailing(progress))
+        progress.live = true
+        progress.stale = 12
+        XCTAssertEqual(DiskTab.footerLeading(roots: 8, progress: progress), "watching 8 roots · live")
+        XCTAssertEqual(DiskTab.footerTrailing(progress), "12 to size")
+        progress.sizedThisPass = 375
+        progress.passSeconds = 6.54
+        XCTAssertEqual(DiskTab.footerTrailing(progress), "sized 375 in 6.5 s")
+    }
+
+    @MainActor
+    func testDiskIsShownAndPeersHiddenByDefaultAndEachIsASwitch() throws {
+        let suite = "disk-tab-tests-\(getpid())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let all = ["accounts", "sessions", "tools", "disk", "peers"]
+        let preference = PanelTabsPreference(defaults: defaults)
+        XCTAssertEqual(preference.shown(from: all), ["accounts", "sessions", "tools", "disk"])
+        preference.showsPeers = true
+        preference.showsDisk = false
+        XCTAssertEqual(
+            PanelTabsPreference(defaults: defaults).shown(from: all),
+            ["accounts", "sessions", "tools", "peers"])
+    }
+
+    /// A hidden tab starts no scanner: the panel only draws the tabs the
+    /// preference shows, and the one place a scanner is built is behind "the
+    /// tab is selected and the panel is on screen". Read at the source, since
+    /// the views are in the executable target this bundle does not link.
+    func testAHiddenTabStartsNoScanner() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/TcrBar").standardized
+        let tab = try String(
+            contentsOf: root.appendingPathComponent("PanelV4/DiskTabV4.swift"), encoding: .utf8)
+        let fleet = try String(contentsOf: root.appendingPathComponent("FleetView.swift"), encoding: .utf8)
+        XCTAssertEqual(
+            tab.components(separatedBy: "DiskScanner(roots:").count - 1, 1, "a second place builds a scanner")
+        let gate = try XCTUnwrap(tab.range(of: "let wanted = tabSelected && panelShown"))
+        let build = try XCTUnwrap(tab.range(of: "DiskScanner(roots:"))
+        XCTAssertLessThan(gate.lowerBound, build.lowerBound, "the scanner is built before the gate is read")
+        XCTAssertTrue(tab.contains("if wanted, scanner == nil {"))
+        XCTAssertTrue(
+            fleet.contains("panelTabs.shown(from: PanelTab.allCases.map(\\.rawValue))"),
+            "the panel no longer draws only the tabs Settings shows")
+    }
+}

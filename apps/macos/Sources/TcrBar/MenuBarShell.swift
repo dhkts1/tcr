@@ -105,6 +105,10 @@ final class MenuBarShell {
     /// `ObservedObject` to write through, and one built per Settings-window
     /// open would lose the picker's selection to the window's own rebuild.
     let panelDensityPreference: PanelDensityPreference
+    /// Which of Disk and Peers the panel's strip shows (Settings, General pane).
+    /// One instance, read by the panel and written by Settings, so a switch
+    /// applies at once.
+    let panelTabsPreference: PanelTabsPreference
     /// The Settings window itself. Lazy and reused, same shape as
     /// `whatsNewWindow` — a window rebuilt per open loses its sidebar
     /// selection and its size.
@@ -116,6 +120,7 @@ final class MenuBarShell {
             cupPoolPreference: cupPoolPreference,
             defaultTabPreference: defaultTabPreference,
             panelDensityPreference: panelDensityPreference,
+            panelTabsPreference: panelTabsPreference,
             groupController: groupController, updater: updater,
             claudeRoute: claudeRoute,
             // Built with the window and kept with it, so a re-open shows the
@@ -156,6 +161,7 @@ final class MenuBarShell {
         runningToolsPreference: ShowRunningToolsPreference? = nil,
         defaultTabPreference: DefaultTabPreference? = nil,
         panelDensityPreference: PanelDensityPreference? = nil,
+        panelTabsPreference: PanelTabsPreference? = nil,
         knocks: KnockReader? = nil,
         cupPoolPreference: MenuBarCupPoolPreference? = nil
     ) {
@@ -190,6 +196,7 @@ final class MenuBarShell {
         self.runningToolsPreference = runningToolsPreference ?? ShowRunningToolsPreference()
         self.defaultTabPreference = defaultTabPreference ?? DefaultTabPreference()
         self.panelDensityPreference = panelDensityPreference ?? PanelDensityPreference()
+        self.panelTabsPreference = panelTabsPreference ?? PanelTabsPreference()
         self.cupPoolPreference = cupPoolPreference ?? MenuBarCupPoolPreference()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -237,7 +244,8 @@ final class MenuBarShell {
                 onFindingTurnedOn: { [weak self] in
                     self?.knockNotifier?.requestAuthorizationOnce()
                 },
-                initialTab: Self.initialTab(from: self.defaultTabPreference)))
+                initialTab: Self.initialTab(from: self.defaultTabPreference),
+                panelTabs: self.panelTabsPreference))
         popover.contentViewController = hosting
         // What restores click-outside dismissal, which a menu had by nature.
         popover.behavior = .transient
@@ -351,6 +359,7 @@ final class MenuBarShell {
     private func panelIsShown(_ shown: Bool) {
         poller.setViewer(.panel, isLooking: shown)
         knocks.setPanelOpen(shown)
+        NotificationCenter.default.post(name: .tcrPanelShown, object: shown)
     }
 
     /// The panel's hosting controller, configured the one way it may be.
@@ -994,6 +1003,7 @@ struct FleetPanel: View {
     /// ask at any moment.
     var onFindingTurnedOn: () -> Void = {}
     var initialTab: PanelTab = .accounts
+    var panelTabs: PanelTabsPreference?
 
     var body: some View {
         FleetView(
@@ -1021,6 +1031,7 @@ struct FleetPanel: View {
             runOpenPanel: runOpenPanel,
             onFindingTurnedOn: onFindingTurnedOn,
             initialTab: initialTab,
+            panelTabs: panelTabs,
             fans: fans
         )
     }

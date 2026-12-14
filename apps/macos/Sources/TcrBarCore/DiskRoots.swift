@@ -76,6 +76,13 @@ public struct DiskRoots: Sendable {
     /// The name of a root's row for everything not otherwise a row.
     public static let restName = "other"
 
+    /// Roots taken as given, not resolved on this disk: the render harness's fixtures.
+    public static func pinned(_ roots: [DiskRoot]) -> DiskRoots {
+        var out = DiskRoots(roots: [])
+        out.roots = roots
+        return out
+    }
+
     public init(roots: [DiskRoot]) {
         self.roots = roots.compactMap { root in
             DiskRoots.canonical(root.path).map {
@@ -145,18 +152,15 @@ public struct DiskRoots: Sendable {
                         touched: Self.touched(root.path)))
                 continue
             }
-            guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else {
+            guard let entries = Self.entries(root.path) else {
                 continue
             }
             let holdsCheckouts = root.kind == .checkouts || root.kind == .worktrees
             var groups: [Int: [String]] = [:]
             var rest = false
-            for name in names.sorted() where name != ".DS_Store" {
+            for (name, type) in entries.sorted(by: { $0.name < $1.name }) where name != ".DS_Store" {
                 let path = root.path + "/" + name
                 if rootPaths.contains(path) { continue }
-                var st = stat()
-                guard lstat(path, &st) == 0 else { continue }
-                let type = st.st_mode & S_IFMT
                 if holdsCheckouts, type == S_IFLNK {
                     // `~/git/x` -> `~/personal/x`: visible, never sized twice.
                     out.append(
@@ -165,7 +169,7 @@ public struct DiskRoots: Sendable {
                                 path: path, kind: root.kind, name: name,
                                 linkTarget: Self.canonical(path) ?? "?"),
                             touched: .distantPast))
-                } else if holdsCheckouts, type == S_IFDIR, lstat(path + "/.git", &st) == 0 {
+                } else if holdsCheckouts, type == S_IFDIR, Self.exists(path + "/.git") {
                     out.append(
                         DiskItem(
                             ref: .init(path: path, kind: root.kind, name: name), touched: Self.touched(path)))
@@ -199,7 +203,8 @@ public struct DiskRoots: Sendable {
                 }
             }
         }
-        let touched = paths.map(Self.touched).max() ?? .distantPast
+        // One `lstat` per member: a leftover has no git index to look at.
+        let touched = paths.map(Self.modified).max() ?? .distantPast
         return DiskItem(
             ref: .init(path: paths[0], kind: kind, name: pattern.label, members: members), touched: touched)
     }
@@ -228,5 +233,47 @@ public struct DiskRoots: Sendable {
             return (root, root.path + "/" + first)
         }
         return nil
+    }
+}
+
+extension DiskRoots {
+    /// One entry's own mtime, one `lstat`.
+    static func modified(_ path: String) -> Date {
+        var st = stat()
+        guard lstat(path, &st) == 0 else { return .distantPast }
+        return Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
+    }
+}
+
+extension DiskRoots {
+    /// A folder's entries with their types, from `readdir` alone: its
+    /// `d_type` says folder or link, so a root of thousands of entries (the
+    /// temp folder held 6,400) costs no `lstat` per entry. An entry whose type
+    /// the volume does not report is `lstat`ed.
+    static func entries(_ path: String) -> [(name: String, type: mode_t)]? {
+        guard let directory = opendir(path) else { return nil }
+        defer { closedir(directory) }
+        var out: [(name: String, type: mode_t)] = []
+        while let entry = readdir(directory) {
+            let name = withUnsafeBytes(of: entry.pointee.d_name) { raw in
+                String(decoding: raw.prefix(Int(entry.pointee.d_namlen)), as: UTF8.self)
+            }
+            guard name != ".", name != ".." else { continue }
+            switch Int32(entry.pointee.d_type) {
+            case DT_DIR: out.append((name, S_IFDIR))
+            case DT_LNK: out.append((name, S_IFLNK))
+            case DT_UNKNOWN:
+                var st = stat()
+                guard lstat(path + "/" + name, &st) == 0 else { continue }
+                out.append((name, st.st_mode & S_IFMT))
+            default: out.append((name, S_IFREG))
+            }
+        }
+        return out
+    }
+
+    static func exists(_ path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0
     }
 }

@@ -55,6 +55,13 @@ public struct DiskScanProgress: Equatable, Sendable {
     public var stale = 0
     public var sizing = false
     public var lastError: String?
+    /// The live stream is held: the tab is open.
+    public var live = false
+    /// Rows sized since this opening, and when its sizing ended, how long it took.
+    public var sizedThisPass = 0
+    public var passSeconds: TimeInterval?
+
+    public init() {}
 }
 
 /// Keeps the Disk tab's row sizes current at about no cost.
@@ -97,6 +104,8 @@ public final class DiskScanner: @unchecked Sendable {
     private let observer: Observer
     private let state = DispatchQueue(label: "tcr.disk.state", qos: .utility)
     private let workers = DispatchQueue(label: "tcr.disk.size", qos: .utility, attributes: .concurrent)
+    /// The workers an open started; empty once a close has let the call in flight finish.
+    private let running = DispatchGroup()
     private let lock = NSLock()
     private var generation = 0
     // Below: touched on `state` only.
@@ -106,6 +115,8 @@ public final class DiskScanner: @unchecked Sendable {
     private var claimed: Set<String> = []
     private var visible: Set<String> = []
     private var lastSave = Date.distantPast
+    /// The rows as last read from or written to the cache file.
+    private var savedFile = DiskSizesFile()
     private var progress = DiskScanProgress()
 
     public init(
@@ -139,8 +150,19 @@ public final class DiskScanner: @unchecked Sendable {
             live = DiskLiveStream(roots: roots.roots.map(\.path)) { [weak self] batch in
                 self?.state.async { self?.apply(batch) }
             }
-            let deadline = Date().addingTimeInterval(openBudget)
-            for _ in 0..<2 { workers.async { [self] in work(token, deadline: deadline) } }
+            let started = Date()
+            progress.live = live != nil
+            progress.sizedThisPass = 0
+            progress.passSeconds = nil
+            publish()
+            let deadline = started.addingTimeInterval(openBudget)
+            for _ in 0..<2 { workers.async(group: running) { [self] in work(token, deadline: deadline) } }
+            // The footer's "sized N in X s" is this, measured, never a guess.
+            running.notify(queue: state) { [self] in
+                guard isCurrent(token) else { return }
+                progress.passSeconds = Date().timeIntervalSince(started)
+                publish()
+            }
         }
     }
 
@@ -149,8 +171,17 @@ public final class DiskScanner: @unchecked Sendable {
         state.async { [self] in
             live?.stop()
             live = nil
+            progress.live = false
             save(force: true)
         }
+    }
+
+    /// Blocks until the workers an open started have stopped. A close stops
+    /// them at the next kernel call; the call in flight runs to its end, since
+    /// an unmarked directory is walked inside the kernel and the call cannot be
+    /// interrupted.
+    func waitUntilStopped() {
+        running.wait()
     }
 
     /// One pass with the tab hidden: re-check signals, size stale rows two at
@@ -231,7 +262,10 @@ public final class DiskScanner: @unchecked Sendable {
     private func loadIfNeeded() {
         guard !loaded else { return }
         loaded = true
-        if let stored = cache.load() { file = stored }
+        if let stored = cache.load() {
+            file = stored
+            savedFile = stored
+        }
     }
 
     /// The roots' rows plus nested repositories, each with its signals read
@@ -255,11 +289,21 @@ public final class DiskScanner: @unchecked Sendable {
         let now = Date()
         file.rows = listed.map { fresh in
             var row = known.removeValue(forKey: fresh.id) ?? fresh
+            // A pattern that gained or lost a member is stale whatever the mtimes say.
+            let membersMoved = row.ref.memberCount != fresh.ref.memberCount
             row.ref = fresh.ref
             row.touched = Self.signal(for: row)
+            // A cache folder is written by its tool all day and its size is
+            // only shown, never acted on, so its mtime is not a reason to read
+            // it again: the age cap and a live event while the tab is open are.
+            // Measured: one hour on a busy Mac moved ten cache folders' mtimes
+            // and the cache roots', a re-read costing seconds of kernel time
+            // each. A leftover pattern's row keeps its signal: it is acted on.
+            let signalCounts = !(row.ref.kind == .caches && row.ref.memberCount == 0)
             if row.ref.linkTarget != nil {
                 row.stale = false
-            } else if row.size == nil || row.touched > (row.signalAtScan ?? .distantPast)
+            } else if row.size == nil || membersMoved
+                || (signalCounts && row.touched > (row.signalAtScan ?? .distantPast))
                 || now.timeIntervalSince(row.scannedAt ?? .distantPast) > maxAge
             {
                 row.stale = true
@@ -364,7 +408,18 @@ public final class DiskScanner: @unchecked Sendable {
                 break
             }
             let rest = roots.isRest(row.ref)
-            let (sized, lifted) = rest ? measureRest(row, rows: rows) : (measure(row), [])
+            // A close or a new open stops a row between its kernel calls, and a
+            // row it stopped is dropped, not saved half-sized. A row let finish
+            // went on for its remaining calls after a close.
+            let stopped = { [self] in !isCurrent(token) }
+            let (sized, lifted) =
+                rest
+                ? measureRest(row, rows: rows, isCancelled: stopped)
+                : (measure(row, isCancelled: stopped), [])
+            if stopped() {
+                state.sync { _ = claimed.remove(row.id) }
+                break
+            }
             state.sync {
                 claimed.remove(row.id)
                 if let index = file.rows.firstIndex(where: { $0.id == row.id }) { file.rows[index] = sized }
@@ -384,6 +439,7 @@ public final class DiskScanner: @unchecked Sendable {
                         DiskItem(
                             ref: .init(path: path, kind: sized.ref.kind, name: name), touched: .distantPast))
                 }
+                progress.sizedThisPass += 1 + lifted.count
                 publish()
                 save(force: false)
             }
@@ -403,7 +459,7 @@ public final class DiskScanner: @unchecked Sendable {
     /// not list: `.git`, each untracked top-level entry and each build folder.
     /// A dependency folder filled from a package cache is flagged and not
     /// sized at all, since deleting it frees about nothing.
-    func measure(_ row: DiskItem) -> DiskItem {
+    func measure(_ row: DiskItem, isCancelled: () -> Bool = { false }) -> DiskItem {
         var out = row
         out.stale = false
         out.changedAt = nil
@@ -413,7 +469,7 @@ public final class DiskScanner: @unchecked Sendable {
         var sized = false
         var sizes: [String: Int64] = [:]
         func add(_ path: String) {
-            guard let reading = size(path) else { return }
+            guard !isCancelled(), let reading = size(path) else { return }
             sized = true
             total += reading.bytes
             sizes[path] = reading.bytes
@@ -485,7 +541,9 @@ public final class DiskScanner: @unchecked Sendable {
     /// would size every checkout in it again: each of its other entries is one
     /// call and "other" is their sum. An entry the call refuses (it reads
     /// zero on many small folders) counts as zero; nothing here walks.
-    func measureRest(_ row: DiskItem, rows: [DiskItem]) -> (rest: DiskItem, lifted: [DiskItem]) {
+    func measureRest(_ row: DiskItem, rows: [DiskItem], isCancelled: () -> Bool = { false }) -> (
+        rest: DiskItem, lifted: [DiskItem]
+    ) {
         let root = row.ref.path
         let now = Date()
         let lastLifted = Set((row.nested ?? []).map { root + "/" + $0 })
@@ -501,6 +559,7 @@ public final class DiskScanner: @unchecked Sendable {
         var other: Int64 = 0
         var lifted: [DiskItem] = []
         for name in ((try? FileManager.default.contentsOfDirectory(atPath: root)) ?? []).sorted() {
+            if isCancelled() { break }
             if let whole, whole.bytes - accounted < floor { break }
             let path = root + "/" + name
             var st = stat()
@@ -600,11 +659,24 @@ public final class DiskScanner: @unchecked Sendable {
     /// At most every ten seconds while sizing, always on close and at the end of a tick.
     private func save(force: Bool) {
         guard force || Date().timeIntervalSince(lastSave) > 10 else { return }
+        // Nothing changed since the file was read or written: no encode, no write.
+        let written = Self.asWritten(file)
+        guard written != savedFile else { return }
         lastSave = Date()
         do {
             try cache.save(file)
+            savedFile = written
         } catch {
             progress.lastError = "could not save \(cache.url.path): \(error)"
         }
+    }
+}
+
+extension DiskScanner {
+    /// The file as the cache keeps it: members are not written (``DiskItemRef``).
+    static func asWritten(_ file: DiskSizesFile) -> DiskSizesFile {
+        var out = file
+        for index in out.rows.indices { out.rows[index].ref.members = [] }
+        return out
     }
 }
