@@ -148,11 +148,15 @@ public struct DiskRoots: Sendable {
         var base = name
         if let cut = base.lastIndex(where: { "-_.".contains($0) }) {
             let token = base[base.index(after: cut)...]
-            let hasUpper = token.contains(where: \.isUppercase)
-            let hasLower = token.contains(where: \.isLowercase)
+            let hasLetter = token.contains(where: \.isLetter)
             let hasDigit = token.contains(where: \.isNumber)
+            // Letters alone are generated only when the case flips on at least half
+            // the characters (`aBcDeF`); a CamelCase word (`AMPLibraryAgent`) is a
+            // name, and folding it once grouped every `com.apple.*` cache as one row.
+            let letters = token.filter(\.isLetter)
+            let flips = zip(letters, letters.dropFirst()).filter { $0.isUppercase != $1.isUppercase }.count
             if token.count >= 6, token.allSatisfy({ $0.isLetter || $0.isNumber }),
-                (hasUpper && hasLower) || (hasDigit && (hasUpper || hasLower))
+                (hasDigit && hasLetter) || flips * 2 >= token.count
             {
                 base = String(base[...cut]) + "*"
             }

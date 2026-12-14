@@ -24,6 +24,9 @@ final class DiskRootsTests: XCTestCase {
         XCTAssertEqual(
             DiskRoots.groupKey("com.google.Chrome.code_sign_clone"), "com.google.Chrome.code_sign_clone")
         XCTAssertEqual(DiskRoots.groupKey("Homebrew"), "Homebrew")
+        XCTAssertEqual(
+            DiskRoots.groupKey("com.apple.AMPLibraryAgent"), "com.apple.AMPLibraryAgent", "a CamelCase name")
+        XCTAssertEqual(DiskRoots.groupKey("tmp.aBcDeF"), "tmp.*")
         XCTAssertEqual(DiskRoots.groupKey("mark-17.log"), "mark-#.log")
     }
 
