@@ -183,7 +183,6 @@ pub fn minted_ca_path() -> PathBuf {
 /// persisted chain even when its sidecar is stale or its CA key predates persistence.
 /// This lookup never changes the process-wide loaded-leaf coverage.
 pub fn existing_ca_path_in(dir: &Path) -> anyhow::Result<Option<PathBuf>> {
-    ensure_crypto_provider();
     let minted = MintedPaths::in_dir(dir);
     if !minted.all_present() {
         return Ok(None);
@@ -191,13 +190,6 @@ pub fn existing_ca_path_in(dir: &Path) -> anyhow::Result<Option<PathBuf>> {
     build_acceptor(&minted.leaf_cert, &minted.leaf_key)?;
     load_certs(&minted.ca)?;
     Ok(Some(minted.ca))
-}
-
-/// Ensure a process-wide rustls crypto provider is installed before building a
-/// `ServerConfig`, whose `builder()` panics when no default is set. The same
-/// install every `reqwest` client needs: [`crate::base::http_client`].
-fn ensure_crypto_provider() {
-    crate::base::http_client::install_crypto_provider();
 }
 
 /// The CA + leaf tcr mints for itself. Named in exactly one place so the loader
@@ -337,8 +329,6 @@ pub fn load_tls_in(dir: &Path) -> anyhow::Result<TlsAssets> {
 /// [`load_tls_in`], with [`load_tls`]'s `holds_codex` threaded to the two notices a load can
 /// print: the re-mint line and the fresh-CA hint.
 fn load_tls_in_with(dir: &Path, holds_codex: bool) -> anyhow::Result<TlsAssets> {
-    ensure_crypto_provider();
-
     // Reuse the chain from an earlier mint, but only when its recorded SAN
     // coverage still matches what we require today — see the branch-B design
     // note above. Without the sidecar check this branch would (and did) serve
@@ -429,9 +419,11 @@ fn remint_leaf_under_persisted_ca(minted: &MintedPaths, holds_codex: bool) -> Op
 fn build_acceptor(cert_path: &Path, key_path: &Path) -> anyhow::Result<TlsAcceptor> {
     let certs = load_certs(cert_path)?;
     let key = load_key(key_path)?;
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
+    let config =
+        rustls::ServerConfig::builder_with_provider(crate::base::http_client::ring_provider())
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)?;
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 

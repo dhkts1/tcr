@@ -352,7 +352,6 @@ async fn remint_after_san_drift_reuses_the_persisted_ca_key() {
 
     // Cryptographic proof: a client trusting ONLY the persisted CA must
     // complete a real TLS handshake against the re-minted leaf.
-    ensure_crypto_provider();
     let mut roots = rustls::RootCertStore::empty();
     let mut reader = io::BufReader::new(&ca_pem_after[..]);
     for cert in rustls_pemfile::certs(&mut reader) {
@@ -360,9 +359,12 @@ async fn remint_after_san_drift_reuses_the_persisted_ca_key() {
             .add(cert.expect("parse persisted CA cert"))
             .expect("add CA to root store");
     }
-    let client_config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let client_config =
+        rustls::ClientConfig::builder_with_provider(crate::base::http_client::ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
 
     // The handshake is rustls against rustls; no TCP is needed to prove it, so the two ends
@@ -395,7 +397,6 @@ async fn remint_after_san_drift_reuses_the_persisted_ca_key() {
 /// it, and prove `build_acceptor` loads the leaf into a rustls `ServerConfig`.
 #[test]
 fn generated_chain_loads_into_acceptor() {
-    ensure_crypto_provider();
     let (ca_pem, leaf_pem, leaf_key_pem, ca_key_pem) =
         generate_chain(FALLBACK_LEAF_SANS).expect("generate chain");
     assert!(ca_pem.contains("BEGIN CERTIFICATE"));
