@@ -770,7 +770,19 @@ enum V4 {
     /// one-point amber line along its foot, which read as a rendering fault;
     /// tinted, it reads as an amber gauge that is nearly empty. A segment
     /// with room to spare is mostly fill, so the tint barely shows there.
-    static let stripRoomTrackAlpha: Double = 0.22
+    /// 0.32, not the 0.22 it shipped at: at 0.22 the near-limit cell still
+    /// read as a dim grey-olive beside its full green neighbours.
+    static let stripRoomTrackAlpha: Double = 0.32
+    /// The least fill a live segment with any room left draws: 3 pt of 14.
+    /// Exact to the pixel, 6% room is 0.8 pt, a line along the cell's foot
+    /// that reads as a stray border rather than a level. A segment with no
+    /// room at all still draws none.
+    static let stripMinFill: CGFloat = 3
+    /// A live segment's fill height for `room` (0 to 1).
+    static func stripFillHeight(room: Double) -> CGFloat {
+        guard room > 0 else { return 0 }
+        return max(stripMinFill, stripHeight * room)
+    }
     /// `.hseg.on{box-shadow:0 0 0 2px var(--ink)}`: a 2 pt ring OUTSIDE the
     /// segment, drawn as an overlay so pointing at one changes no size.
     static let stripRingWidth: CGFloat = 2

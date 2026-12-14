@@ -151,7 +151,7 @@ private struct StripSegmentView: View {
             if case .room(let room, let tone) = kind {
                 Rectangle()
                     .fill(Self.color(tone))
-                    .frame(height: V4.stripHeight * room)
+                    .frame(height: V4.stripFillHeight(room: room))
             }
         }
         .frame(maxWidth: .infinity)
