@@ -141,22 +141,21 @@ enum AppIcon {
             var outer = (small ? 12.3 : 12.5) * u
             var width = (small ? 3.3 : 2.6) * u
             var hubRadius = (small ? 2.6 : 2.3) * u
-            var diagonalWidth = width
-            if size <= 16 {
+            let pixelHinted = size <= 16
+            if pixelHinted {
                 // Hinted to whole pixels. The centre of a 16 px canvas is a
-                // pixel corner, so the 45° rays run through pixel centres and
-                // a thin one is a crisp one-pixel staircase, while an upright
-                // ray straddles two columns and is only as bright as its
-                // width. So the diagonals are thin and the uprights 1.6 px
-                // (two columns at ~80%), started close to the hub so the
-                // diagonals are long enough to read and the red and amber
-                // ends each land on a pixel of their own. The hub covers
+                // pixel corner, so an upright ray straddles two columns and
+                // is only as bright as its width: 1.6 px gives two columns
+                // at ~80%. The 45° rays run through pixel centres, so they
+                // are drawn as whole pixels (``diagonalPixels``): stroked,
+                // their antialiased edges turned the short red and amber
+                // ends into brown smudges. The rays start close to the hub
+                // so the diagonals are long enough to read. The hub covers
                 // the 2x2 pixels round the corner nearly whole, so it stays
                 // white.
                 inner = 1.9
                 outer = 5.3
                 width = 1.6
-                diagonalWidth = 1.2
                 hubRadius = 1.3
             }
 
@@ -169,8 +168,31 @@ enum AppIcon {
                 let path = NSBezierPath()
                 path.move(to: NSPoint(x: centre.x + dx * inner, y: centre.y + dy * inner))
                 path.line(to: NSPoint(x: centre.x + dx * end, y: centre.y + dy * end))
-                path.lineWidth = index.isMultiple(of: 2) ? width : diagonalWidth
+                path.lineWidth = width
                 path.lineCapStyle = .round
+                return path
+            }
+
+            /// A diagonal ray as the whole pixels it runs through: the k-th
+            /// pixel out has its centre (k + 0.5)·√2 from the canvas centre,
+            /// and is lit when that centre lies within half a pixel of the
+            /// ray. Only for ``pixelHinted``, where the centre is a pixel
+            /// corner and the canvas is one point per pixel.
+            func diagonalPixels(_ index: Int, length: CGFloat) -> NSBezierPath {
+                let angle = 2 * Double.pi * Double(index) / Double(rays.count)
+                let sx: CGFloat = sin(angle) > 0 ? 1 : -1
+                let sy: CGFloat = cos(angle) > 0 ? 1 : -1
+                let end = inner + max(length, 0.02) * (outer - inner)
+                let path = NSBezierPath()
+                for k in 0..<Int(size / 2) {
+                    let distance = (CGFloat(k) + 0.5) * CGFloat(2).squareRoot()
+                    guard distance >= inner - 0.5, distance <= end + 0.5 else { continue }
+                    path.appendRect(
+                        NSRect(
+                            x: sx > 0 ? centre.x + CGFloat(k) : centre.x - CGFloat(k) - 1,
+                            y: sy > 0 ? centre.y + CGFloat(k) : centre.y - CGFloat(k) - 1,
+                            width: 1, height: 1))
+                }
                 return path
             }
 
@@ -179,8 +201,13 @@ enum AppIcon {
                 for index in rays.indices { ray(index, length: 1).stroke() }
             }
             for (index, value) in rays.enumerated() {
-                value.color.setStroke()
-                ray(index, length: value.length).stroke()
+                if pixelHinted, !index.isMultiple(of: 2) {
+                    value.color.setFill()
+                    diagonalPixels(index, length: value.length).fill()
+                } else {
+                    value.color.setStroke()
+                    ray(index, length: value.length).stroke()
+                }
             }
 
             hub.setFill()
