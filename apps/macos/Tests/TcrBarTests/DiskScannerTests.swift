@@ -8,7 +8,7 @@ final class CountingSize: @unchecked Sendable {
     private let lock = NSLock()
     private var asked: [String] = []
 
-    func size(_ path: String) -> (bytes: Int64, counter: UInt64?, method: DiskDirStats.Method)? {
+    func size(_ path: String) -> (bytes: Int64, method: DiskDirStats.Method)? {
         lock.lock()
         asked.append(path)
         lock.unlock()
@@ -59,16 +59,18 @@ final class DiskScannerTests: XCTestCase {
         try write(path + "/vendor/lib.rs", bytes: 1 << 20)
     }
 
-    private func scanner(_ counting: CountingSize, settle: TimeInterval = 0, maxAge: TimeInterval = 86_400)
-        -> DiskScanner
-    {
+    private func scanner(
+        _ counting: CountingSize, settle: TimeInterval = 0, maxAge: TimeInterval = 86_400,
+        floor: Int64 = DiskScanner.defaultFloor,
+        probe: @escaping (String) -> Int64? = { DiskDirStats.read($0)?.bytes }
+    ) -> DiskScanner {
         DiskScanner(
             roots: DiskRoots(roots: [
                 DiskRoot(kind: .worktrees, path: root + "/worktrees"),
-                DiskRoot(kind: .caches, path: root + "/caches", groupsLookAlikes: true),
+                DiskRoot(kind: .caches, path: root + "/caches", patterns: DiskLeftoverPattern.temp),
             ]),
             cache: DiskScanCache(url: URL(fileURLWithPath: root + "/state/disk-sizes.json")),
-            size: counting.size, settle: settle, maxAge: maxAge
+            size: counting.size, probe: probe, floor: floor, settle: settle, maxAge: maxAge
         ) { _, _ in }
     }
 
@@ -83,8 +85,9 @@ final class DiskScannerTests: XCTestCase {
         XCTAssertEqual(plan.nested, ["vendor"])
     }
 
-    /// First tick sizes every row and its build folders; a fresh scanner from
-    /// the cache sizes nothing; a moved signal re-sizes that row only.
+    /// First tick sizes what the index does not list and the cache root's
+    /// "other" once; a fresh scanner from the cache sizes nothing; a moved
+    /// signal re-sizes that row only.
     func testOnlyARowWhoseSignalMovedIsSizedAgain() throws {
         let repo = root + "/worktrees/repo"
         try makeCheckout(repo)
@@ -95,9 +98,11 @@ final class DiskScannerTests: XCTestCase {
         XCTAssertEqual(
             counting.take(),
             [
-                repo + "/src", repo + "/apps", repo + "/target", repo + "/.git", repo + "/apps/macos/.build",
-                repo + "/vendor/.git", root + "/caches/Thing",
-            ], "each top-level folder once, the nested build folder, the nested repository as its own row")
+                repo + "/target", repo + "/.git", repo + "/apps/macos/.build", repo + "/vendor/.git",
+                root + "/caches",
+            ],
+            "tracked source (src, apps) is the index's estimate, never sized; the nested repository is its own"
+                + " row; the cache root's other row is one call on the root")
         let row = try XCTUnwrap(first.items().first { $0.ref.path == repo })
         XCTAssertEqual(row.method, .dirStats)
         XCTAssertGreaterThanOrEqual(row.size ?? 0, 3 << 20)
@@ -115,9 +120,45 @@ final class DiskScannerTests: XCTestCase {
         let later = Date().addingTimeInterval(5)
         try FileManager.default.setAttributes([.modificationDate: later], ofItemAtPath: repo + "/target")
         again.tick(budget: 60)
+        XCTAssertEqual(counting.take(), [repo + "/target", repo + "/.git", repo + "/apps/macos/.build"])
+    }
+
+    /// A cache root's "other": the root in one call, then its entries in
+    /// name order until what is left is under the floor. A floor-sized entry
+    /// is lifted out as its own row; a pattern's row is subtracted.
+    func testOtherLiftsAFloorSizedEntryAndStopsReadingEarly() throws {
+        try write(root + "/caches/a-big/blob", bytes: 3 << 20)
+        for name in ["b", "c", "d", "e"] { try write(root + "/caches/\(name)/x", bytes: 8_192) }
+        try write(root + "/caches/playwright-artifacts-x1Y2z3/blob", bytes: 2 << 20)
+        let probed = CountingSize()
+        let scan = scanner(CountingSize(), floor: 1 << 20) { probed.size($0)?.bytes }
+        scan.tick(budget: 60)
+        let rows = Dictionary(uniqueKeysWithValues: scan.items().map { ($0.ref.name, $0) })
+        XCTAssertEqual(Set(rows.keys), ["Playwright artifacts", "a-big", "other"])
         XCTAssertEqual(
-            counting.take(),
-            [repo + "/src", repo + "/apps", repo + "/target", repo + "/.git", repo + "/apps/macos/.build"])
+            probed.take(), [root + "/caches/a-big"], "entries were read after nothing floor-sized was left")
+        XCTAssertGreaterThanOrEqual(rows["a-big"]?.size ?? 0, 3 << 20)
+        let other = try XCTUnwrap(rows["other"]?.size)
+        XCTAssertGreaterThan(other, 0)
+        XCTAssertLessThan(other, 1 << 20, "the lifted entry or the pattern's row was counted in other too")
+        let again = scanner(CountingSize(), floor: 1 << 20) { probed.size($0)?.bytes }
+        XCTAssertEqual(
+            Set(again.items().map(\.ref.name)), Set(rows.keys), "the lifted row did not survive a reload")
+    }
+
+    /// A worktree root's "other" is never one call on the root (that would size
+    /// every checkout in it again): each non-checkout entry is one call.
+    func testAWorktreeRootsOtherSumsItsEntriesWithoutReadingTheRoot() throws {
+        try makeCheckout(root + "/worktrees/repo")
+        try write(root + "/worktrees/scratch.target/x", bytes: 64 * 1024)
+        let counting = CountingSize()
+        let probed = CountingSize()
+        let scan = scanner(counting) { probed.size($0)?.bytes }
+        scan.tick(budget: 60)
+        XCTAssertFalse(counting.take().contains(root + "/worktrees"), "the worktree root was sized whole")
+        XCTAssertEqual(probed.take(), [root + "/worktrees/scratch.target"])
+        let other = try XCTUnwrap(scan.items().first { $0.ref.path == root + "/worktrees" })
+        XCTAssertGreaterThanOrEqual(other.size ?? 0, 64 * 1024)
     }
 
     /// An edit to a tracked file moves no signal until git sees it; the age
@@ -126,9 +167,9 @@ final class DiskScannerTests: XCTestCase {
         try write(root + "/caches/Thing/blob", bytes: 1 << 20)
         let counting = CountingSize()
         scanner(counting).tick(budget: 60)
-        XCTAssertEqual(counting.take(), [root + "/caches/Thing"])
+        XCTAssertEqual(counting.take(), [root + "/caches"])
         scanner(counting, maxAge: -1).tick(budget: 60)
-        XCTAssertEqual(counting.take(), [root + "/caches/Thing"], "a size past its age cap was trusted")
+        XCTAssertEqual(counting.take(), [root + "/caches"], "a size past its age cap was trusted")
     }
 
     /// A row the live stream names while it is being written to waits until
@@ -145,7 +186,7 @@ final class DiskScannerTests: XCTestCase {
         let calm = scanner(counting, settle: 0)
         calm.ingest(DiskChanges(paths: [root + "/caches/Thing"]))
         calm.tick(budget: 60)
-        XCTAssertEqual(counting.take(), [root + "/caches/Thing"])
+        XCTAssertEqual(counting.take(), [root + "/caches"])
     }
 
     /// When the kernel call refuses, the walk sizes the row and says so.

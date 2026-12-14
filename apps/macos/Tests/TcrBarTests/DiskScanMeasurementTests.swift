@@ -27,15 +27,19 @@ final class DiskScanMeasurementTests: XCTestCase {
         }
         let roots = DiskRoots(roots: [DiskRoot(kind: .caches, path: base + "/caches")])
         let cache = DiskScanCache(url: URL(fileURLWithPath: base + "/disk-sizes.json"))
-        let scanner = DiskScanner(roots: roots, cache: cache) { _, _ in }
+        let scanner = DiskScanner(roots: roots, cache: cache, floor: 1 << 20) { _, _ in }
         let first = Self.cost { scanner.tick(budget: 120) }
-        let again = Self.cost { DiskScanner(roots: roots, cache: cache) { _, _ in }.tick(budget: 120) }
+        let again = Self.cost {
+            DiskScanner(roots: roots, cache: cache, floor: 1 << 20) { _, _ in }.tick(budget: 120)
+        }
         let open = Self.cost { _ = DiskScanner(roots: roots, cache: cache) { _, _ in }.items() }
         print(
             "DISK-MEASURE bench rows=\(rows) files=\(rows * 400) first_wall=\(first.wall)s first_cpu=\(first.cpu)s"
                 + " unchanged_wall=\(again.wall)s unchanged_cpu=\(again.cpu)s open_wall=\(open.wall)s"
                 + " cache_bytes=\(Self.fileSize(cache.url.path))")
-        XCTAssertEqual(scanner.items().filter { $0.size != nil }.count, rows)
+        // Each 1.6 MB entry is over the 1 MiB floor, so each is lifted out of "other" as its own row.
+        XCTAssertEqual(
+            scanner.items().filter { $0.size != nil && $0.ref.name != DiskRoots.restName }.count, rows)
     }
 
     func testMeasureTheRealRoots() throws {
@@ -53,6 +57,10 @@ final class DiskScanMeasurementTests: XCTestCase {
         let open = Self.cost { _ = DiskScanner(roots: roots, cache: cache) { _, _ in }.items() }
         let items = scanner.items()
         let methods = Dictionary(grouping: items.compactMap(\.method), by: { $0 }).mapValues(\.count)
+        let kinds = Dictionary(grouping: items, by: { $0.ref.kind.rawValue }).mapValues(\.count)
+        print(
+            "DISK-MEASURE real rows_by_kind=\(kinds) other_rows=\(items.filter { roots.isRest($0.ref) }.count)"
+        )
         print(
             "DISK-MEASURE real rows=\(items.count) sized=\(items.filter { $0.size != nil }.count)"
                 + " stale=\(progress.stale) methods=\(methods) wall=\(pass.wall)s cpu=\(pass.cpu)s"

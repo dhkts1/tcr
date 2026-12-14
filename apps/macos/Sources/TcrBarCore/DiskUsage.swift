@@ -376,8 +376,6 @@ public struct DiskItem: Codable, Equatable, Identifiable, Sendable {
     public var touched: Date
     public var size: Int64?
     public var method: DiskDirStats.Method?
-    /// The kernel's change counter; set only for a marked folder (none are).
-    public var counter: UInt64?
     public var scannedAt: Date?
     /// `touched` when `size` was read: a newer signal makes the row stale.
     public var signalAtScan: Date?
@@ -406,7 +404,7 @@ public struct DiskItem: Codable, Equatable, Identifiable, Sendable {
 
 extension DiskItem {
     enum CodingKeys: String, CodingKey {
-        case ref, touched, size, method, counter, scannedAt, signalAtScan, sourceEstimate, buildOutputs,
+        case ref, touched, size, method, scannedAt, signalAtScan, sourceEstimate, buildOutputs,
             nested
         case stale, changedAt
     }
@@ -424,7 +422,6 @@ extension DiskItem {
         method =
             try c.decodeIfPresent(DiskDirStats.Method.self, forKey: .method)
             ?? (size == nil ? nil : .dirStats)
-        counter = try c.decodeIfPresent(UInt64.self, forKey: .counter)
         scannedAt = try date(.scannedAt)
         signalAtScan = try date(.signalAtScan) ?? (scannedAt == nil ? nil : touched)
         sourceEstimate = try c.decodeIfPresent(Int64.self, forKey: .sourceEstimate)
@@ -447,7 +444,6 @@ extension DiskItem {
         try date(touched, .touched)
         try c.encodeIfPresent(size, forKey: .size)
         if method != .dirStats { try c.encodeIfPresent(method, forKey: .method) }
-        try c.encodeIfPresent(counter, forKey: .counter)
         try date(scannedAt, .scannedAt)
         if signalAtScan != touched { try date(signalAtScan, .signalAtScan) }
         try c.encodeIfPresent(sourceEstimate, forKey: .sourceEstimate)

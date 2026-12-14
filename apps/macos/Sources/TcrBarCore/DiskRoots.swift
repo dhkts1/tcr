@@ -8,28 +8,78 @@ public struct DiskRoot: Codable, Hashable, Sendable {
     public var path: String
     /// The root itself is one row (a `CARGO_TARGET_DIR`), not its entries.
     public var isItself: Bool
-    /// Look-alike entries (`playwright_chromiumdev_profile-AbC123`, ...)
-    /// fold into one row (``DiskRoots/groupKey(_:)``).
-    public var groupsLookAlikes: Bool
+    /// Known leftovers: the entries each pattern matches are one row together.
+    public var patterns: [DiskLeftoverPattern]
 
-    public init(kind: DiskRootKind, path: String, isItself: Bool = false, groupsLookAlikes: Bool = false) {
+    public init(
+        kind: DiskRootKind, path: String, isItself: Bool = false, patterns: [DiskLeftoverPattern] = []
+    ) {
         self.kind = kind
         self.path = path
         self.isItself = isItself
-        self.groupsLookAlikes = groupsLookAlikes
+        self.patterns = patterns
     }
 }
 
+/// A known kind of leftover, by name: every top-level entry of a root that
+/// matches is one row. Adding a kind of leftover is a row in a table here,
+/// not code.
+public struct DiskLeftoverPattern: Codable, Hashable, Sendable {
+    public var label: String
+    public var prefix: String
+    public var suffix: String
+    /// The entry is a heap whose children are the members (`*.code_sign_clone`,
+    /// where each child is one launch copy of the app).
+    public var membersAreChildren: Bool
+
+    public init(label: String, prefix: String = "", suffix: String = "", membersAreChildren: Bool = false) {
+        self.label = label
+        self.prefix = prefix
+        self.suffix = suffix
+        self.membersAreChildren = membersAreChildren
+    }
+
+    public func matches(_ name: String) -> Bool {
+        name.count > prefix.count + suffix.count && name.hasPrefix(prefix) && name.hasSuffix(suffix)
+    }
+
+    /// The per-user temp folders (`T/`, `X/`, `C/`), where a killed browser
+    /// or test run leaves its copies and profiles. First match wins, so the
+    /// launch-copy heap is ahead of the Chrome profile prefix it also matches.
+    public static let temp: [DiskLeftoverPattern] = [
+        .init(label: "Chrome launch copies", suffix: ".code_sign_clone", membersAreChildren: true),
+        .init(label: "Chrome temp profiles", prefix: "com.google.Chrome."),
+        .init(label: "Chromedriver profiles", prefix: "scoped_dir"),
+        .init(label: "Playwright profiles", prefix: "playwright_"),
+        .init(label: "Playwright artifacts", prefix: "playwright-artifacts-"),
+        .init(label: "Playwright transform cache", prefix: "playwright-transform-cache-"),
+        .init(label: "Puppeteer profiles", prefix: "puppeteer_dev_"),
+    ]
+
+    /// `~/.agent-browser`: one folder per browser session. `auth/` (saved
+    /// logins) matches nothing and is never part of a leftover row.
+    public static let agentBrowser: [DiskLeftoverPattern] = [
+        .init(label: "agent-browser sessions", suffix: ".target")
+    ]
+}
+
 /// Where the Disk tab looks, and how a root's entries become rows.
+///
+/// Rows are few on purpose (Gil, 2026-12-15: "do smart, no need to go into
+/// huge folders"): a checkout is a row, each known leftover pattern is a row,
+/// and everything else in a root is ONE row, "other", sized together. An
+/// entry of "other" at or above the size floor is lifted out as its own row
+/// when "other" is sized (``DiskScanner``).
 public struct DiskRoots: Sendable {
     public var roots: [DiskRoot]
+
+    /// The name of a root's row for everything not otherwise a row.
+    public static let restName = "other"
 
     public init(roots: [DiskRoot]) {
         self.roots = roots.compactMap { root in
             DiskRoots.canonical(root.path).map {
-                DiskRoot(
-                    kind: root.kind, path: $0, isItself: root.isItself,
-                    groupsLookAlikes: root.groupsLookAlikes)
+                DiskRoot(kind: root.kind, path: $0, isItself: root.isItself, patterns: root.patterns)
             }
         }
     }
@@ -42,9 +92,10 @@ public struct DiskRoots: Sendable {
             DiskRoot(kind: .worktrees, path: home + "/worktrees"),
             DiskRoot(kind: .checkouts, path: home + "/personal"),
             DiskRoot(kind: .checkouts, path: home + "/git"),
-            DiskRoot(kind: .caches, path: home + "/Library/Caches", groupsLookAlikes: true),
-            DiskRoot(kind: .caches, path: home + "/.cache", groupsLookAlikes: true),
-            DiskRoot(kind: .caches, path: home + "/.agent-browser", groupsLookAlikes: true),
+            DiskRoot(kind: .caches, path: home + "/Library/Caches"),
+            DiskRoot(kind: .caches, path: home + "/.cache"),
+            DiskRoot(
+                kind: .caches, path: home + "/.agent-browser", patterns: DiskLeftoverPattern.agentBrowser),
         ]
         if let target = environment["CARGO_TARGET_DIR"], !target.isEmpty {
             roots.append(DiskRoot(kind: .targets, path: target, isItself: true))
@@ -52,7 +103,8 @@ public struct DiskRoots: Sendable {
         if let temp = userDirectory(_CS_DARWIN_USER_TEMP_DIR) {
             let base = (temp as NSString).deletingLastPathComponent
             for name in ["T", "X", "C"] {
-                roots.append(DiskRoot(kind: .caches, path: base + "/" + name, groupsLookAlikes: true))
+                roots.append(
+                    DiskRoot(kind: .caches, path: base + "/" + name, patterns: DiskLeftoverPattern.temp))
             }
         }
         return DiskRoots(roots: roots)
@@ -70,9 +122,17 @@ public struct DiskRoots: Sendable {
         return String(cString: resolved)
     }
 
+    /// Whether a row is a root's "other" row.
+    public func isRest(_ ref: DiskItemRef) -> Bool {
+        roots.contains { !$0.isItself && $0.path == ref.path }
+    }
+
     /// Every row, cheaply: one `readdir` per root, a `stat` or two per entry,
-    /// nothing walked. A symlink entry is listed as a link to its target and
-    /// never measured; an entry that is itself another root is skipped.
+    /// nothing sized. In a worktree or checkout root a folder holding `.git`
+    /// is a row and a symlink is listed as a link to its target, never sized;
+    /// an entry matching one of the root's patterns joins that pattern's row;
+    /// anything else makes the root's "other" row. An entry that is itself
+    /// another root is skipped.
     public func list() -> [DiskItem] {
         let rootPaths = Set(roots.map(\.path))
         var out: [DiskItem] = []
@@ -88,96 +148,60 @@ public struct DiskRoots: Sendable {
             guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else {
                 continue
             }
-            var groups: [String: [String]] = [:]
+            let holdsCheckouts = root.kind == .checkouts || root.kind == .worktrees
+            var groups: [Int: [String]] = [:]
+            var rest = false
             for name in names.sorted() where name != ".DS_Store" {
                 let path = root.path + "/" + name
                 if rootPaths.contains(path) { continue }
                 var st = stat()
                 guard lstat(path, &st) == 0 else { continue }
-                if st.st_mode & S_IFMT == S_IFLNK {
+                let type = st.st_mode & S_IFMT
+                if holdsCheckouts, type == S_IFLNK {
                     // `~/git/x` -> `~/personal/x`: visible, never sized twice.
-                    guard root.kind == .checkouts || root.kind == .worktrees else { continue }
-                    let target = Self.canonical(path)
                     out.append(
                         DiskItem(
-                            ref: .init(path: path, kind: root.kind, name: name, linkTarget: target ?? "?"),
+                            ref: .init(
+                                path: path, kind: root.kind, name: name,
+                                linkTarget: Self.canonical(path) ?? "?"),
                             touched: .distantPast))
-                    continue
-                }
-                guard st.st_mode & S_IFMT == S_IFDIR else { continue }
-                if root.groupsLookAlikes {
-                    groups[Self.groupKey(name), default: []].append(path)
-                } else {
+                } else if holdsCheckouts, type == S_IFDIR, lstat(path + "/.git", &st) == 0 {
                     out.append(
                         DiskItem(
-                            ref: .init(path: path, kind: root.kind, name: name),
-                            touched: Self.touched(path)))
+                            ref: .init(path: path, kind: root.kind, name: name), touched: Self.touched(path)))
+                } else if type == S_IFDIR, let index = root.patterns.firstIndex(where: { $0.matches(name) }) {
+                    groups[index, default: []].append(path)
+                } else {
+                    rest = true
                 }
             }
-            for (key, paths) in groups.sorted(by: { $0.key < $1.key }) {
-                out.append(Self.row(key: key, paths: paths, kind: root.kind))
+            for (index, paths) in groups.sorted(by: { $0.key < $1.key }) {
+                out.append(Self.row(pattern: root.patterns[index], paths: paths, kind: root.kind))
+            }
+            if rest {
+                out.append(
+                    DiskItem(
+                        ref: .init(path: root.path, kind: root.kind, name: Self.restName),
+                        touched: Self.touched(root.path)))
             }
         }
         return out
     }
 
-    /// A cache root's row: one entry, a group of look-alikes, or a folder that
-    /// is itself a heap of launch copies (`*.code_sign_clone/*`), whose
-    /// children are the members.
-    static func row(key: String, paths: [String], kind: DiskRootKind) -> DiskItem {
-        let first = paths[0]
-        let name = (first as NSString).lastPathComponent
-        var members = paths.count > 1 ? paths : []
-        if paths.count == 1, name.hasSuffix(".code_sign_clone"),
-            let children = try? FileManager.default.contentsOfDirectory(atPath: first)
-        {
-            members = children.sorted().map { first + "/" + $0 }
+    /// A pattern's row: its entries, or for a heap of launch copies
+    /// (`*.code_sign_clone/*`) the heap's children, as members.
+    static func row(pattern: DiskLeftoverPattern, paths: [String], kind: DiskRootKind) -> DiskItem {
+        var members = paths
+        if pattern.membersAreChildren {
+            members = paths.flatMap { heap in
+                ((try? FileManager.default.contentsOfDirectory(atPath: heap)) ?? []).sorted().map {
+                    heap + "/" + $0
+                }
+            }
         }
-        let display = paths.count > 1 ? Self.displayName(key) : name
         let touched = paths.map(Self.touched).max() ?? .distantPast
         return DiskItem(
-            ref: .init(path: first, kind: kind, name: display, members: members), touched: touched)
-    }
-
-    /// The name with its random part folded: every digit run becomes `#`,
-    /// and a trailing token that looks generated (mixed case, or letters and
-    /// digits, six or more characters, after `-`, `_` or `.`) becomes `*`.
-    /// `scoped_dir12345_678` -> `scoped_dir#_#`, `code_sign_clone.aB3xYz` ->
-    /// `code_sign_clone.*`, `com.google.Chrome.code_sign_clone` unchanged.
-    public static func groupKey(_ name: String) -> String {
-        var base = name
-        if let cut = base.lastIndex(where: { "-_.".contains($0) }) {
-            let token = base[base.index(after: cut)...]
-            let hasLetter = token.contains(where: \.isLetter)
-            let hasDigit = token.contains(where: \.isNumber)
-            // Letters alone are generated only when the case flips on at least half
-            // the characters (`aBcDeF`); a CamelCase word (`AMPLibraryAgent`) is a
-            // name, and folding it once grouped every `com.apple.*` cache as one row.
-            let letters = token.filter(\.isLetter)
-            let flips = zip(letters, letters.dropFirst()).filter { $0.isUppercase != $1.isUppercase }.count
-            if token.count >= 6, token.allSatisfy({ $0.isLetter || $0.isNumber }),
-                (hasDigit && hasLetter) || flips * 2 >= token.count
-            {
-                base = String(base[...cut]) + "*"
-            }
-        }
-        var out = ""
-        var inDigits = false
-        for character in base {
-            if character.isNumber {
-                if !inDigits { out.append("#") }
-                inDigits = true
-            } else {
-                out.append(character)
-                inDigits = false
-            }
-        }
-        return out
-    }
-
-    /// `playwright_chromiumdev_profile-*` -> `playwright_chromiumdev_profile-…`.
-    static func displayName(_ key: String) -> String {
-        key.replacingOccurrences(of: "*", with: "…").replacingOccurrences(of: "#", with: "…")
+            ref: .init(path: paths[0], kind: kind, name: pattern.label, members: members), touched: touched)
     }
 
     /// The newer of the entry's own mtime and its git index's.

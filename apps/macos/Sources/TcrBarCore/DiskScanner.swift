@@ -7,12 +7,16 @@ import Foundation
 ///     { "version": 1,
 ///       "rows": [ { "ref": { "path", "kind", "name"?, "memberCount"?, "linkTarget"? },
 ///                   "touched", "size"?, "method"?: "walk" | "walkCapped" (absent: "dirStats"),
-///                   "counter"?, "scannedAt"?, "signalAtScan"?, "sourceEstimate"?,
+///                   "scannedAt"?, "signalAtScan"?, "sourceEstimate"?,
 ///                   "buildOutputs"?: [ { "relativePath", "kind", "allocated"?, "fromPackageCache"? } ],
 ///                   "nested"?, "stale"?, "changedAt"? } ] }
 ///
 /// `size` is `du`'s figure for the row's folder (or the sum over a group's
-/// members). Dates are whole seconds since 1970. An absent number is 0, an
+/// members). For a checkout it is what was sized plus `sourceEstimate`, the
+/// tracked files' sum from the git index, so with `sourceEstimate` present the
+/// size is an estimate. A root's "other" row has the root's path and the name
+/// `other`; its `nested` are the entries lifted out as their own rows. Dates
+/// are whole seconds since 1970. An absent number is 0, an
 /// absent flag false, `signalAtScan` absent means equal to `touched`, and
 /// `name` absent means the path's last component.
 public struct DiskSizesFile: Codable, Equatable, Sendable {
@@ -73,14 +77,19 @@ public struct DiskScanProgress: Equatable, Sendable {
 /// walk: ``measureFreed(_:isCancelled:)``, on demand.
 public final class DiskScanner: @unchecked Sendable {
     public typealias Observer = (_ items: [DiskItem], _ progress: DiskScanProgress) -> Void
-    public typealias Sizer = (String) -> (bytes: Int64, counter: UInt64?, method: DiskDirStats.Method)?
+    public typealias Sizer = (String) -> (bytes: Int64, method: DiskDirStats.Method)?
 
     public static let defaultSettle: TimeInterval = 10 * 60
     public static let defaultMaxAge: TimeInterval = 7 * 86_400
+    /// An entry of a root's "other" row this large is its own row.
+    public static let defaultFloor: Int64 = 1_000_000_000
 
     private let roots: DiskRoots
     private let cache: DiskScanCache
     private let size: Sizer
+    /// One kernel call and no walk: how an entry of "other" is read.
+    private let probe: (String) -> Int64?
+    private let floor: Int64
     private let exactSizer: DirectorySizer
     private let settle: TimeInterval
     private let maxAge: TimeInterval
@@ -101,6 +110,8 @@ public final class DiskScanner: @unchecked Sendable {
 
     public init(
         roots: DiskRoots, cache: DiskScanCache, size: @escaping Sizer = { DiskDirStats.size(of: $0) },
+        probe: @escaping (String) -> Int64? = { DiskDirStats.read($0)?.bytes },
+        floor: Int64 = DiskScanner.defaultFloor,
         exactSizer: DirectorySizer = BulkAttributeSizer(entryLimit: .max, sampleDependencies: false),
         settle: TimeInterval = DiskScanner.defaultSettle, maxAge: TimeInterval = DiskScanner.defaultMaxAge,
         openBudget: TimeInterval = 120, observer: @escaping Observer
@@ -108,6 +119,8 @@ public final class DiskScanner: @unchecked Sendable {
         self.roots = roots
         self.cache = cache
         self.size = size
+        self.probe = probe
+        self.floor = floor
         self.exactSizer = exactSizer
         self.settle = settle
         self.maxAge = maxAge
@@ -230,7 +243,10 @@ public final class DiskScanner: @unchecked Sendable {
             for relative in parent.nested ?? [] {
                 let path = parent.ref.path + "/" + relative
                 guard !listed.contains(where: { $0.id == path }), Self.isDirectory(path) else { continue }
-                let name = (parent.ref.name as NSString).appendingPathComponent(relative)
+                // An entry lifted out of "other" is named by itself, a nested repository under its parent.
+                let name =
+                    roots.isRest(parent.ref)
+                    ? relative : (parent.ref.name as NSString).appendingPathComponent(relative)
                 listed.append(
                     DiskItem(ref: .init(path: path, kind: parent.ref.kind, name: name), touched: .distantPast)
                 )
@@ -256,13 +272,25 @@ public final class DiskScanner: @unchecked Sendable {
     /// A live batch: the rows it names are stale and changed now.
     private func apply(_ changes: DiskChanges) {
         let now = Date()
+        // The root entries some other row stands for; a change under any
+        // other entry of a root is its "other" row's.
+        let owned = Set(
+            file.rows.filter { !roots.isRest($0.ref) }.flatMap(\.ref.paths).compactMap {
+                roots.rowPath(for: $0)?.row
+            })
         for index in file.rows.indices {
-            let paths = file.rows[index].ref.paths
-            let root = roots.rowPath(for: file.rows[index].ref.path)?.root.path
+            let ref = file.rows[index].ref
+            let paths = ref.paths
+            let root = roots.rowPath(for: ref.path)?.root.path
+            let rest = roots.isRest(ref)
             let named =
                 root.map { changes.rescanRoots.contains($0) } == true
                 || changes.paths.contains { changed in
-                    paths.contains { changed == $0 || changed.hasPrefix($0 + "/") }
+                    guard rest else { return paths.contains { changed == $0 || changed.hasPrefix($0 + "/") } }
+                    guard let hit = roots.rowPath(for: changed), hit.root.path == ref.path else {
+                        return false
+                    }
+                    return hit.row == ref.path || !owned.contains(hit.row)
                 }
             guard named, file.rows[index].ref.linkTarget == nil else { continue }
             file.rows[index].stale = true
@@ -306,9 +334,14 @@ public final class DiskScanner: @unchecked Sendable {
     /// Visible rows first, then payoff (caches and leftovers, target roots,
     /// worktrees, checkouts); a row a live event named within ``settle`` waits.
     private func claimNext(now: Date = Date()) -> DiskItem? {
+        // "other" subtracts the sizes of its root's other rows, so it waits
+        // until none of them is stale or being sized.
+        let pending = file.rows.filter { ($0.stale && $0.ref.linkTarget == nil) || claimed.contains($0.id) }
         let candidates = file.rows.filter { row in
             row.stale && !claimed.contains(row.id)
                 && !(row.size != nil && row.changedAt.map { now.timeIntervalSince($0) < settle } == true)
+                && !(roots.isRest(row.ref)
+                    && pending.contains { $0.id != row.id && $0.ref.path.hasPrefix(row.ref.path + "/") })
         }
         func rank(_ row: DiskItem) -> Int {
             let base: Int
@@ -327,13 +360,23 @@ public final class DiskScanner: @unchecked Sendable {
 
     private func work(_ token: Int, deadline: Date) {
         while isCurrent(token), Date() < deadline {
-            guard let row = state.sync(execute: { claimNext() }) else { break }
-            let sized = measure(row)
+            guard let (row, rows) = state.sync(execute: { claimNext().map { ($0, file.rows) } }) else {
+                break
+            }
+            let rest = roots.isRest(row.ref)
+            let (sized, lifted) = rest ? measureRest(row, rows: rows) : (measure(row), [])
             state.sync {
                 claimed.remove(row.id)
                 if let index = file.rows.firstIndex(where: { $0.id == row.id }) { file.rows[index] = sized }
+                for big in lifted {
+                    if let index = file.rows.firstIndex(where: { $0.id == big.id }) {
+                        file.rows[index] = big
+                    } else {
+                        file.rows.append(big)
+                    }
+                }
                 // Nested repositories are rows from now, sized in this same pass.
-                for relative in sized.nested ?? [] {
+                for relative in rest ? [] : sized.nested ?? [] {
                     let path = sized.ref.path + "/" + relative
                     guard !file.rows.contains(where: { $0.id == path }) else { continue }
                     let name = (sized.ref.name as NSString).appendingPathComponent(relative)
@@ -352,8 +395,14 @@ public final class DiskScanner: @unchecked Sendable {
     }
 
     /// One row: its size, and for a checkout its build folders (one call
-    /// each, a dependency folder sampled for clones of a package cache), its
-    /// source estimate from the index, and the repositories at its top level.
+    /// each), its source estimate from the index, and the repositories at its
+    /// top level.
+    ///
+    /// Tracked source is never sized: the index's sum stands for it and the
+    /// row's size is then an estimate. What is sized is what the index does
+    /// not list: `.git`, each untracked top-level entry and each build folder.
+    /// A dependency folder filled from a package cache is flagged and not
+    /// sized at all, since deleting it frees about nothing.
     func measure(_ row: DiskItem) -> DiskItem {
         var out = row
         out.stale = false
@@ -368,7 +417,6 @@ public final class DiskScanner: @unchecked Sendable {
             sized = true
             total += reading.bytes
             sizes[path] = reading.bytes
-            out.counter = reading.counter
             // The weakest method of any part names the row's: capped, then walk.
             if Self.weakness(reading.method) > Self.weakness(method) { method = reading.method }
         }
@@ -384,12 +432,15 @@ public final class DiskScanner: @unchecked Sendable {
         out.sourceEstimate = index?.trackedBytes
         let plan = Self.buildFolders(checkout: row.ref.path, index: index)
         out.nested = plan.nested.isEmpty ? nil : plan.nested
-        // One call per top-level folder, so a top-level build folder is sized
-        // once, not again inside the row; a nested repository is its own row and
-        // left out; loose top-level files from one `lstat` each.
-        let skip = Set(plan.nested)
+        // A nested repository is its own row and left out; a build folder is
+        // sized below; loose untracked files from one `lstat` each.
+        let topBuilds = plan.folders.map(\.0).filter {
+            ($0 as NSString).deletingLastPathComponent == row.ref.path
+        }
+        let skip = Set(plan.nested).union(topBuilds.map { ($0 as NSString).lastPathComponent })
+        let tracked = index?.topLevel ?? []
         for name in ((try? FileManager.default.contentsOfDirectory(atPath: row.ref.path)) ?? [])
-        where !skip.contains(name) {
+        where !skip.contains(name) && !tracked.contains(name) {
             let path = row.ref.path + "/" + name
             var st = stat()
             guard lstat(path, &st) == 0 else { continue }
@@ -400,20 +451,86 @@ public final class DiskScanner: @unchecked Sendable {
                 sized = true
             }
         }
-        out.size = sized ? total : nil
-        out.method = sized ? method : nil
-        out.buildOutputs = plan.folders.compactMap { path, kind in
+        out.buildOutputs = plan.folders.map { path, kind in
             var output = BuildOutput(
-                relativePath: String(path.dropFirst(row.ref.path.count + 1)), kind: kind,
-                allocated: sizes[path] ?? size(path)?.bytes ?? 0, freed: 0)
+                relativePath: String(path.dropFirst(row.ref.path.count + 1)), kind: kind, allocated: 0,
+                freed: 0)
             if case .sampleFirst = BuildOutputTable.strategy(for: kind), Self.isFromPackageCache(path) {
                 output.fromPackageCache = true
+            } else {
+                add(path)
+                output.allocated = sizes[path] ?? 0
             }
             return output
         }.sorted { $0.allocated > $1.allocated }
+        if let estimate = out.sourceEstimate {
+            total += estimate
+            sized = true
+        }
+        out.size = sized ? total : nil
+        out.method = sized ? method : nil
         out.touched = Self.signal(for: out)
         out.signalAtScan = out.touched
         return out
+    }
+
+    /// A root's "other" row: every entry of the root that no other row stands
+    /// for, and the entries of it at or above ``floor``, lifted out as rows.
+    ///
+    /// A cache root is read whole with one call (the walk if it is refused).
+    /// Its entries are then read one call each, in name order, until what is
+    /// left unaccounted is under the floor, so no entry left unread can be
+    /// floor-sized; "other" is the root less its other rows and the lifted
+    /// entries. A worktree or checkout root is never read whole, since that
+    /// would size every checkout in it again: each of its other entries is one
+    /// call and "other" is their sum. An entry the call refuses (it reads
+    /// zero on many small folders) counts as zero; nothing here walks.
+    func measureRest(_ row: DiskItem, rows: [DiskItem]) -> (rest: DiskItem, lifted: [DiskItem]) {
+        let root = row.ref.path
+        let now = Date()
+        let lastLifted = Set((row.nested ?? []).map { root + "/" + $0 })
+        let inside = rows.filter {
+            $0.id != root && $0.ref.linkTarget == nil && !lastLifted.contains($0.id)
+                && $0.ref.paths.contains { $0.hasPrefix(root + "/") }
+        }
+        let owned = Set(inside.flatMap(\.ref.paths).compactMap { roots.rowPath(for: $0)?.row })
+            .union(roots.roots.map(\.path))
+        let named = inside.reduce(Int64(0)) { $0 + ($1.size ?? 0) }
+        let whole = row.ref.kind == .caches ? size(root) : nil
+        var accounted = named
+        var other: Int64 = 0
+        var lifted: [DiskItem] = []
+        for name in ((try? FileManager.default.contentsOfDirectory(atPath: root)) ?? []).sorted() {
+            if let whole, whole.bytes - accounted < floor { break }
+            let path = root + "/" + name
+            var st = stat()
+            guard !owned.contains(path), lstat(path, &st) == 0 else { continue }
+            let isDirectory = st.st_mode & S_IFMT == S_IFDIR
+            let bytes = isDirectory ? probe(path) ?? 0 : Int64(st.st_blocks) * 512
+            accounted += bytes
+            guard isDirectory, bytes >= floor else {
+                other += bytes
+                continue
+            }
+            var big = DiskItem(ref: .init(path: path, kind: row.ref.kind, name: name), touched: .distantPast)
+            big.size = bytes
+            big.method = .dirStats
+            big.stale = false
+            big.scannedAt = now
+            big.touched = Self.signal(for: big)
+            big.signalAtScan = big.touched
+            lifted.append(big)
+        }
+        var out = row
+        out.stale = false
+        out.changedAt = nil
+        out.scannedAt = now
+        out.size = whole.map { max(0, $0.bytes - named - lifted.reduce(0) { $0 + ($1.size ?? 0) }) } ?? other
+        out.method = whole?.method ?? .dirStats
+        out.nested = lifted.isEmpty ? nil : lifted.map(\.ref.name)
+        out.touched = Self.signal(for: out)
+        out.signalAtScan = out.touched
+        return (out, lifted)
     }
 
     /// The build folders a checkout holds, found without walking it: each

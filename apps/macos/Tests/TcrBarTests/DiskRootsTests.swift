@@ -16,59 +16,67 @@ final class DiskRootsTests: XCTestCase {
         try? FileManager.default.removeItem(atPath: root)
     }
 
-    func testGroupKeysFoldTheGeneratedPartOnly() {
+    func testPatternsMatchTheirLeftoversAndNothingElse() {
+        func label(_ name: String) -> String? {
+            DiskLeftoverPattern.temp.first { $0.matches(name) }?.label
+        }
+        XCTAssertEqual(label("playwright_chromiumdev_profile-AbC123"), "Playwright profiles")
+        XCTAssertEqual(label("playwright-artifacts-3aF9xQ"), "Playwright artifacts")
         XCTAssertEqual(
-            DiskRoots.groupKey("playwright_chromiumdev_profile-AbC123"), "playwright_chromiumdev_profile-*")
-        XCTAssertEqual(DiskRoots.groupKey("code_sign_clone.aB3xYz"), "code_sign_clone.*")
-        XCTAssertEqual(DiskRoots.groupKey("scoped_dir12345_678"), "scoped_dir#_#")
-        XCTAssertEqual(
-            DiskRoots.groupKey("com.google.Chrome.code_sign_clone"), "com.google.Chrome.code_sign_clone")
-        XCTAssertEqual(DiskRoots.groupKey("Homebrew"), "Homebrew")
-        XCTAssertEqual(
-            DiskRoots.groupKey("com.apple.AMPLibraryAgent"), "com.apple.AMPLibraryAgent", "a CamelCase name")
-        XCTAssertEqual(DiskRoots.groupKey("tmp.aBcDeF"), "tmp.*")
-        XCTAssertEqual(DiskRoots.groupKey("mark-17.log"), "mark-#.log")
+            label("com.google.Chrome.code_sign_clone"), "Chrome launch copies", "the heap, not a profile")
+        XCTAssertEqual(label("com.google.Chrome.x1Yz2W"), "Chrome temp profiles")
+        XCTAssertEqual(label("scoped_dir12345_678"), "Chromedriver profiles")
+        XCTAssertEqual(label("puppeteer_dev_chrome_profile-Qq1Ww2"), "Puppeteer profiles")
+        XCTAssertNil(label("com.google.Chrome"), "a cache named for the app is not a leftover")
+        XCTAssertNil(label("TemporaryDirectory.aBcDeF"))
+        XCTAssertNil(label("playwright_"), "a bare prefix matches nothing")
+        XCTAssertNil(
+            DiskLeftoverPattern.agentBrowser.first { $0.matches("auth") }, "saved logins are never a leftover"
+        )
     }
 
-    func testListingMakesRowsGroupsLinksAndLaunchCopyHeaps() throws {
+    /// A checkout is a row, a link is a link, each pattern is one row, and
+    /// everything else in a root is its one "other" row.
+    func testListingMakesCheckoutsLinksPatternsAndOneOtherRowPerRoot() throws {
         let worktrees = try dir("worktrees")
         let personal = try dir("personal")
         let git = try dir("git")
         let caches = try dir("caches")
-        _ = try dir("worktrees/feature-a")
-        _ = try dir("worktrees/feature-b")
-        _ = try dir("personal/app")
+        _ = try dir("worktrees/feature-a/.git")
+        _ = try dir("worktrees/feature-b/.git")
+        _ = try dir("worktrees/scratch.target")
+        _ = try dir("personal/app/.git")
         try FileManager.default.createSymbolicLink(
             atPath: git + "/app", withDestinationPath: personal + "/app")
         for suffix in ["AbC123", "XyZ789", "Qq1Ww2"] {
             _ = try dir("caches/playwright_chromiumdev_profile-\(suffix)")
         }
         _ = try dir("caches/Homebrew")
+        _ = try dir("caches/TemporaryDirectory.aBcDeF")
         for index in 0..<3 {
             _ = try dir("caches/com.example.Thing.code_sign_clone/code_sign_clone.\(index)aBcDeF")
         }
         let roots = DiskRoots(roots: [
             DiskRoot(kind: .worktrees, path: worktrees), DiskRoot(kind: .checkouts, path: personal),
             DiskRoot(kind: .checkouts, path: git),
-            DiskRoot(kind: .caches, path: caches, groupsLookAlikes: true),
+            DiskRoot(kind: .caches, path: caches, patterns: DiskLeftoverPattern.temp),
         ])
         let listed = roots.list().map(\.ref)
-        let byName = Dictionary(grouping: listed, by: \.name).compactMapValues {
-            $0.first { $0.linkTarget == nil }
-        }
-        XCTAssertEqual(listed.filter { $0.name == "app" }.count, 2, "the checkout and its link are both rows")
         XCTAssertEqual(
-            Set(byName.keys),
+            listed.map(\.name).sorted(),
             [
-                "feature-a", "feature-b", "app", "playwright_chromiumdev_profile-…", "Homebrew",
-                "com.example.Thing.code_sign_clone",
+                "Chrome launch copies", "Playwright profiles", "app", "app", "feature-a", "feature-b",
+                "other",
+                "other",
             ])
-        let link = try XCTUnwrap(roots.list().first { $0.ref.linkTarget != nil })
         XCTAssertEqual(
-            link.ref.linkTarget, personal + "/app", "a symlinked checkout must say where it points")
-        XCTAssertEqual(byName["playwright_chromiumdev_profile-…"]?.members.count, 3)
-        XCTAssertEqual(byName["com.example.Thing.code_sign_clone"]?.members.count, 3)
-        XCTAssertEqual(byName["Homebrew"]?.members, [])
+            Set(listed.filter { $0.name == DiskRoots.restName }.map(\.path)), [worktrees, caches],
+            "personal and git hold only rows, so they have no other row")
+        XCTAssertTrue(listed.filter { $0.name == DiskRoots.restName }.allSatisfy { roots.isRest($0) })
+        let link = try XCTUnwrap(listed.first { $0.linkTarget != nil })
+        XCTAssertEqual(link.linkTarget, personal + "/app", "a symlinked checkout must say where it points")
+        XCTAssertEqual(listed.first { $0.name == "Playwright profiles" }?.members.count, 3)
+        XCTAssertEqual(listed.first { $0.name == "Chrome launch copies" }?.members.count, 3)
     }
 
     func testARootInsideAnotherRootIsNotAlsoARowOfIt() throws {
