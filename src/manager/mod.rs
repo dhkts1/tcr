@@ -126,7 +126,8 @@ pub const WIRE_SESSIONS_REFRESH: std::time::Duration = std::time::Duration::from
 /// How long the bound-token flusher waits after a change before it saves: a checkpoint, not a
 /// debounce. The file holds up to `BOUND_TOKEN_CAP` tokens, several megabytes, and gains one on
 /// nearly every assistant turn, so a minute's cadence rewrote all of it once or twice a minute
-/// for as long as anyone was working: about 8 MB each time on a live proxy. A clean shutdown
+/// for as long as anyone was working: about 8 MB each time on a live proxy in file format 2,
+/// about a third of that in format 3 (`crate::stores::bound_tokens`). A clean shutdown
 /// writes the map whatever the cadence; what this bounds is a crash or SIGKILL, which loses at
 /// most this long of newly minted tokens, whose conversations then route as they did before
 /// this map existed.

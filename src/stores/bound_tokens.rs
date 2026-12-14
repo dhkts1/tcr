@@ -26,8 +26,8 @@
 //!
 //! 1. **A token is stored HASHED, never verbatim.** A thinking signature is Anthropic's
 //!    attestation over model output and a message id names a conversation; neither belongs in a
-//!    cache file on disk. Only equality is ever needed, so [`hash_token`] (SHA-256, hex) is
-//!    enough, and the file then carries nothing that can be replayed anywhere.
+//!    cache file on disk. Only equality is ever needed, so [`hash_token`] (the first 128 bits of
+//!    SHA-256, hex) is enough, and the file then carries nothing that can be replayed anywhere.
 //! 2. **It stores an account IDENTITY, never the index.** The live map is keyed on positions
 //!    into the account list; a position restored against a reordered list names a DIFFERENT
 //!    account — and here that is worse than a cold cache, because it pins the conversation to
@@ -42,6 +42,14 @@
 //! proxy already writes one: the name is on the wire, the contents are not. Its FORMAT VERSION
 //! is bumped instead, so a file written by the advisor-only build is ignored wholesale rather
 //! than read as though its verbatim ids were hashes.
+//!
+//! The map sits at [`BOUND_TOKEN_CAP`] on a busy proxy and the whole file is rewritten on every
+//! checkpoint, so its bytes per token are the cost that matters. Measured on a live proxy
+//! 2026-12-14: 65,536 tokens, 7,865,144 bytes, 4,194,304 of them the 64-character hashes and most
+//! of the rest the field names repeated per token. Version 3 keys a token by 128 bits and writes
+//! each account's tokens of one kind as `[hash, gap]` pairs, so a token costs about a third of
+//! that. A version-2 file is still read, its hashes cut to the shorter key, so the restart that
+//! installs this format keeps the pins it is there to keep.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -80,8 +88,21 @@ pub const FILE_NAME: &str = "server-tool-pins.json";
 /// Bumped whenever the meaning of a field changes; a file written by a different version is
 /// ignored wholesale rather than half-read. **2** since tokens are stored hashed, carry a
 /// [`BoundTokenKind`], and reference their account by slot — a version-1 file's verbatim ids
-/// would otherwise be compared against hashes and match nothing, silently.
-const FORMAT_VERSION: u32 = 2;
+/// would otherwise be compared against hashes and match nothing, silently. **3** since the key
+/// is 128 bits and tokens are grouped ([`StoredGroup`]).
+const FORMAT_VERSION: u32 = 3;
+
+/// The format before [`FORMAT_VERSION`] 3, still read by [`load`]: its tokens carry the full
+/// 64-character hash, whose first [`KEY_HEX_LEN`] characters are today's key.
+const PREVIOUS_FORMAT_VERSION: u32 = 2;
+
+/// Characters in a [`hash_token`] key: 128 bits of SHA-256 as hex.
+///
+/// 128 bits and not 256 because the file is rewritten whole and the hash was over half of it.
+/// The map holds at most [`BOUND_TOKEN_CAP`] keys, about 2^16, so the chance of any two sharing a
+/// 128-bit prefix is about 2^-97. A collision would hold one conversation to the account another
+/// one's token names, which is a diverted turn, not a failure.
+const KEY_HEX_LEN: usize = 32;
 
 /// What kind of account-bound state a token is. Diagnostic rather than behavioural — every kind
 /// pins identically — so a log line and a file can say WHICH binding held a conversation, and a
@@ -115,17 +136,18 @@ impl BoundTokenKind {
     }
 }
 
-/// The hash a token is keyed by, everywhere: SHA-256, lowercase hex.
+/// The hash a token is keyed by, everywhere: the first [`KEY_HEX_LEN`] lowercase hex characters
+/// of its SHA-256.
 ///
 /// The live map uses it too, not only the file. A signature is several hundred bytes and there
-/// is one per assistant turn, so hashing at the door bounds the map's memory at 64 bytes a key
+/// is one per assistant turn, so hashing at the door bounds the map's memory at 32 bytes a key
 /// — and means a heap dump of this process no longer carries Anthropic's attestations either.
 pub fn hash_token(token: &str) -> String {
     let mut digest = Sha256::new();
     digest.update(token.as_bytes());
     let out = digest.finalize();
-    let mut hex = String::with_capacity(out.len() * 2);
-    for byte in out {
+    let mut hex = String::with_capacity(KEY_HEX_LEN);
+    for byte in out.iter().take(KEY_HEX_LEN / 2) {
         use crate::base::log_err::LogErr as _;
         use std::fmt::Write as _;
         // Infallible on a String; logged rather than dropped to satisfy the lint.
@@ -134,10 +156,8 @@ pub fn hash_token(token: &str) -> String {
     hex
 }
 
-/// One persisted token: its hash, its kind, the slot of the account that minted it, and when.
-///
-/// Field names are short because there are up to [`BOUND_TOKEN_CAP`] of these in one file and
-/// the key is already a 64-character hash — see the size measurement in the tests.
+/// One token: its hash, its kind, the slot of the account that minted it, and when. What a
+/// [`Snapshot`] holds before [`prepare`] groups it, and what a version-2 file stored per token.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct StoredBoundToken {
     /// [`hash_token`] of the token as it appears in the conversation.
@@ -195,7 +215,29 @@ pub struct BoundTokenFile {
     pub saved_at_ms: i64,
     /// Every account any token in this file was minted on, once each.
     pub accounts: Vec<StoredAccount>,
-    pub tokens: Vec<StoredBoundToken>,
+    pub groups: Vec<StoredGroup>,
+}
+
+/// Every token one account minted of one kind, oldest first.
+///
+/// Grouped so the account and kind are written once per group instead of once per token, and
+/// each token is a `[hash, gap]` pair rather than an object repeating four field names.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct StoredGroup {
+    /// Index into [`BoundTokenFile::accounts`].
+    pub account: usize,
+    pub kind: BoundTokenKind,
+    /// `[hash, gap]`: the gap is the token's mint time in epoch ms minus the previous token's in
+    /// this group, and the first token's is its mint time itself. A gap is a few digits where
+    /// an epoch-ms stamp is thirteen.
+    pub tokens: Vec<(String, i64)>,
+}
+
+/// A [`PREVIOUS_FORMAT_VERSION`] file: one object per token. Read only, by [`load`].
+#[derive(Deserialize)]
+struct PreviousFile {
+    accounts: Vec<StoredAccount>,
+    tokens: Vec<StoredBoundToken>,
 }
 
 /// What a [`load`] made of the file — every field except `tokens` exists so the caller can say
@@ -268,73 +310,77 @@ impl Snapshot {
 }
 
 /// Write `snapshot` to `path` atomically at `0600`, keeping at most [`BOUND_TOKEN_CAP`] tokens
-/// (newest first). The file's account table lists only accounts a kept token names, in the
-/// order the hash-sorted tokens first name them, so the bytes do not depend on the order the
+/// (the newest). Tokens are ordered by mint time, then hash; the account table and the groups
+/// are in the order those tokens first name them, so the bytes do not depend on the order the
 /// snapshot was built in.
 ///
-/// Serialized COMPACT, not pretty: at the cap this file is megabytes, and pretty-printing one
-/// token per four lines roughly triples it for a file no one reads by eye. Returns how many
-/// tokens landed. The caller decides what a failure means; it is never fatal here.
+/// Serialized COMPACT, not pretty: at the cap this file is megabytes, and pretty-printing it
+/// roughly triples it for a file no one reads by eye. Returns how many tokens landed. The
+/// caller decides what a failure means; it is never fatal here.
 pub fn save(path: &Path, snapshot: Snapshot, now_ms: i64) -> Result<usize, ConfigError> {
     prepare(snapshot)?.write(path, now_ms)
 }
 
-/// What [`save`] writes, before the write: the kept tokens in hash order and the account table
-/// they name. Split from the write so a periodic save can hash it first and write nothing when
-/// it is what the last write put on disk ([`crate::stores::save_gate`]).
+/// What [`save`] writes, before the write: the kept tokens, grouped, and the account table they
+/// name. Split from the write so a periodic save can hash it first and write nothing when it is
+/// what the last write put on disk ([`crate::stores::save_gate`]).
 #[derive(Debug)]
 pub struct Prepared {
     accounts: Vec<StoredAccount>,
-    tokens: Vec<StoredBoundToken>,
+    groups: Vec<StoredGroup>,
+    count: usize,
 }
 
 impl Prepared {
     /// The hash of everything [`Self::write`] puts in the file but its `savedAtMs`.
     pub fn content_hash(&self) -> Result<u64, serde_json::Error> {
-        crate::stores::save_gate::content_hash(&(&self.accounts, &self.tokens))
+        crate::stores::save_gate::content_hash(&(&self.accounts, &self.groups))
     }
 
     /// How many tokens the file will hold.
     pub const fn len(&self) -> usize {
-        self.tokens.len()
+        self.count
     }
 
     /// Whether the file will hold no token.
     pub const fn is_empty(&self) -> bool {
-        self.tokens.is_empty()
+        self.count == 0
     }
 
     /// Write the file to `path`, stamped `now_ms`. Returns how many tokens landed.
     pub fn write(self, path: &Path, now_ms: i64) -> Result<usize, ConfigError> {
-        let count = self.tokens.len();
         let file = BoundTokenFile {
             version: FORMAT_VERSION,
             saved_at_ms: now_ms,
             accounts: self.accounts,
-            tokens: self.tokens,
+            groups: self.groups,
         };
         write_cache(path, &file, Layout::Compact)?;
-        Ok(count)
+        Ok(self.count)
     }
 }
 
-/// Cap and order `snapshot` as [`save`] writes it. See [`save`] for the rules.
+/// Cap, order and group `snapshot` as [`save`] writes it. See [`save`] for the rules.
 pub fn prepare(snapshot: Snapshot) -> Result<Prepared, ConfigError> {
     let Snapshot {
         accounts,
         mut tokens,
     } = snapshot;
-    if tokens.len() > BOUND_TOKEN_CAP {
-        tokens.sort_by_key(|t| std::cmp::Reverse(t.ms));
-        tokens.truncate(BOUND_TOKEN_CAP);
-    }
-    // Stable order keeps the write byte-identical when nothing changed.
-    tokens.sort_by(|a, b| a.hash.cmp(&b.hash));
+    // Oldest first, so the cap drops from the front and each group's gaps are never negative.
+    // The hash breaks ties, which makes the order total and the write byte-identical when
+    // nothing changed.
+    tokens.sort_unstable_by(|a, b| a.ms.cmp(&b.ms).then_with(|| a.hash.cmp(&b.hash)));
+    let excess = tokens.len().saturating_sub(BOUND_TOKEN_CAP);
+    tokens.rotate_left(excess);
+    tokens.truncate(tokens.len() - excess);
+    let count = tokens.len();
 
     let mut unplaced: Vec<Option<StoredAccount>> = accounts.into_iter().map(Some).collect();
     let mut placed: Vec<Option<usize>> = vec![None; unplaced.len()];
     let mut table: Vec<StoredAccount> = Vec::new();
-    for token in &mut tokens {
+    // Each group with the mint time of the last token pushed to it, which the next gap is from.
+    let mut groups: Vec<(StoredGroup, i64)> = Vec::new();
+    for token in tokens {
         let from = token.account;
         let to = if let Some(to) = placed.get(from).copied().flatten() {
             to
@@ -351,12 +397,77 @@ pub fn prepare(snapshot: Snapshot) -> Result<Prepared, ConfigError> {
             }
             to
         };
-        token.account = to;
+        let at = if let Some(at) = groups
+            .iter()
+            .position(|(group, _)| group.account == to && group.kind == token.kind)
+        {
+            at
+        } else {
+            groups.push((
+                StoredGroup {
+                    account: to,
+                    kind: token.kind,
+                    tokens: Vec::new(),
+                },
+                0,
+            ));
+            groups.len() - 1
+        };
+        if let Some((group, last_ms)) = groups.get_mut(at) {
+            group
+                .tokens
+                .push((token.hash, token.ms.saturating_sub(*last_ms)));
+            *last_ms = token.ms;
+        }
     }
     Ok(Prepared {
         accounts: table,
-        tokens,
+        groups: groups.into_iter().map(|(group, _)| group).collect(),
+        count,
     })
+}
+
+/// The file at `path` as accounts and per-token records, whichever supported version wrote it.
+///
+/// A [`PREVIOUS_FORMAT_VERSION`] file is read only when the current one cannot be, and its
+/// hashes are cut to [`KEY_HEX_LEN`]: the first 32 characters of a digest's hex are the hex of
+/// its first 16 bytes, exactly what [`hash_token`] now makes. When neither version reads, the
+/// reason given is the current version's, which names the version the file has.
+fn read_tokens(path: &Path) -> CacheRead<(Vec<StoredAccount>, Vec<StoredBoundToken>)> {
+    let reason = match read_cache::<BoundTokenFile>(path, FORMAT_VERSION) {
+        CacheRead::Read(file) => {
+            let mut tokens = Vec::new();
+            for group in file.groups {
+                let mut ms: i64 = 0;
+                for (hash, gap) in group.tokens {
+                    ms = ms.saturating_add(gap);
+                    tokens.push(StoredBoundToken {
+                        hash,
+                        kind: group.kind,
+                        account: group.account,
+                        ms,
+                    });
+                }
+            }
+            return CacheRead::Read((file.accounts, tokens));
+        }
+        CacheRead::Missing => return CacheRead::Missing,
+        CacheRead::Degraded(reason) => reason,
+    };
+    match read_cache::<PreviousFile>(path, PREVIOUS_FORMAT_VERSION) {
+        CacheRead::Read(file) => {
+            let mut tokens = file.tokens;
+            for token in &mut tokens {
+                // Never panics: a hash shorter than the key, or one that is not ASCII at the cut,
+                // is kept whole and simply matches nothing.
+                if token.hash.is_char_boundary(KEY_HEX_LEN) {
+                    token.hash.truncate(KEY_HEX_LEN);
+                }
+            }
+            CacheRead::Read((file.accounts, tokens))
+        }
+        CacheRead::Missing | CacheRead::Degraded(_) => CacheRead::Degraded(reason),
+    }
 }
 
 /// Read `path` and resolve each token's account against `accounts`, dropping anything stale or
@@ -366,7 +477,7 @@ pub fn prepare(snapshot: Snapshot) -> Result<Prepared, ConfigError> {
 pub fn load(path: &Path, accounts: &[Account], now_ms: i64, ttl_ms: i64) -> LoadReport {
     // The advisor-only build's file has neither `accounts` nor `tokens`; `read_cache` reads
     // the version first, so it is refused for its version and not as a missing field.
-    let file: BoundTokenFile = match read_cache(path, FORMAT_VERSION) {
+    let (stored_accounts, tokens) = match read_tokens(path) {
         CacheRead::Read(file) => file,
         CacheRead::Missing => return LoadReport::default(),
         CacheRead::Degraded(reason) => {
@@ -378,14 +489,13 @@ pub fn load(path: &Path, accounts: &[Account], now_ms: i64, ttl_ms: i64) -> Load
     };
 
     // Resolve each identity in the file's table ONCE, however many tokens reference it.
-    let resolved: Vec<Resolved> = file
-        .accounts
+    let resolved: Vec<Resolved> = stored_accounts
         .iter()
         .map(|stored| identity::resolve(accounts.iter().enumerate(), &stored.probe()))
         .collect();
 
     let mut report = LoadReport::default();
-    for token in file.tokens {
+    for token in tokens {
         if now_ms.saturating_sub(token.ms) > ttl_ms {
             report.expired += 1;
             continue;
@@ -458,49 +568,12 @@ mod tests {
         super::save(path, records(entries), now_ms)
     }
 
-    /// The file `save` wrote before [`Snapshot`] existed, rebuilt here as the reference: copy
-    /// every record, keep the newest at the cap, sort by hash, then build the account table by
-    /// comparing each record's identity against it.
-    fn file_before_snapshot(
-        entries: &[(String, BoundTokenKind, StoredAccount, i64)],
-        now_ms: i64,
-    ) -> String {
-        let mut tokens = entries.to_vec();
-        if tokens.len() > BOUND_TOKEN_CAP {
-            tokens.sort_by_key(|(_, _, _, ms)| std::cmp::Reverse(*ms));
-            tokens.truncate(BOUND_TOKEN_CAP);
-        }
-        tokens.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut accounts: Vec<StoredAccount> = Vec::new();
-        let mut stored = Vec::with_capacity(tokens.len());
-        for (hash, kind, account, ms) in tokens {
-            let slot = if let Some(slot) = accounts.iter().position(|a| *a == account) {
-                slot
-            } else {
-                accounts.push(account);
-                accounts.len() - 1
-            };
-            stored.push(StoredBoundToken {
-                hash,
-                kind,
-                account: slot,
-                ms,
-            });
-        }
-        serde_json::to_string(&BoundTokenFile {
-            version: FORMAT_VERSION,
-            saved_at_ms: now_ms,
-            accounts,
-            tokens: stored,
-        })
-        .expect("serialize the reference file")
-    }
-
-    /// Building the file from a [`Snapshot`] changes what a flush copies, never what it writes:
-    /// byte for byte the file the record-copying `save` wrote, under the cap and over it, with
-    /// two slots holding one identity and tokens arriving in no particular order.
+    /// The bytes depend on the map, not on the order a snapshot was built in, so the save gate's
+    /// content hash sees an unchanged map as unchanged. Checked under the cap and over it, with
+    /// two slots holding one identity, both kinds, and mint times that tie, including at the
+    /// cap's edge, where which of two equal-aged tokens is kept must not depend on input order.
     #[test]
-    fn a_snapshot_writes_the_same_bytes_as_the_record_copies_did() {
+    fn the_order_a_snapshot_is_built_in_does_not_change_the_bytes() {
         let now = 1_000_000_000;
         let identities = [
             stored_account("a@example.com", "uuid-a"),
@@ -527,16 +600,22 @@ mod tests {
                         &format!("tok_fake_{}", next()),
                         kind,
                         identities[n % identities.len()].clone(),
-                        now - n as i64,
+                        // About 65 tokens share each mint time.
+                        now - (next() % 1_000) as i64,
                     )
                 })
                 .collect();
-            let path = tmp("same-bytes");
+            let path = tmp("order");
             save(&path, &entries, now).expect("save");
+            let first = std::fs::read_to_string(&path).expect("read the file");
+            let mut reordered = entries;
+            reordered.reverse();
+            reordered.rotate_left(count / 3);
+            save(&path, &reordered, now).expect("save reordered");
             assert_eq!(
-                std::fs::read_to_string(&path).expect("read the file"),
-                file_before_snapshot(&entries, now),
-                "{count} tokens: the file must match the record-copying save byte for byte"
+                std::fs::read_to_string(&path).expect("read the file again"),
+                first,
+                "{count} tokens: the same map in another order must write the same bytes"
             );
         }
     }
@@ -792,20 +871,37 @@ mod tests {
     /// The assertion is a ceiling with room in it, not the measurement: the exact size is
     /// printed so a reader can see it move. If a change pushes it past the ceiling, that is a
     /// decision about the cap and the flush interval, not a number to quietly raise.
+    ///
+    /// The map is shaped like the live one measured 2026-12-14 (4 accounts, about 61% message
+    /// ids and 39% thinking signatures), with mint times spread over the whole TTL, which makes
+    /// the gaps wider than the live file's 19 hours did. That live file was 7,865,144 bytes in
+    /// format 2; the 3.5 MiB ceiling is what format 3 was built to stay under.
     #[test]
     fn a_full_map_is_measured_on_disk() {
         let path = tmp("at-cap");
-        let now = 1_000_000;
-        let accounts: Vec<StoredAccount> = (0..8)
+        let now: i64 = 1_765_700_000_000;
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let accounts: Vec<StoredAccount> = (0..4)
             .map(|n| stored_account(&format!("account{n}@example.com"), &format!("uuid-{n}")))
             .collect();
         let tokens: Vec<(String, BoundTokenKind, StoredAccount, i64)> = (0..BOUND_TOKEN_CAP)
             .map(|n| {
+                let kind = if next() % 100 < 61 {
+                    BoundTokenKind::MessageId
+                } else {
+                    BoundTokenKind::ThinkingSignature
+                };
                 entry(
-                    &format!("sig_fake_{n}"),
-                    BoundTokenKind::ThinkingSignature,
-                    accounts[n % accounts.len()].clone(),
-                    now - n as i64,
+                    &format!("tok_fake_{n}"),
+                    kind,
+                    accounts[(next() % 4) as usize].clone(),
+                    now - (next() % BOUND_TOKEN_TTL_MS as u64) as i64,
                 )
             })
             .collect();
@@ -814,17 +910,66 @@ mod tests {
         let bytes = std::fs::metadata(&path).expect("stat").len();
         println!("bound-token file at cap ({BOUND_TOKEN_CAP} tokens): {bytes} bytes");
         assert!(
-            bytes < 8 * 1024 * 1024,
-            "a full map is {bytes} bytes, past the 8 MB the cap was chosen against"
+            bytes < 3_670_016,
+            "a full map is {bytes} bytes, past the 3.5 MiB format 3 was built to stay under"
         );
 
-        // And it still reads back whole.
-        let live: Vec<Account> = (0..8)
+        // And it still reads back whole, every token at its own mint time.
+        let live: Vec<Account> = (0..4)
             .map(|n| account(&format!("account{n}@example.com"), &format!("uuid-{n}")))
             .collect();
         let report = load(&path, &live, now, BOUND_TOKEN_TTL_MS);
         assert_eq!(report.degraded, None);
         assert_eq!(report.tokens.len(), BOUND_TOKEN_CAP);
+        for (hash, kind, account, ms) in &tokens {
+            let slot = accounts
+                .iter()
+                .position(|a| a == account)
+                .expect("the token's account is in the list");
+            assert_eq!(
+                report.tokens.get(hash).copied(),
+                Some((slot, *kind, *ms)),
+                "every token must read back with its account, kind and mint time"
+            );
+        }
+    }
+
+    /// The restart that installs format 3 finds a format-2 file, with full 64-character hashes,
+    /// on disk. Refusing it would drop every pin at exactly the restart the file exists for, so
+    /// it is read and each hash cut to the shorter key, which then matches the same token.
+    #[test]
+    fn a_version_two_file_restores_under_the_shorter_key() {
+        use sha2::Digest as _;
+        use std::fmt::Write as _;
+
+        let path = tmp("v2");
+        let now = 1_000_000;
+        let mut full = String::new();
+        for byte in Sha256::digest(b"sig_fake_1").as_slice() {
+            write!(full, "{byte:02x}").expect("format a byte");
+        }
+        assert_eq!(full.len(), 64);
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"version":2,"savedAtMs":{now},"accounts":[{{"name":"a@example.com","accountUuid":"uuid-a","orgUuid":"org-1"}}],"tokens":[{{"hash":"{full}","kind":"sig","account":0,"ms":{now}}}]}}"#
+            ),
+        )
+        .expect("write a v2 file");
+
+        let report = load(
+            &path,
+            &[account("a@example.com", "uuid-a")],
+            now,
+            BOUND_TOKEN_TTL_MS,
+        );
+        assert_eq!(report.degraded, None, "a version-2 file must be read");
+        assert_eq!(hash_token("sig_fake_1").len(), 32, "the key is 128 bits");
+        assert_eq!(
+            report.tokens.get(&hash_token("sig_fake_1")).copied(),
+            Some((0, BoundTokenKind::ThinkingSignature, now)),
+            "the restored token must match under the key this build makes"
+        );
     }
 
     /// Over the cap, the OLDEST mints are the ones that do not reach disk.
