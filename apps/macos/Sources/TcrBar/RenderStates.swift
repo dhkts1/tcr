@@ -1371,7 +1371,13 @@ enum RenderStates {
             return host.fittingSize
         }
         let closed = size()
-        let longNotice = String(repeating: "An example route is unavailable. ", count: 8)
+        // Long enough to make the banner's tab the TALLEST tab. The panel is as
+        // tall as its tallest tab (`TallestTabLayout`, #514), so a banner on a
+        // shorter tab moves nothing and this positive control failed for a
+        // reason that was not the banner: at 8 repeats `closed`, `polled` and
+        // `reopened` all measured 664 pt, while the banner drew fine. 60 repeats
+        // is about 25 lines, taller than any tab a fixture draws.
+        let longNotice = String(repeating: "An example route is unavailable. ", count: 60)
         if sessions {
             snapshot.observeSessionsLine(longNotice)
         } else {
@@ -1387,7 +1393,9 @@ enum RenderStates {
         let reopened = size()
         guard reopened.height > closed.height else {
             FileHandle.standardError.write(
-                Data("Codex banner check: reopening did not show the new banner\n".utf8))
+                Data(
+                    "Codex banner check: reopening did not show the new banner (closed \(closed.height), polled \(polled.height), reopened \(reopened.height))\n"
+                        .utf8))
             return false
         }
         if sessions { snapshot.observeSessionsLine(nil) } else { snapshot.observe(nil) }
