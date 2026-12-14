@@ -622,6 +622,8 @@ pub struct Manager {
     /// before the first post-wake send checks out one the sleep killed. See
     /// [`crate::clients::wake`] for why the pool's own idle timers cannot.
     wake: crate::clients::wake::WakeDetector,
+    /// The client the Claude and Codex reset claims send on ([`resets::reset_client`]).
+    reset_client: crate::clients::wake::SleepAwareClient<reqwest::Client>,
     upstream: String,
     /// Where a Codex account's requests go ([`config::Config::codex_upstream`]). Read
     /// through [`Self::upstream_for`]; `upstream` above stays the Anthropic origin.

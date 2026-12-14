@@ -216,12 +216,12 @@ impl Manager {
                 self.check_reset_owner(idx, &identity)?;
                 self.ensure_fresh(idx).await;
                 self.check_reset_owner(idx, &identity)?;
-                let client = crate::base::http_client::builder()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .timeout(Duration::from_secs(10))
-                    .build()
-                    .map_err(|error| ResetFailure::transport(CodexResetError::Failed, error))?;
+                let client = self.reset_client.get().ok_or_else(|| {
+                    ResetFailure::because(
+                        CodexResetError::Failed,
+                        "the HTTP client could not be built".to_owned(),
+                    )
+                })?;
                 let url = format!(
                     "{}{CONSUME_PATH}",
                     self.upstream_for(Provider::Codex).trim_end_matches('/')
@@ -236,6 +236,7 @@ impl Manager {
                     self.check_reset_owner(idx, &identity)?;
                     let mut request = client
                         .post(&url)
+                        .timeout(super::CLAIM_TIMEOUT)
                         .bearer_auth(credential.access_token)
                         .header(
                             reqwest::header::USER_AGENT,

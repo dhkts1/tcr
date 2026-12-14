@@ -12,28 +12,23 @@ use tcr_status_wire::{AccountAccess, MemberProgram};
 use super::OAUTH_USAGE_BETA;
 
 /// Model-selector endpoint, asked with `programs=1` so it lists the account's programs.
-const ACCESS_URL: &str = "https://api.anthropic.com/api/model_selector/cc?programs=1";
+pub const ACCESS_URL: &str = "https://api.anthropic.com/api/model_selector/cc?programs=1";
 
 /// The `anthropic-client-platform` Claude Code's CLI sends. Without it the endpoint
 /// answers 200 and leaves `member_programs` out for every account (measured 2026-12-04).
 const CLIENT_PLATFORM: &str = "claude_code_cli";
 
-/// Fetch `access_token`'s programs and models from the model selector (`ACCESS_URL`).
+/// Fetch `access_token`'s programs and models from the model selector at `url` ([`ACCESS_URL`]
+/// in production, a local fake in a test), on `client` ([`super::account_read_client`]).
 ///
 /// `None` when the request did not complete, came back non-2xx or did not parse: the
 /// caller learns nothing and may ask again. A 200 without `member_programs` is
 /// `Some` with `programs: None`, the endpoint declining to say.
-pub async fn fetch_access(access_token: &str) -> Option<AccountAccess> {
-    fetch_access_at(ACCESS_URL, access_token).await
-}
-
-/// [`fetch_access`] against an explicit URL, so a test can point it at a local fake.
-pub async fn fetch_access_at(url: &str, access_token: &str) -> Option<AccountAccess> {
-    let client = crate::base::http_client::builder()
-        .no_proxy()
-        .build()
-        .inspect_err(|e| tracing::warn!(error = %e, "access read: could not build the HTTP client"))
-        .ok()?;
+pub async fn fetch_access_at(
+    client: &reqwest::Client,
+    url: &str,
+    access_token: &str,
+) -> Option<AccountAccess> {
     let response = client
         .get(url)
         .header("Authorization", format!("Bearer {access_token}"))
