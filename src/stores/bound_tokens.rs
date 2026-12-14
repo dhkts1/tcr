@@ -458,49 +458,12 @@ mod tests {
         super::save(path, records(entries), now_ms)
     }
 
-    /// The file `save` wrote before [`Snapshot`] existed, rebuilt here as the reference: copy
-    /// every record, keep the newest at the cap, sort by hash, then build the account table by
-    /// comparing each record's identity against it.
-    fn file_before_snapshot(
-        entries: &[(String, BoundTokenKind, StoredAccount, i64)],
-        now_ms: i64,
-    ) -> String {
-        let mut tokens = entries.to_vec();
-        if tokens.len() > BOUND_TOKEN_CAP {
-            tokens.sort_by_key(|(_, _, _, ms)| std::cmp::Reverse(*ms));
-            tokens.truncate(BOUND_TOKEN_CAP);
-        }
-        tokens.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut accounts: Vec<StoredAccount> = Vec::new();
-        let mut stored = Vec::with_capacity(tokens.len());
-        for (hash, kind, account, ms) in tokens {
-            let slot = if let Some(slot) = accounts.iter().position(|a| *a == account) {
-                slot
-            } else {
-                accounts.push(account);
-                accounts.len() - 1
-            };
-            stored.push(StoredBoundToken {
-                hash,
-                kind,
-                account: slot,
-                ms,
-            });
-        }
-        serde_json::to_string(&BoundTokenFile {
-            version: FORMAT_VERSION,
-            saved_at_ms: now_ms,
-            accounts,
-            tokens: stored,
-        })
-        .expect("serialize the reference file")
-    }
-
-    /// Building the file from a [`Snapshot`] changes what a flush copies, never what it writes:
-    /// byte for byte the file the record-copying `save` wrote, under the cap and over it, with
-    /// two slots holding one identity and tokens arriving in no particular order.
+    /// The bytes depend on the map, not on the order a snapshot was built in, so the save gate's
+    /// content hash sees an unchanged map as unchanged. Checked under the cap and over it, with
+    /// two slots holding one identity, both kinds, and mint times that tie, including at the
+    /// cap's edge, where which of two equal-aged tokens is kept must not depend on input order.
     #[test]
-    fn a_snapshot_writes_the_same_bytes_as_the_record_copies_did() {
+    fn the_order_a_snapshot_is_built_in_does_not_change_the_bytes() {
         let now = 1_000_000_000;
         let identities = [
             stored_account("a@example.com", "uuid-a"),
@@ -527,16 +490,22 @@ mod tests {
                         &format!("tok_fake_{}", next()),
                         kind,
                         identities[n % identities.len()].clone(),
-                        now - n as i64,
+                        // About 65 tokens share each mint time.
+                        now - (next() % 1_000) as i64,
                     )
                 })
                 .collect();
-            let path = tmp("same-bytes");
+            let path = tmp("order");
             save(&path, &entries, now).expect("save");
+            let first = std::fs::read_to_string(&path).expect("read the file");
+            let mut reordered = entries;
+            reordered.reverse();
+            reordered.rotate_left(count / 3);
+            save(&path, &reordered, now).expect("save reordered");
             assert_eq!(
-                std::fs::read_to_string(&path).expect("read the file"),
-                file_before_snapshot(&entries, now),
-                "{count} tokens: the file must match the record-copying save byte for byte"
+                std::fs::read_to_string(&path).expect("read the file again"),
+                first,
+                "{count} tokens: the same map in another order must write the same bytes"
             );
         }
     }
@@ -792,20 +761,37 @@ mod tests {
     /// The assertion is a ceiling with room in it, not the measurement: the exact size is
     /// printed so a reader can see it move. If a change pushes it past the ceiling, that is a
     /// decision about the cap and the flush interval, not a number to quietly raise.
+    ///
+    /// The map is shaped like the live one measured 2026-12-14 (4 accounts, about 61% message
+    /// ids and 39% thinking signatures), with mint times spread over the whole TTL, which makes
+    /// the gaps wider than the live file's 19 hours did. That live file was 7,865,144 bytes in
+    /// format 2; the 3.5 MiB ceiling is what format 3 was built to stay under.
     #[test]
     fn a_full_map_is_measured_on_disk() {
         let path = tmp("at-cap");
-        let now = 1_000_000;
-        let accounts: Vec<StoredAccount> = (0..8)
+        let now: i64 = 1_765_700_000_000;
+        let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let accounts: Vec<StoredAccount> = (0..4)
             .map(|n| stored_account(&format!("account{n}@example.com"), &format!("uuid-{n}")))
             .collect();
         let tokens: Vec<(String, BoundTokenKind, StoredAccount, i64)> = (0..BOUND_TOKEN_CAP)
             .map(|n| {
+                let kind = if next() % 100 < 61 {
+                    BoundTokenKind::MessageId
+                } else {
+                    BoundTokenKind::ThinkingSignature
+                };
                 entry(
-                    &format!("sig_fake_{n}"),
-                    BoundTokenKind::ThinkingSignature,
-                    accounts[n % accounts.len()].clone(),
-                    now - n as i64,
+                    &format!("tok_fake_{n}"),
+                    kind,
+                    accounts[(next() % 4) as usize].clone(),
+                    now - (next() % BOUND_TOKEN_TTL_MS as u64) as i64,
                 )
             })
             .collect();
@@ -814,17 +800,66 @@ mod tests {
         let bytes = std::fs::metadata(&path).expect("stat").len();
         println!("bound-token file at cap ({BOUND_TOKEN_CAP} tokens): {bytes} bytes");
         assert!(
-            bytes < 8 * 1024 * 1024,
-            "a full map is {bytes} bytes, past the 8 MB the cap was chosen against"
+            bytes < 3_670_016,
+            "a full map is {bytes} bytes, past the 3.5 MiB format 3 was built to stay under"
         );
 
-        // And it still reads back whole.
-        let live: Vec<Account> = (0..8)
+        // And it still reads back whole, every token at its own mint time.
+        let live: Vec<Account> = (0..4)
             .map(|n| account(&format!("account{n}@example.com"), &format!("uuid-{n}")))
             .collect();
         let report = load(&path, &live, now, BOUND_TOKEN_TTL_MS);
         assert_eq!(report.degraded, None);
         assert_eq!(report.tokens.len(), BOUND_TOKEN_CAP);
+        for (hash, kind, account, ms) in &tokens {
+            let slot = accounts
+                .iter()
+                .position(|a| a == account)
+                .expect("the token's account is in the list");
+            assert_eq!(
+                report.tokens.get(hash).copied(),
+                Some((slot, *kind, *ms)),
+                "every token must read back with its account, kind and mint time"
+            );
+        }
+    }
+
+    /// The restart that installs format 3 finds a format-2 file, with full 64-character hashes,
+    /// on disk. Refusing it would drop every pin at exactly the restart the file exists for, so
+    /// it is read and each hash cut to the shorter key, which then matches the same token.
+    #[test]
+    fn a_version_two_file_restores_under_the_shorter_key() {
+        use sha2::Digest as _;
+        use std::fmt::Write as _;
+
+        let path = tmp("v2");
+        let now = 1_000_000;
+        let mut full = String::new();
+        for byte in Sha256::digest(b"sig_fake_1").as_slice() {
+            write!(full, "{byte:02x}").expect("format a byte");
+        }
+        assert_eq!(full.len(), 64);
+        std::fs::write(
+            &path,
+            format!(
+                r#"{{"version":2,"savedAtMs":{now},"accounts":[{{"name":"a@example.com","accountUuid":"uuid-a","orgUuid":"org-1"}}],"tokens":[{{"hash":"{full}","kind":"sig","account":0,"ms":{now}}}]}}"#
+            ),
+        )
+        .expect("write a v2 file");
+
+        let report = load(
+            &path,
+            &[account("a@example.com", "uuid-a")],
+            now,
+            BOUND_TOKEN_TTL_MS,
+        );
+        assert_eq!(report.degraded, None, "a version-2 file must be read");
+        assert_eq!(hash_token("sig_fake_1").len(), 32, "the key is 128 bits");
+        assert_eq!(
+            report.tokens.get(&hash_token("sig_fake_1")).copied(),
+            Some((0, BoundTokenKind::ThinkingSignature, now)),
+            "the restored token must match under the key this build makes"
+        );
     }
 
     /// Over the cap, the OLDEST mints are the ones that do not reach disk.
