@@ -150,7 +150,7 @@ enum AppIcon {
                 // are drawn as whole pixels (``diagonalPixels``): stroked,
                 // their antialiased edges turned the short red and amber
                 // ends into brown smudges. The rays start close to the hub
-                // so the diagonals are long enough to read. The hub covers
+                // so the diagonals reach far enough to read. The hub covers
                 // the 2x2 pixels round the corner nearly whole, so it stays
                 // white.
                 inner = 1.9
@@ -176,37 +176,61 @@ enum AppIcon {
             /// A diagonal ray as the whole pixels it runs through: the k-th
             /// pixel out has its centre (k + 0.5)·√2 from the canvas centre,
             /// and is lit when that centre lies within half a pixel of the
-            /// ray. Only for ``pixelHinted``, where the centre is a pixel
-            /// corner and the canvas is one point per pixel.
-            func diagonalPixels(_ index: Int, length: CGFloat) -> NSBezierPath {
+            /// ray (`core`). `flank` is the two pixels beside each step from
+            /// the second out, which a stroke of ~1.4 px would half-cover:
+            /// drawn faint, they give the staircase a stroke's mass. Only for
+            /// ``pixelHinted``, where the centre is a pixel corner and the
+            /// canvas is one point per pixel.
+            func diagonalPixels(_ index: Int, length: CGFloat) -> (
+                core: NSBezierPath, flank: NSBezierPath
+            ) {
                 let angle = 2 * Double.pi * Double(index) / Double(rays.count)
                 let sx: CGFloat = sin(angle) > 0 ? 1 : -1
                 let sy: CGFloat = cos(angle) > 0 ? 1 : -1
                 let end = inner + max(length, 0.02) * (outer - inner)
-                let path = NSBezierPath()
+                let core = NSBezierPath()
+                let flank = NSBezierPath()
                 for k in 0..<Int(size / 2) {
                     let distance = (CGFloat(k) + 0.5) * CGFloat(2).squareRoot()
                     guard distance >= inner - 0.5, distance <= end + 0.5 else { continue }
-                    path.appendRect(
-                        NSRect(
-                            x: sx > 0 ? centre.x + CGFloat(k) : centre.x - CGFloat(k) - 1,
-                            y: sy > 0 ? centre.y + CGFloat(k) : centre.y - CGFloat(k) - 1,
-                            width: 1, height: 1))
+                    let x = sx > 0 ? centre.x + CGFloat(k) : centre.x - CGFloat(k) - 1
+                    let y = sy > 0 ? centre.y + CGFloat(k) : centre.y - CGFloat(k) - 1
+                    core.appendRect(NSRect(x: x, y: y, width: 1, height: 1))
+                    if k >= 2 {
+                        flank.appendRect(NSRect(x: x - sx, y: y, width: 1, height: 1))
+                        flank.appendRect(NSRect(x: x, y: y - sy, width: 1, height: 1))
+                    }
                 }
-                return path
+                return (core, flank)
             }
+
+            // Without tracks (32 px and below) the diagonals, which carry the
+            // mark's shortest lengths, fall well short of the uprights and
+            // the eight rays read as a plus. So there every length is pulled
+            // toward full, order kept: red stays the shortest and amber the
+            // next. At 16 px the pull is strongest; no length difference is
+            // legible there, and the colours carry near and spent.
+            let reach: CGFloat = pixelHinted ? 0.6 : (small ? 0.4 : 0)
 
             if !small {
                 track.setStroke()
                 for index in rays.indices { ray(index, length: 1).stroke() }
             }
             for (index, value) in rays.enumerated() {
+                let length = reach + (1 - reach) * value.length
                 if pixelHinted, !index.isMultiple(of: 2) {
+                    let pixels = diagonalPixels(index, length: length)
+                    // Only green gets flanks: a faint red or amber pixel on
+                    // the dark body reads brown.
+                    if value.color == ready {
+                        value.color.withAlphaComponent(0.45).setFill()
+                        pixels.flank.fill()
+                    }
                     value.color.setFill()
-                    diagonalPixels(index, length: value.length).fill()
+                    pixels.core.fill()
                 } else {
                     value.color.setStroke()
-                    ray(index, length: value.length).stroke()
+                    ray(index, length: length).stroke()
                 }
             }
 
