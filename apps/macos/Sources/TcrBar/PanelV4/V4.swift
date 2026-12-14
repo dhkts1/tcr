@@ -764,15 +764,18 @@ enum V4 {
     /// rgba(148,146,141,.3)}`: the whole segment washed, no fill.
     static let stripSpentAlpha: Double = 0.55
     static let stripOffAlpha: Double = 0.3
-    /// The empty part of a live segment, in the segment's own tone at this
-    /// alpha rather than the neutral bar track. On the neutral track an
-    /// account near its limit (94% used, 6% room) drew as a dark cell with a
-    /// one-point amber line along its foot, which read as a rendering fault;
-    /// tinted, it reads as an amber gauge that is nearly empty. A segment
-    /// with room to spare is mostly fill, so the tint barely shows there.
-    /// 0.32, not the 0.22 it shipped at: at 0.22 the near-limit cell still
-    /// read as a dim grey-olive beside its full green neighbours.
-    static let stripRoomTrackAlpha: Double = 0.32
+    /// A live segment's outline, in its own tone: the empty part stays the
+    /// neutral bar track (``barTrack(_:)``) and the cell is ringed in amber,
+    /// green or red, so an account near its limit (94% used, 6% room) reads
+    /// as an amber cell that is nearly empty.
+    ///
+    /// Not a tinted track, which this replaced: amber washed over the dark
+    /// panel mixes to olive at any alpha (0.22, then 0.32, both judged on
+    /// scene 02 at full size), and the cell read as a dim khaki block beside
+    /// its green neighbours. A segment with room to spare is mostly fill, so
+    /// its outline barely shows.
+    static let stripRoomEdgeAlpha: Double = 0.75
+    static let stripRoomEdgeWidth: CGFloat = 1
     /// The least fill a live segment with any room left draws: 3 pt of 14.
     /// Exact to the pixel, 6% room is 0.8 pt, a line along the cell's foot
     /// that reads as a stray border rather than a level. A segment with no

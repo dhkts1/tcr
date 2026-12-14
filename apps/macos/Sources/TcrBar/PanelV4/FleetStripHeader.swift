@@ -138,7 +138,7 @@ struct FleetStripHeader: View {
     }
 }
 
-/// `.hseg`: a track in the account's tone (``V4/stripRoomTrackAlpha``) filled
+/// `.hseg`: a neutral track outlined in the account's tone (``V4/stripRoomEdgeAlpha``) filled
 /// from the bottom by the account's 5-hour room, or
 /// washed whole in red (out of tokens) or grey (parked, never measured).
 private struct StripSegmentView: View {
@@ -156,6 +156,16 @@ private struct StripSegmentView: View {
         }
         .frame(maxWidth: .infinity)
         .clipShape(RoundedRectangle(cornerRadius: V4.stripSegmentRadius))
+        .overlay {
+            if case .room(_, let tone) = kind {
+                RoundedRectangle(cornerRadius: V4.stripSegmentRadius)
+                    .strokeBorder(
+                        Self.color(tone).opacity(V4.stripRoomEdgeAlpha),
+                        lineWidth: V4.stripRoomEdgeWidth
+                    )
+                    .allowsHitTesting(false)
+            }
+        }
         .overlay(
             RoundedRectangle(cornerRadius: V4.stripSegmentRadius + V4.stripRingWidth)
                 .strokeBorder(Tok.ink, lineWidth: V4.stripRingWidth)
@@ -167,7 +177,7 @@ private struct StripSegmentView: View {
 
     private var background: Color {
         switch kind {
-        case .room(_, let tone): return Self.color(tone).opacity(V4.stripRoomTrackAlpha)
+        case .room: return Tok.ink.opacity(V4.barTrackAlpha)
         case .outOfTokens: return Tok.spent.opacity(V4.stripSpentAlpha)
         case .off: return Tok.mute.opacity(V4.stripOffAlpha)
         }
