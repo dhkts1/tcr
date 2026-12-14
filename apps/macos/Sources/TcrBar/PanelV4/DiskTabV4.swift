@@ -139,13 +139,13 @@ struct DiskTabV4: View {
     var home = NSHomeDirectory()
 
     /// Fixed columns, sized from their worst cases ("999.9 GB", "11mo", "Remove").
-    static let sizeColumn: CGFloat = 62
-    static let ageColumn: CGFloat = 34
-    static let actionColumn: CGFloat = 60
-    static let rowsShown = 8
+    static let sizeColumn = V4.diskSizeColumn
+    static let ageColumn = V4.diskAgeColumn
+    static let actionColumn = V4.diskActionColumn
+    static let rowsShown = V4.diskRowsShown
     /// A closed row's exact height: 6 + 24 + 3 + 17 + 4 + 2 + 6, so the
     /// list's viewport is eight rows to the point.
-    static let rowHeight: CGFloat = 62
+    static let rowHeight = V4.diskRowHeight
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -185,38 +185,38 @@ struct DiskTabV4: View {
     private var headline: some View {
         let total = filter.map { totals[$0] ?? 0 } ?? totals.values.reduce(0, +)
         let counted = DiskTab.counted(controller.items).filter { filter == nil || $0.ref.kind == filter }
-        return HStack(alignment: .bottom, spacing: 8) {
+        return HStack(alignment: .bottom, spacing: V4.diskHeadGap) {
             Text(DiskTab.sizeText(total))
-                .font(V4.font(24, .bold))
+                .font(V4.font(V4.diskBigSize, .bold))
                 .foregroundStyle(total == 0 ? Tok.dim : Tok.ink)
                 .fixedSize()
-                .frame(minWidth: 118, alignment: .leading)
-            VStack(alignment: .leading, spacing: 1) {
+                .frame(minWidth: V4.diskBigMinWidth, alignment: .leading)
+            VStack(alignment: .leading, spacing: V4.diskHeadLineGap) {
                 Text(firstFillDone ? "on disk" : "so far")
-                    .font(V4.font(12.5))
+                    .font(V4.font(V4.diskLabSize))
                     .foregroundStyle(Tok.dim)
                 Text(
                     firstFillDone
                         ? "\(counted.count) rows"
                         : "sizing \(sizedCount) of \(DiskTab.counted(controller.items).count)"
                 )
-                .font(V4.font(11.5))
+                .font(V4.font(V4.diskLabSmallSize))
                 .foregroundStyle(Tok.mute)
             }
             Spacer(minLength: 0)
             if let volume = controller.volume {
-                VStack(alignment: .trailing, spacing: 1) {
+                VStack(alignment: .trailing, spacing: V4.diskHeadLineGap) {
                     (Text(DiskTab.shortSizeText(volume.free)).foregroundColor(Tok.ink).fontWeight(.semibold)
                         + Text(" free").foregroundColor(Tok.mute))
                     Text("of \(DiskTab.shortSizeText(volume.total))").foregroundStyle(Tok.mute)
                 }
-                .font(V4.font(12))
+                .font(V4.font(V4.diskFreeSize))
             }
         }
         .lineLimit(1)
-        .frame(height: 44, alignment: .bottom)
-        .padding(.horizontal, 4)
-        .padding(.bottom, 8)
+        .frame(height: V4.diskHeadHeight, alignment: .bottom)
+        .padding(.horizontal, V4.diskHeadMarginSide)
+        .padding(.bottom, V4.diskHeadMarginBottom)
     }
 
     /// Disk used per root, against the whole volume; during the first fill,
@@ -236,23 +236,25 @@ struct DiskTabV4: View {
                 Spacer(minLength: 0)
             }
         }
-        .frame(height: 8)
-        .background(Tok.ink.opacity(firstFillDone ? 0.08 : 0.12))
-        .clipShape(RoundedRectangle(cornerRadius: 4))
-        .padding(.horizontal, 4)
-        .padding(.bottom, 8)
+        .frame(height: V4.diskBarHeight)
+        .background(Tok.ink.opacity(firstFillDone ? V4.diskBarTrackAlpha : V4.diskBarProgressTrackAlpha))
+        .clipShape(RoundedRectangle(cornerRadius: V4.diskBarRadius))
+        .padding(.horizontal, V4.diskHeadMarginSide)
+        .padding(.bottom, V4.diskHeadMarginBottom)
     }
 
     private var rootFilter: some View {
-        HStack(spacing: 3) {
-            filterCell(nil, title: "All", width: 48)
+        HStack(spacing: V4.diskRootsGap) {
+            filterCell(nil, title: "All", width: V4.diskRootAllWidth)
             ForEach(DiskRootKind.allCases, id: \.self) { kind in
                 filterCell(kind, title: Self.title(kind), width: nil)
             }
         }
-        .padding(3)
-        .background(RoundedRectangle(cornerRadius: 10).fill(Tok.ink.opacity(0.06)))
-        .padding(.bottom, 10)
+        .padding(V4.diskRootsPadding)
+        .background(
+            RoundedRectangle(cornerRadius: V4.diskRootsRadius).fill(Tok.ink.opacity(V4.diskRootsFillAlpha))
+        )
+        .padding(.bottom, V4.diskRootsMarginBottom)
     }
 
     private func filterCell(_ kind: DiskRootKind?, title: String, width: CGFloat?) -> some View {
@@ -262,19 +264,25 @@ struct DiskTabV4: View {
             filter = kind
             showAll = false
         } label: {
-            VStack(spacing: 1) {
-                HStack(spacing: 4) {
+            VStack(spacing: V4.diskRootLineGap) {
+                HStack(spacing: V4.diskRootNameGap) {
                     if let kind {
-                        RoundedRectangle(cornerRadius: 2).fill(Self.color(kind)).frame(width: 7, height: 7)
+                        RoundedRectangle(cornerRadius: V4.diskSwatchRadius).fill(Self.color(kind)).frame(
+                            width: V4.diskSwatch, height: V4.diskSwatch)
                     }
-                    Text(title).font(V4.font(11, .semibold)).foregroundStyle(on ? Tok.ink : Tok.dim)
+                    Text(title).font(V4.font(V4.diskRootNameSize, .semibold)).foregroundStyle(
+                        on ? Tok.ink : Tok.dim)
                 }
-                Text(DiskTab.shortSizeText(bytes)).font(V4.font(10.5)).foregroundStyle(Tok.mute)
+                Text(DiskTab.shortSizeText(bytes)).font(V4.font(V4.diskRootSizeSize)).foregroundStyle(
+                    Tok.mute)
             }
             .lineLimit(1)
             .frame(maxWidth: width == nil ? .infinity : width)
-            .frame(width: width, height: 36)
-            .background(RoundedRectangle(cornerRadius: 7).fill(on ? Tok.ink.opacity(0.12) : .clear))
+            .frame(width: width, height: V4.diskRootHeight)
+            .background(
+                RoundedRectangle(cornerRadius: V4.diskRootRadius).fill(
+                    on ? Tok.ink.opacity(V4.diskRootSelectedAlpha) : .clear)
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -309,50 +317,52 @@ struct DiskTabV4: View {
                 Button {
                     showAll.toggle()
                 } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: showAll ? "chevron.up" : "chevron.down").font(.system(size: 10))
+                    HStack(spacing: V4.diskMoreGap) {
+                        Image(systemName: showAll ? "chevron.up" : "chevron.down").font(
+                            .system(size: V4.diskMoreGlyph))
                         Text(showAll ? "Show fewer" : "Show \(rows.count - Self.rowsShown) more")
                     }
-                    .font(V4.font(12.5, .semibold))
+                    .font(V4.font(V4.diskMoreSize, .semibold))
                     .foregroundStyle(Tok.dim)
-                    .frame(maxWidth: .infinity, minHeight: 28)
-                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Tok.cardLine))
+                    .frame(maxWidth: .infinity, minHeight: V4.diskMoreHeight)
+                    .overlay(RoundedRectangle(cornerRadius: V4.diskMoreRadius).strokeBorder(Tok.cardLine))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .padding(.top, 6)
+                .padding(.top, V4.diskMoreTop)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.horizontal, V4.diskListPaddingSide)
+        .padding(.vertical, V4.diskListPaddingV)
         .background(RoundedRectangle(cornerRadius: V4.cardRadius).fill(Tok.cardFill))
         .overlay(RoundedRectangle(cornerRadius: V4.cardRadius).strokeBorder(Tok.cardLine))
     }
 
     private func columnHeader(count: Int) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: V4.diskColumnGap) {
             Text("\(count) · \(firstFillDone ? "by size" : "by touched")")
                 .frame(maxWidth: .infinity, alignment: .leading)
             Text("size").frame(width: Self.sizeColumn, alignment: .trailing)
-            Text("touched").frame(width: Self.ageColumn + Self.actionColumn + 8, alignment: .leading)
+            Text("touched").frame(
+                width: Self.ageColumn + Self.actionColumn + V4.diskColumnGap, alignment: .leading)
         }
-        .font(V4.font(10.5, .bold))
-        .tracking(0.8)
+        .font(V4.font(V4.diskColumnHeadSize, .bold))
+        .tracking(V4.diskColumnHeadTracking)
         .textCase(.uppercase)
         .foregroundStyle(Tok.mute)
         .lineLimit(1)
-        .padding(.bottom, 4)
+        .padding(.bottom, V4.diskColumnHeadPaddingBottom)
     }
 
     private func row(_ item: DiskItem, largest: Int64) -> some View {
         let open = expanded == item.id
         return VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
-                    RoundedRectangle(cornerRadius: 2).fill(Self.color(item.ref.kind)).frame(
-                        width: 7, height: 7)
+            HStack(spacing: V4.diskColumnGap) {
+                HStack(spacing: V4.diskNameGap) {
+                    RoundedRectangle(cornerRadius: V4.diskSwatchRadius).fill(Self.color(item.ref.kind)).frame(
+                        width: V4.diskSwatch, height: V4.diskSwatch)
                     Text(displayName(item))
-                        .font(V4.font(13.5, .semibold))
+                        .font(V4.font(V4.diskNameSize, .semibold))
                         .foregroundStyle(Tok.ink)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -360,38 +370,38 @@ struct DiskTabV4: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 sizeCell(item).frame(width: Self.sizeColumn, alignment: .trailing)
                 Text(DiskTab.ageText(since: item.touched, now: now))
-                    .font(V4.font(12))
+                    .font(V4.font(V4.diskAgeSize))
                     .foregroundStyle(Tok.mute)
                     .frame(width: Self.ageColumn, alignment: .trailing)
                 // Reserved for Remove / Clean, which arrive with their checks.
-                Color.clear.frame(width: Self.actionColumn, height: 24)
+                Color.clear.frame(width: Self.actionColumn, height: V4.diskActionHeight)
             }
-            HStack(spacing: 5) {
+            HStack(spacing: V4.diskLine2Gap) {
                 ForEach(chips(item), id: \.text) { chip in
                     chipView(chip)
                 }
                 Text(why(item))
-                    .font(V4.font(11.5))
+                    .font(V4.font(V4.diskWhySize))
                     .foregroundStyle(Tok.mute)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
-            .frame(height: 17)
-            .padding(.leading, 13)
-            .padding(.top, 3)
+            .frame(height: V4.diskLine2Height)
+            .padding(.leading, V4.diskIndent)
+            .padding(.top, V4.diskLine2Top)
             GeometryReader { proxy in
-                Self.color(item.ref.kind).opacity(0.75)
-                    .frame(width: proxy.size.width * CGFloat(item.size ?? 0) / CGFloat(largest))
+                Self.color(item.ref.kind).opacity(V4.diskFillAlpha)
+                    .frame(width: proxy.size.width * Self.share(item.size, of: largest))
             }
-            .frame(height: 2)
-            .background(Tok.ink.opacity(0.05))
-            .padding(.leading, 13)
-            .padding(.top, 4)
+            .frame(height: V4.diskFillHeight)
+            .background(Tok.ink.opacity(V4.diskFillTrackAlpha))
+            .padding(.leading, V4.diskIndent)
+            .padding(.top, V4.diskFillTop)
             if open { inside(item) }
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, V4.diskRowPaddingV)
         .frame(minHeight: Self.rowHeight, maxHeight: open ? nil : Self.rowHeight, alignment: .top)
-        .background(open ? Tok.ink.opacity(0.035) : .clear)
+        .background(open ? Tok.ink.opacity(V4.diskOpenAlpha) : .clear)
         .contentShape(Rectangle())
         .onTapGesture { expanded = open ? nil : item.id }
     }
@@ -399,11 +409,13 @@ struct DiskTabV4: View {
     @ViewBuilder
     private func sizeCell(_ item: DiskItem) -> some View {
         if let size = item.size {
-            Text(DiskTab.sizeText(size)).font(V4.font(13)).foregroundStyle(Tok.ink).lineLimit(1)
+            Text(DiskTab.sizeText(size)).font(V4.font(V4.diskSizeTextSize)).foregroundStyle(Tok.ink)
+                .lineLimit(1)
         } else if item.ref.linkTarget != nil {
-            Text("link").font(V4.font(12)).foregroundStyle(Tok.mute)
+            Text("link").font(V4.font(V4.diskAgeSize)).foregroundStyle(Tok.mute)
         } else {
-            RoundedRectangle(cornerRadius: 3).fill(Tok.ink.opacity(0.10)).frame(width: 44, height: 9)
+            RoundedRectangle(cornerRadius: V4.diskSkeletonRadius).fill(Tok.ink.opacity(V4.diskSkeletonAlpha))
+                .frame(width: V4.diskSkeletonWidth, height: V4.diskSkeletonHeight)
         }
     }
 
@@ -427,31 +439,32 @@ struct DiskTabV4: View {
         if item.sourceEstimate != nil || !builds.isEmpty {
             lines.append(("everything else", ".git and untracked", rest))
         }
-        return VStack(alignment: .leading, spacing: 5) {
+        return VStack(alignment: .leading, spacing: V4.diskInsideGap) {
             ForEach(lines, id: \.key) { line in
-                HStack(spacing: 8) {
-                    (Text(line.key).font(V4.mono(11.5)).foregroundColor(Tok.ink)
-                        + Text("  " + line.detail).font(V4.font(11)).foregroundColor(Tok.mute))
+                HStack(spacing: V4.diskColumnGap) {
+                    (Text(line.key).font(V4.mono(V4.diskInsideKeySize)).foregroundColor(Tok.ink)
+                        + Text("  " + line.detail).font(V4.font(V4.diskInsideDetailSize)).foregroundColor(
+                            Tok.mute))
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     GeometryReader { proxy in
                         Self.color(item.ref.kind)
-                            .frame(width: proxy.size.width * CGFloat(line.bytes ?? 0) / CGFloat(scale))
+                            .frame(width: proxy.size.width * Self.share(line.bytes, of: scale))
                     }
-                    .frame(width: 92, height: 5)
-                    .background(Tok.ink.opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: 2))
+                    .frame(width: V4.diskInsideBarWidth, height: V4.diskInsideBarHeight)
+                    .background(Tok.ink.opacity(V4.diskInsideTrackAlpha))
+                    .clipShape(RoundedRectangle(cornerRadius: V4.diskInsideBarRadius))
                     Text(line.bytes.map(DiskTab.sizeText) ?? "-")
-                        .font(V4.font(12.5))
+                        .font(V4.font(V4.diskInsideValueSize))
                         .foregroundStyle(Tok.ink)
                         .frame(width: Self.sizeColumn, alignment: .trailing)
                 }
             }
             Text(facts(item))
-                .font(V4.font(11.5))
+                .font(V4.font(V4.diskFactsSize))
                 .foregroundStyle(Tok.mute)
                 .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 6) {
+            HStack(spacing: V4.diskRowActionsGap) {
                 if item.ref.linkTarget == nil, controller.freed[item.id] == nil {
                     V4Button(
                         title: controller.measuring.contains(item.id) ? "Measuring…" : "Measure freed",
@@ -463,8 +476,8 @@ struct DiskTabV4: View {
                 }
             }
         }
-        .padding(.leading, 13)
-        .padding(.top, 8)
+        .padding(.leading, V4.diskIndent)
+        .padding(.top, V4.diskInsideTop)
     }
 
     private func facts(_ item: DiskItem) -> String {
@@ -564,17 +577,27 @@ extension DiskTabV4 {
     /// two of them and a reason fit the row's second line.
     fileprivate func chipView(_ chip: Chip) -> some View {
         Text(chip.text.uppercased())
-            .font(V4.font(9.5, .bold))
-            .tracking(0.6)
+            .font(V4.font(V4.diskChipSize, .bold))
+            .tracking(V4.diskChipTracking)
             .foregroundStyle(chip.pending ? Tok.mute : chip.role.tint)
             .lineLimit(1)
             .fixedSize()
-            .padding(.horizontal, 5)
-            .frame(height: 15)
+            .padding(.horizontal, V4.diskChipPaddingH)
+            .frame(height: V4.diskChipHeight)
             .overlay(
-                RoundedRectangle(cornerRadius: 5)
+                RoundedRectangle(cornerRadius: V4.diskChipRadius)
                     .strokeBorder(
                         chip.pending ? Tok.cardLine : chip.role.border,
-                        style: StrokeStyle(lineWidth: 1, dash: chip.pending ? [2, 2] : [])))
+                        style: StrokeStyle(
+                            lineWidth: V4.diskChipBorder,
+                            dash: chip.pending ? [V4.diskChipDash, V4.diskChipDash] : [])))
+    }
+}
+
+extension DiskTabV4 {
+    /// A bar's share of its scale; nothing measured draws nothing.
+    fileprivate static func share(_ bytes: Int64?, of scale: Int64) -> CGFloat {
+        guard let bytes, scale > 0 else { return .zero }
+        return CGFloat(bytes) / CGFloat(scale)
     }
 }

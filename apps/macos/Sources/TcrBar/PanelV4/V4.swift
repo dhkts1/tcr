@@ -862,3 +862,125 @@ enum V4 {
         Color(red: rgb.red, green: rgb.green, blue: rgb.blue)
     }
 }
+
+// MARK: - Disk tab (`docs/design/disk-tab-mockup.html`, the "Disk tab" block)
+
+extension V4 {
+    // `.head{height:44px;gap:2px 10px;margin:0 4px 8px}`, `span{gap:8px}`
+    static let diskHeadHeight: CGFloat = 44
+    static let diskHeadGap: CGFloat = 8
+    static let diskHeadLineGap: CGFloat = 1
+    static let diskHeadMarginSide: CGFloat = 4
+    static let diskHeadMarginBottom: CGFloat = 8
+    // `.big{font-size:24px;font-weight:700;min-width:7.2ch}`: 7.2ch is "999.9 GB" at 24 pt bold
+    static let diskBigSize: CGFloat = 24
+    static let diskBigMinWidth: CGFloat = 118
+    // `.head .lab{font-size:12.5px}`, `.lab small{11.5px}`, `.free{12px}`
+    static let diskLabSize: CGFloat = 12.5
+    static let diskLabSmallSize: CGFloat = 11.5
+    static let diskFreeSize: CGFloat = 12
+
+    // `.dbar{height:8px;border-radius:4px;background:rgba(255,255,255,.08);margin:0 4px 8px}`,
+    // `.dbar.prog{background:rgba(106,169,255,.12)}`
+    static let diskBarHeight: CGFloat = 8
+    static let diskBarRadius: CGFloat = 4
+    static let diskBarTrackAlpha: Double = 0.08
+    static let diskBarProgressTrackAlpha: Double = 0.12
+
+    // `.roots{grid-template-columns:48px repeat(4,1fr);gap:3px;background:rgba(255,255,255,.06);
+    // border-radius:10px;padding:3px;margin:0 0 10px}`
+    static let diskRootsGap: CGFloat = 3
+    static let diskRootsPadding: CGFloat = 3
+    static let diskRootsRadius: CGFloat = 10
+    static let diskRootsFillAlpha: Double = 0.06
+    static let diskRootsMarginBottom: CGFloat = 10
+    static let diskRootAllWidth: CGFloat = 48
+    // `.root{border-radius:7px;min-height:36px;gap:1px}`, `[aria-pressed]{background:rgba(255,255,255,.12)}`
+    static let diskRootRadius: CGFloat = 7
+    static let diskRootHeight: CGFloat = 36
+    static let diskRootLineGap: CGFloat = 1
+    static let diskRootSelectedAlpha: Double = 0.12
+    // `.root .rn{font-size:11px;font-weight:600;gap:4px}`, `.rn i{7px;border-radius:2px}`, `.rs{10.5px}`
+    static let diskRootNameSize: CGFloat = 11
+    static let diskRootNameGap: CGFloat = 4
+    static let diskRootSizeSize: CGFloat = 10.5
+    static let diskSwatch: CGFloat = 7
+    static let diskSwatchRadius: CGFloat = 2
+
+    // `.list{padding:2px 10px}` inside its `.card` (8px top and bottom)
+    static let diskListPaddingSide: CGFloat = 10
+    static let diskListPaddingV: CGFloat = 8
+    // `.colh{grid-template-columns:1fr 62px 34px 60px;gap:8px;padding:2px 0 4px;font-size:10.5px;
+    // font-weight:700;letter-spacing:.08em}`: size "999.9 GB" 62, age "11mo" 34, action "Remove" 60
+    static let diskColumnGap: CGFloat = 8
+    static let diskSizeColumn: CGFloat = 62
+    static let diskAgeColumn: CGFloat = 34
+    static let diskActionColumn: CGFloat = 60
+    static let diskColumnHeadSize: CGFloat = 10.5
+    static let diskColumnHeadTracking: CGFloat = 0.8
+    static let diskColumnHeadPaddingBottom: CGFloat = 4
+
+    // `.it{padding:6px 0 7px}`: a closed row is 6 + 24 + 3 + 17 + 4 + 2 + 6, so
+    // the viewport is eight rows to the point.
+    static let diskRowPaddingV: CGFloat = 6
+    static let diskRowHeight: CGFloat = 62
+    static let diskRowsShown = 8
+    // `.act{height:24px}`
+    static let diskActionHeight: CGFloat = 24
+    // `.nm{gap:6px}`, `.nm span{font-size:13.5px;font-weight:600}`, `.sz{13px}`, `.age{12px}`
+    static let diskNameGap: CGFloat = 6
+    static let diskNameSize: CGFloat = 13.5
+    static let diskSizeTextSize: CGFloat = 13
+    static let diskAgeSize: CGFloat = 12
+    // `.l2{gap:5px;margin:3px 0 0 13px;height:17px}`, `.l2 .why{font-size:11.5px}`
+    static let diskIndent: CGFloat = 13
+    static let diskLine2Top: CGFloat = 3
+    static let diskLine2Height: CGFloat = 17
+    static let diskLine2Gap: CGFloat = 5
+    static let diskWhySize: CGFloat = 11.5
+    // `.fill{height:2px;margin:4px 0 0 13px;background:rgba(255,255,255,.05)}`, `.fill i{opacity:.75}`
+    static let diskFillHeight: CGFloat = 2
+    static let diskFillTop: CGFloat = 4
+    static let diskFillAlpha: Double = 0.75
+    static let diskFillTrackAlpha: Double = 0.05
+    // `.it.open{background:rgba(255,255,255,.035)}`
+    static let diskOpenAlpha: Double = 0.035
+    // `.skel{height:9px;border-radius:3px;background:rgba(255,255,255,.10)}`, `.sz .skel{width:44px}`
+    static let diskSkeletonWidth: CGFloat = 44
+    static let diskSkeletonHeight: CGFloat = 9
+    static let diskSkeletonRadius: CGFloat = 3
+    static let diskSkeletonAlpha: Double = 0.10
+
+    // `.more{min-height:28px;gap:6px;margin-top:6px;border-radius:8px;font-size:12.5px}`
+    static let diskMoreHeight: CGFloat = 28
+    static let diskMoreGap: CGFloat = 6
+    static let diskMoreTop: CGFloat = 6
+    static let diskMoreRadius: CGFloat = 8
+    static let diskMoreSize: CGFloat = 12.5
+    static let diskMoreGlyph: CGFloat = 10
+
+    // `.inside{margin:8px 0 0 13px;grid-template-columns:1fr 92px 62px;gap:5px 8px;font-size:12.5px}`,
+    // `.inside .k code{11.5px}`, `.k small{11px}`, `.inside .bar{height:5px}`
+    static let diskInsideTop: CGFloat = 8
+    static let diskInsideGap: CGFloat = 5
+    static let diskInsideBarWidth: CGFloat = 92
+    static let diskInsideBarHeight: CGFloat = 5
+    static let diskInsideBarRadius: CGFloat = 2
+    static let diskInsideTrackAlpha: Double = 0.08
+    static let diskInsideKeySize: CGFloat = 11.5
+    static let diskInsideDetailSize: CGFloat = 11
+    static let diskInsideValueSize: CGFloat = 12.5
+    // `.facts{font-size:11.5px}`, `.rowacts{gap:6px}`
+    static let diskFactsSize: CGFloat = 11.5
+    static let diskRowActionsGap: CGFloat = 6
+
+    // `.chip{font-size:9.5px;font-weight:700;letter-spacing:.06em;padding:1px 5px;border-radius:5px;
+    // line-height:13px}`, `.chip.pend{border-style:dashed}`
+    static let diskChipSize: CGFloat = 9.5
+    static let diskChipTracking: CGFloat = 0.6
+    static let diskChipPaddingH: CGFloat = 5
+    static let diskChipHeight: CGFloat = 15
+    static let diskChipRadius: CGFloat = 5
+    static let diskChipBorder: CGFloat = 1
+    static let diskChipDash: CGFloat = 2
+}
