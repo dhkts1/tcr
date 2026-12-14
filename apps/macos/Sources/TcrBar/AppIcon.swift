@@ -46,11 +46,13 @@ enum AppIcon {
     /// The squircle's material, from the recommended mark's app icon
     /// (`docs/design/mark-recommendation.html`, 4c): a top-lit vertical
     /// gradient and a fine inner edge, rather than one flat fill.
-    private static let groundTop = srgb(0x1a, 0x1f, 0x25)
-    private static let groundBottom = srgb(0x07, 0x09, 0x0c)
+    private static let groundTop = srgb(0x15, 0x19, 0x1e)
+    private static let groundBottom = srgb(0x05, 0x07, 0x0a)
     private static let edge = NSColor(
         srgbRed: CGFloat(0x3a) / 255, green: CGFloat(0x3f) / 255, blue: CGFloat(0x45) / 255,
         alpha: 0.9)
+    /// The light catching the top lip, fading out down the body.
+    private static let highlight = NSColor(white: 1, alpha: 0.13)
 
     /// One `mark.svg` unit in the 1024 design space. The site mark is drawn on
     /// a 32-unit square, and that square is the icon's body here (824 wide),
@@ -95,14 +97,42 @@ enum AppIcon {
 
             // A fine edge so the body still has a rim on a dark wallpaper.
             // Stroked inside the body (clipped, twice the width), so it never
-            // grows the silhouette. Never under one pixel, or it vanishes at
-            // the small slots where a rim matters most.
-            NSGraphicsContext.saveGraphicsState()
-            squircle.addClip()
-            edge.setStroke()
-            squircle.lineWidth = 2 * max(6.6 * s, 1)
-            squircle.stroke()
-            NSGraphicsContext.restoreGraphicsState()
+            // grows the silhouette. Its true width, with no one-pixel floor:
+            // floored, it became a light ring that dominated the 64 px tile
+            // and framed the 16 px one. At 32 px and below there is none; the
+            // lighter top of the body is edge enough there.
+            if !small {
+                NSGraphicsContext.saveGraphicsState()
+                squircle.addClip()
+                edge.setStroke()
+                squircle.lineWidth = 2 * 6.6 * s
+                squircle.stroke()
+                NSGraphicsContext.restoreGraphicsState()
+            }
+
+            // A thin highlight on the inside of the top lip, fading out within
+            // the top fifth: the light the gradient implies, caught by the
+            // edge. Below 128 px it is under a pixel and only greys the rim.
+            if size >= 128, let context = NSGraphicsContext.current?.cgContext,
+                let sheen = NSGradient(starting: highlight, ending: highlight.withAlphaComponent(0))
+            {
+                context.saveGState()
+                squircle.addClip()
+                // The same rounded rect as `squircle`, as a CGPath:
+                // `NSBezierPath.cgPath` needs macOS 14 and this targets 13.
+                context.addPath(
+                    CGPath(
+                        roundedRect: ground, cornerWidth: 185 * s, cornerHeight: 185 * s,
+                        transform: nil))
+                context.setLineWidth(2 * 5 * s)
+                context.replacePathWithStrokedPath()
+                context.clip()
+                let fade = NSRect(
+                    x: ground.minX, y: ground.maxY - 0.2 * ground.height,
+                    width: ground.width, height: 0.2 * ground.height)
+                sheen.draw(in: fade, angle: -90)
+                context.restoreGState()
+            }
 
             // At 32 px and below the rays thicken and the hub grows a little,
             // with the rays' inner ends pushed out to keep them off the hub.
