@@ -17,7 +17,7 @@ struct ProgressRing: View {
     /// 0…1. Clamped here, not by the caller: an elapsed time can exceed its
     /// timeout by the width of one poll interval.
     let fraction: Double
-    var tint: Color = Tok.ok
+    var tint: Color = Tok.okFill
     /// What the ring is a fraction OF, for the reader who cannot see it.
     var accessibilityText: String?
     /// Diameter. Defaults to the panel-wide ``V4/ringSize``; the Tools tab's

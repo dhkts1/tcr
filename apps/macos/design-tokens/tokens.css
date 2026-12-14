@@ -30,6 +30,7 @@
     --tcr-unmeasured: #0a7196;
     --tcr-disabled: #67696b;
     --tcr-awake: #005f5f;
+    --tcr-ready-fill: #25984d;
 
     --tcr-wash-alpha: 0.14;
     --tcr-line-alpha: 0.34;
@@ -115,6 +116,7 @@
       --tcr-unmeasured: #82bad5;
       --tcr-disabled: #909295;
       --tcr-awake: #51dfdf;
+      --tcr-ready-fill: #66d081;
   }
 }
 

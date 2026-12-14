@@ -430,7 +430,7 @@ private enum LineColor {
     /// The same kinds ``AccountsTabV4``'s tally dots colour, by the same rule.
     static func dot(_ account: Account) -> Color {
         switch FleetTally.Kind(account: account) {
-        case .ok: return Tok.ok
+        case .ok: return Tok.okFill
         case .near: return Tok.near
         case .spent, .needsRelogin, .rejected, .unreachable: return Tok.spent
         case .unmeasured: return Tok.unmeasured

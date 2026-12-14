@@ -188,7 +188,7 @@ private struct StripSegmentView: View {
     /// The same colours a line's dot wears for the same state.
     private static func color(_ tone: StripSegmentTone) -> Color {
         switch tone {
-        case .ok: return Tok.ok
+        case .ok: return Tok.okFill
         case .near: return Tok.near
         case .bad: return Tok.spent
         case .info: return Tok.unmeasured

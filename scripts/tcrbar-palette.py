@@ -187,6 +187,25 @@ LIGHT_STATUS = {
     "awake":      (0.440, 0.075, 195),
 }
 
+# A fill-only ready green, for the light appearance's GRAPHICS: quota bar
+# fills, capacity-strip segments, status dots, switches. `ready` above is
+# solved at 4.5:1 because it is text, and at that lightness (#06652d) a bar or
+# a strip segment reads as near-black. A graphic's floor is 3:1 (WCAG 1.4.11),
+# so it may sit brighter: L 0.600 clears 3:1 on the panel and on a raised row,
+# and holds the 1.25:1 luminance floor from `near` and `spent` (gated in
+# LIGHT-MODE DISCRIMINATION below). Never text: anything that spells a word in
+# green keeps `ready`. Amber and red have no fill twin on purpose -- an amber
+# bright enough to match sits within 1.05:1 of this green.
+#
+# Dark carries no separate value: `ready` there is already bright (#66d081),
+# so the fill token is the same colour and the app draws dark mode unchanged.
+LIGHT_FILL = {
+    "readyFill":  (0.600, 0.150, 150),
+}
+FILL = {
+    "readyFill":  STATUS["ready"],   # one value, see LIGHT_FILL
+}
+
 # `awake` -- keep-awake mode is held -- is NOT on the traffic-light scale, and
 # that is the point: reusing ready/near/spent would make the menu bar say
 # "nearly exhausted" when it means "this Mac will not idle sleep". Hue 195 is
@@ -432,7 +451,7 @@ def emit_css(path, geometry):
  */
 
 :root {{
-{css_block(LIGHT_SURFACES, LIGHT_INK, LIGHT_STATUS)}
+{css_block(LIGHT_SURFACES, LIGHT_INK, {**LIGHT_STATUS, **LIGHT_FILL})}
 
     --tcr-wash-alpha: {WASH_ALPHA};
     --tcr-line-alpha: {LINE_ALPHA};
@@ -442,7 +461,7 @@ def emit_css(path, geometry):
 
 @media (prefers-color-scheme: dark) {{
   :root {{
-{css_block(SURFACES, INK, STATUS, indent="      ")}
+{css_block(SURFACES, INK, {**STATUS, **FILL}, indent="      ")}
   }}
 }}
 
@@ -473,8 +492,9 @@ def emit_json(path, geometry):
                     "apps/macos/Sources/TcrBar/Tokens.swift.",
         "color": {
             "light": {**group(LIGHT_SURFACES), **group(LIGHT_INK),
-                      **group(LIGHT_STATUS)},
-            "dark": {**group(SURFACES), **group(INK), **group(STATUS)},
+                      **group(LIGHT_STATUS), **group(LIGHT_FILL)},
+            "dark": {**group(SURFACES), **group(INK), **group(STATUS),
+                     **group(FILL)},
             "lightHighContrast": group(HC_LIGHT_INK),
             "darkHighContrast": group(HC_DARK_INK),
         },
@@ -629,6 +649,8 @@ def main():
     check_set("LIGHT APPEARANCE - status (4.5:1, body text: pill label / "
               "summary clause / reset caption)",
               LIGHT_SURFACES, {}, LIGHT_STATUS, failures, min_ratio=4.5)
+    check_set("LIGHT APPEARANCE - fill (3:1, graphics only: bars, strip, dots)",
+              LIGHT_SURFACES, {}, LIGHT_FILL, failures, min_ratio=3.0)
     check_set("DARK - status (3:1 floor; these clear it by a wide margin)",
               SURFACES, {}, STATUS, failures, min_ratio=3.0)
     check_set("DARK + INCREASED CONTRAST (ink only; status already clears 7:1)",
@@ -644,6 +666,15 @@ def main():
         if not ok:
             failures.append(f"[light] {a} vs {b} only {r:.2f}:1 apart")
         print(f"  {a:<11} vs {b:<11} {r:5.2f}:1  "
+              f"{'distinct' if ok else 'TOO CLOSE'}")
+    # The fill green sits beside amber and red cells in the same strip and
+    # bars, so it carries the same CVD floor the text green does.
+    for b in ("spent", "near"):
+        r = contrast(LIGHT_FILL["readyFill"], LIGHT_STATUS[b])
+        ok = r >= 1.25
+        if not ok:
+            failures.append(f"[light] readyFill vs {b} only {r:.2f}:1 apart")
+        print(f"  {'readyFill':<11} vs {b:<11} {r:5.2f}:1  "
               f"{'distinct' if ok else 'TOO CLOSE'}")
 
     print("\n" + "=" * 78)

@@ -2572,7 +2572,7 @@ struct FleetView: View {
                     if let cap {
                         ProgressRing(
                             fraction: (elapsed ?? 0) / cap,
-                            tint: isNearTimeout ? Tok.spent : Tok.ok,
+                            tint: isNearTimeout ? Tok.spent : Tok.okFill,
                             accessibilityText: elapsed.map {
                                 "\(durationLabel($0)) of \(Int(cap))s"
                             },
