@@ -317,6 +317,166 @@ fn every_upstream_client_is_retired_on_the_first_send_after_a_sleep() {
     }
 }
 
+/// A manager over `names` with `sharedUpstreamPool` on.
+fn shared_pool_manager(names: &[&str]) -> Arc<Manager> {
+    let config = Config {
+        shared_upstream_pool: true,
+        ..config_with(names.iter().map(|name| account(name, 0)).collect())
+    };
+    build_manager(config, counting_refresher())
+}
+
+/// With `sharedUpstreamPool` on, every account is handed the SAME client, and
+/// the serve budget is spent by the fleet's sends together: sends spread over
+/// three accounts retire the shared client at exactly
+/// [`MAX_SERVES_PER_CONNECTION`], not when one account alone reaches it
+/// (which, spread three ways, would never happen within this loop).
+///
+/// The control half: the default config still hands each account its own.
+#[test]
+fn the_shared_pool_hands_every_account_one_client_and_one_fleet_wide_budget() {
+    let per_account = manager_of(vec![account("a", 0), account("b", 0)]);
+    assert!(
+        !Arc::ptr_eq(
+            &per_account.http_client(0).expect("account 0 exists"),
+            &per_account.http_client(1).expect("account 1 exists"),
+        ),
+        "control: with the switch off each account must keep its own client"
+    );
+    assert!(!per_account.shared_upstream_pool());
+
+    let manager = shared_pool_manager(&["a", "b", "c"]);
+    assert!(manager.shared_upstream_pool());
+    let original = manager.http_client(0).expect("account 0 exists");
+    for idx in 1..3 {
+        assert!(
+            Arc::ptr_eq(
+                &original,
+                &manager.http_client(idx).expect("account exists")
+            ),
+            "account {idx} must be handed the one shared client"
+        );
+    }
+    assert!(
+        manager.http_client(3).is_none(),
+        "a stale index is still None with the shared pool on"
+    );
+
+    for send in 0..(MAX_SERVES_PER_CONNECTION - 1) {
+        drop(manager.enter_in_flight(send as usize % 3));
+    }
+    assert!(
+        Arc::ptr_eq(
+            &original,
+            &manager.http_client(0).expect("account 0 exists")
+        ),
+        "the shared client must survive right up to the fleet-wide budget"
+    );
+
+    drop(manager.enter_in_flight(2));
+    let fresh = manager.http_client(0).expect("account 0 exists");
+    assert!(
+        !Arc::ptr_eq(&original, &fresh),
+        "the fleet's {MAX_SERVES_PER_CONNECTION}th send must retire the shared client"
+    );
+    assert!(
+        Arc::ptr_eq(&fresh, &manager.http_client(1).expect("account 1 exists")),
+        "every account moves to the fresh shared client together"
+    );
+}
+
+/// One network fault resets streams from many accounts at once, and each of
+/// their requests asks for a recycle. On the shared pool only the first
+/// report against the CURRENT client swaps it; later reports naming the
+/// already-retired client are no-ops, so a reset storm opens one connection.
+///
+/// The control half: the per-account path ignores which client failed and
+/// recycles on every call, exactly as before the switch existed.
+#[test]
+fn a_reset_storm_on_the_shared_pool_retires_its_client_once() {
+    let manager = shared_pool_manager(&["a", "b"]);
+    let failed = manager.http_client(0).expect("account 0 exists");
+
+    manager.recycle_client_after_reset(0, &failed);
+    let fresh = manager.http_client(0).expect("account 0 exists");
+    assert!(
+        !Arc::ptr_eq(&failed, &fresh),
+        "the first reset report must retire the shared client"
+    );
+
+    manager.recycle_client_after_reset(1, &failed);
+    assert!(
+        Arc::ptr_eq(&fresh, &manager.http_client(1).expect("account 1 exists")),
+        "a second report against the already-retired client must not throw away \
+         the fresh connection the first one opened"
+    );
+
+    manager.recycle_client_after_reset(1, &fresh);
+    assert!(
+        !Arc::ptr_eq(&fresh, &manager.http_client(1).expect("account 1 exists")),
+        "a reset on the fresh client is a new fault and must retire it in turn"
+    );
+
+    let per_account = manager_of(vec![account("a", 0)]);
+    let stale = per_account.http_client(0).expect("account 0 exists");
+    per_account.recycle_client_after_reset(0, &stale);
+    let once = per_account.http_client(0).expect("account 0 exists");
+    per_account.recycle_client_after_reset(0, &stale);
+    assert!(
+        !Arc::ptr_eq(
+            &once,
+            &per_account.http_client(0).expect("account 0 exists")
+        ),
+        "control: the per-account path recycles on every call, as it always has"
+    );
+}
+
+/// After a sleep the shared pool retires its one client, and leaves the
+/// per-account clients, which it never sends through, alone.
+#[test]
+fn the_shared_client_is_retired_on_the_first_send_after_a_sleep() {
+    let manager = shared_pool_manager(&["a", "b"]);
+    let shared = manager.http_client(0).expect("account 0 exists");
+    let own: Vec<Arc<reqwest::Client>> = manager
+        .accounts
+        .read()
+        .expect("accounts lock poisoned")
+        .iter()
+        .map(|a| Arc::clone(&a.http))
+        .collect();
+
+    drop(manager.enter_in_flight(0));
+    assert!(
+        Arc::ptr_eq(&shared, &manager.http_client(1).expect("account 1 exists")),
+        "control: a send with no sleep before it keeps the shared client"
+    );
+
+    manager
+        .wake
+        .inject_sleep(std::time::Duration::from_mins(15));
+    drop(manager.enter_in_flight(0));
+    assert!(
+        !Arc::ptr_eq(&shared, &manager.http_client(1).expect("account 1 exists")),
+        "the first send after a sleep must retire the shared client"
+    );
+    for (i, (before, account)) in own
+        .iter()
+        .zip(
+            manager
+                .accounts
+                .read()
+                .expect("accounts lock poisoned")
+                .iter(),
+        )
+        .enumerate()
+    {
+        assert!(
+            Arc::ptr_eq(before, &account.http),
+            "account {i}: the unused per-account client is not rebuilt on wake"
+        );
+    }
+}
+
 /// #6 The SSE fix: once the owned guard is MOVED into a streamed body, the
 /// account's `in_flight` stays incremented for the life of the STREAM — not the
 /// life of the handler scope — and only decrements when the stream is dropped.

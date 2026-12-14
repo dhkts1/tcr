@@ -36,6 +36,50 @@ use crate::manager::*;
 /// rarer.
 pub(in crate::manager) const MAX_SERVES_PER_CONNECTION: u32 = 500;
 
+/// The one upstream client every account sends through when
+/// [`crate::base::config::Config::shared_upstream_pool`] is on, and its age.
+///
+/// The serve budget is counted HERE, fleet-wide, not per account: the
+/// [`MAX_SERVES_PER_CONNECTION`] ceiling is about how many streams one h2
+/// connection has carried, and with one pool every account's sends land on the
+/// same connection. A per-account counter would retire the shared connection
+/// every time ANY account reached 500, after a few dozen serves on average.
+pub(in crate::manager) struct SharedUpstream {
+    http: Arc<reqwest::Client>,
+    serves_since_build: u32,
+}
+
+impl SharedUpstream {
+    pub(in crate::manager) fn new(http1_only: bool) -> Self {
+        Self {
+            http: build_serving_client(http1_only),
+            serves_since_build: 0,
+        }
+    }
+
+    pub(in crate::manager) fn client(&self) -> Arc<reqwest::Client> {
+        Arc::clone(&self.http)
+    }
+
+    /// Count one send on the shared client and claim its recycle when the budget
+    /// is spent. Resetting the counter IS the claim, the same exclusivity rule as
+    /// the per-account counter in [`Manager::enter_in_flight_at`].
+    pub(in crate::manager) fn count_serve(&mut self) -> bool {
+        self.serves_since_build = self.serves_since_build.saturating_add(1);
+        if self.serves_since_build >= MAX_SERVES_PER_CONNECTION {
+            self.serves_since_build = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn replace(&mut self, fresh: Arc<reqwest::Client>) {
+        self.http = fresh;
+        self.serves_since_build = 0;
+    }
+}
+
 /// Why [`Manager::recycle_client`] is retiring one account's client, so its
 /// log line names the cause instead of always claiming a spent serve budget.
 /// A sleep retires every account at once and logs its own line
@@ -63,7 +107,26 @@ impl Manager {
     /// CURRENT client.
     ///
     /// The one INFO line per wake is here; nothing logs per request.
+    ///
+    /// With the shared pool on, the one shared client is all there is to
+    /// retire: the per-account clients are never sent through, so rebuilding
+    /// them would cost TLS setup for nothing.
     pub(in crate::manager) fn retire_every_client_after_sleep(&self, slept: std::time::Duration) {
+        if let Some(shared) = &self.shared_upstream {
+            let fresh = build_serving_client(self.http1_only());
+            shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .replace(fresh);
+            tracing::info!(
+                slept_secs = slept.as_secs(),
+                clients_retired = 1,
+                shared_upstream_pool = true,
+                "the machine slept; retiring the shared pooled upstream connection, \
+                 which the sleep most likely closed while the pool's idle timers stood still"
+            );
+            return;
+        }
         let count = self
             .accounts
             .read()
@@ -107,8 +170,87 @@ impl Manager {
     /// the connection out. This is [`Self::recycle_client`] with
     /// [`RecycleReason::StreamReset`], so its one log line names the reset
     /// rather than a serve budget that was never spent.
-    pub fn recycle_client_after_reset(&self, idx: usize) {
+    ///
+    /// `failed` is the client the reset stream was sent on. The per-account
+    /// path does not read it and recycles exactly as it always has. The shared
+    /// path does: there, one network fault resets streams from many accounts at
+    /// once, and each of their requests reports it here. Only a report against
+    /// the CURRENT shared client swaps it; a report against a client someone
+    /// already retired is a no-op, because its retry will check out the fresh
+    /// one anyway. So a storm of N resets costs one new connection, not N
+    /// handshakes that each throw away the connection the last one just opened.
+    pub fn recycle_client_after_reset(&self, idx: usize, failed: &Arc<reqwest::Client>) {
+        if self.shared_upstream.is_some() {
+            self.recycle_shared_client(idx, RecycleReason::StreamReset, Some(failed));
+            return;
+        }
         self.recycle_client(idx, RecycleReason::StreamReset);
+    }
+
+    /// Whether every account sends through one shared client
+    /// ([`crate::base::config::Config::shared_upstream_pool`]), as the RUNNING
+    /// process read it at boot.
+    ///
+    /// What changes when it is on: every account's sends share one hyper pool,
+    /// so to one origin they ride ONE h2 connection (hyper keys a pooled
+    /// connection on scheme and authority only), with one keep-alive ping
+    /// stream, one TLS handshake per retirement and one serve budget. What does
+    /// not change: retiring that client never tears down a stream already in
+    /// flight on it. Each send holds its own `Arc` of the client it checked
+    /// out, and hyper's h2 connection task keeps the connection running while
+    /// any stream on it is open (`hyper` `proto/h2/client.rs`, `ConnTask`: the
+    /// pool handle dropping starts a graceful close, not a reset). That is the
+    /// same property the per-account recycle relies on today; the difference
+    /// is only that the streams riding the retired connection belong to many
+    /// accounts instead of one. A connection-LEVEL death (GOAWAY with an error,
+    /// a TCP reset, a keep-alive timeout) still fails every stream on it, which
+    /// with this on means every account's, the trade a trial of this measures.
+    pub fn shared_upstream_pool(&self) -> bool {
+        self.shared_upstream.is_some()
+    }
+
+    /// Swap the shared client for a fresh one, logged against the account
+    /// whose send asked for it. `only_if_current`, when given, makes the swap
+    /// conditional on the shared client still being that one (see
+    /// [`Self::recycle_client_after_reset`]). Built with no lock held, the
+    /// same rule as [`Self::recycle_client`]; the accounts lock is read for
+    /// the name BEFORE the shared lock is taken, so the two are never nested.
+    pub(in crate::manager) fn recycle_shared_client(
+        &self,
+        idx: usize,
+        reason: RecycleReason,
+        only_if_current: Option<&Arc<reqwest::Client>>,
+    ) {
+        let Some(shared) = &self.shared_upstream else {
+            return;
+        };
+        let account = self.account_name(idx);
+        let fresh = build_serving_client(self.http1_only());
+        {
+            let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if only_if_current.is_some_and(|failed| !Arc::ptr_eq(failed, &shared.http)) {
+                return;
+            }
+            shared.replace(fresh);
+        }
+        let account = account.as_deref().unwrap_or("?");
+        match reason {
+            RecycleReason::ServeBudget => tracing::info!(
+                account_index = idx,
+                account,
+                serves = MAX_SERVES_PER_CONNECTION,
+                shared_upstream_pool = true,
+                "retiring the upstream connection after its serve budget — \
+                 a fresh h2 connection costs a handshake, not a prompt-cache miss"
+            ),
+            RecycleReason::StreamReset => tracing::info!(
+                account_index = idx,
+                account,
+                shared_upstream_pool = true,
+                "retiring the upstream connection after an HTTP/2 stream reset, \
+                 the connection survives the reset, so the retry needs a fresh one"
+            ),
+        }
     }
 
     /// Retire account `idx`'s HTTP client and give it a fresh one, dropping the

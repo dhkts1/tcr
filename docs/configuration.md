@@ -54,6 +54,7 @@ keys is `src/base/config_keys.rs`.
 | `lockAccount` | string | absent → normal routing | no | pin its provider's pooled traffic to one account by `name`; the other provider rotates normally, see below |
 | `controlIdentity` | `"refuse"` \| `"warn"` \| `"off"` | **`"warn"`** | no | what to do with a client whose own login is not `controlAccount`, see below |
 | `http1Only` | bool | **`false`** (OFF) | no | force the upstream client onto HTTP/1.1, see below |
+| `sharedUpstreamPool` | bool | **`false`** (OFF) | no | serve every account through one upstream connection pool instead of one per account; a trial switch, see below |
 | `pricing` | object | `{}` → the built-in table only | no | per-model price overrides for the usage figures, see below |
 | `usageRetentionDays` | u32 | **`90`** | no | how many days of usage ledger files to keep |
 | `resetUrgencyTierHours` | u32 | **`24`** | no | width of the reset-urgency bucket rotation ranks by inside a priority tier; `0` disables it, see below |
@@ -474,8 +475,8 @@ that off turns this off too.
 
 ### Which knobs are opt-in and which are opt-out
 
-Seven knobs ship OFF and must be turned on deliberately: `warmupSeconds`,
-`loadBalanceMigration`, `pacing`, `lockAccount`, `http1Only`, `throttleExemptNoise` and
+Eight knobs ship OFF and must be turned on deliberately: `warmupSeconds`,
+`loadBalanceMigration`, `pacing`, `lockAccount`, `http1Only`, `sharedUpstreamPool`, `throttleExemptNoise` and
 `divertBudget` (whose off state is `0`, unlimited, today's behaviour). (An older README said
 three; `pacing` and `lockAccount` were missing from that list. `sessionAffinity` was on this
 list too until it flipped to default ON — see below.)
@@ -757,6 +758,39 @@ Its state is visible from outside the process on purpose — a knob nobody can s
 of is how this repo once lost seven hours of prompt-cache to session-affinity being silently
 off. Check `tcr status` (`http1Only=` on the `source=` line, `http1Only` per row with
 `--json`) or the `"server started"` log line at boot.
+
+## `sharedUpstreamPool`: one connection pool for the whole fleet
+
+By default every account owns its own upstream HTTP client, so 13 accounts hold 13 h2
+connections to Anthropic, each with its own keep-alive pings, TLS handshake, DNS lookup,
+500-send retirement and rebuild after every sleep. That isolation was added in August 2026
+after h2 `PROTOCOL_ERROR` resets were seen hitting 2-3 accounts at once on one shared
+connection. The same reset pattern was later reproduced with plain `curl` on a slow uplink, with
+no tcr involved, so the isolation may not be earning its cost. `"sharedUpstreamPool": true`
+sends every account through one client instead, so it can be tested.
+
+With it on:
+
+- **One connection per origin.** All accounts' requests to `api.anthropic.com` multiplex onto
+  one h2 connection; Codex requests get their own, because the pool keys on the host.
+- **One serve budget.** The connection is retired after 500 sends by the whole fleet, not 500
+  per account.
+- **One recycle per reset storm.** A stream reset retires the shared connection once. Further
+  reset reports against the connection already retired do nothing, because their retries already
+  land on the new one.
+- **In-flight requests are not cut.** Retiring the connection, for any reason, lets the streams
+  already on it finish: hyper closes a connection gracefully once its last open stream ends.
+- **A connection-level death hits every account at once.** A GOAWAY with an error, a TCP reset
+  or a keep-alive timeout fails every stream on the connection, from every account. With per-account
+  pools a network fault does that anyway, because every connection crosses the same uplink, but a
+  fault confined to one connection hits only one account. Trialling the switch measures this trade.
+- **Every upload shares one TCP connection.** Concurrent multi-MB request bodies queue on one
+  congestion window instead of several. On a slow uplink, large requests may take longer
+  to upload.
+
+Boot-time snapshot: an edit needs a proxy restart, and the `server started` log line reports
+`shared_upstream_pool=` so you can confirm which way the running process read it. Every recycle
+line it causes carries `shared_upstream_pool=true`.
 
 ## Environment overrides
 

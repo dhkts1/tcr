@@ -163,6 +163,118 @@ async fn transport_failure_retries_the_same_account_first() {
     );
 }
 
+/// An h2 server whose every response sends `"first "` at once and `"second"`
+/// only once `release` fires, so a test can hold streams open mid-body. Each
+/// connection's task is pushed onto the returned list, so a test can also kill
+/// the connection for real.
+async fn spawn_two_chunk_upstream() -> (
+    SocketAddr,
+    tokio::sync::watch::Sender<bool>,
+    Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (release, released) = tokio::sync::watch::channel(false);
+    let connections = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let tasks = Arc::clone(&connections);
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else {
+                break;
+            };
+            let released = released.clone();
+            let task = tokio::spawn(async move {
+                let service = hyper::service::service_fn(
+                    move |_req: hyper::Request<hyper::body::Incoming>| {
+                        let released = released.clone();
+                        async move {
+                            let body = futures::stream::unfold(
+                                (0u8, released),
+                                |(step, mut released)| async move {
+                                    match step {
+                                        0 => Some((
+                                            Ok::<_, std::io::Error>(Bytes::from("first ")),
+                                            (1, released),
+                                        )),
+                                        1 => {
+                                            released.wait_for(|go| *go).await.ok()?;
+                                            Some((Ok(Bytes::from("second")), (2, released)))
+                                        }
+                                        _ => None,
+                                    }
+                                },
+                            );
+                            Ok::<_, Infallible>(hyper::Response::new(Body::from_stream(body)))
+                        }
+                    },
+                );
+                hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
+                    .serve_connection(hyper_util::rt::TokioIo::new(sock), service)
+                    .await
+                    .log_debug("serving a test connection");
+            });
+            tasks.lock().unwrap().push(task.abort_handle());
+        }
+    });
+    (addr, release, connections)
+}
+
+/// What `Manager::shared_upstream_pool` rests on, pinned against the hyper in
+/// the lockfile: dropping the LAST handle to a client, which is what retiring
+/// the shared client comes to once only in-flight sends hold it, does NOT
+/// reset the h2 streams still open on its connection. Two streams on one
+/// connection stand for two accounts' sends on the shared pool.
+///
+/// The positive control: the same reads fail when the server really does
+/// kill the connection mid-body, so these assertions can see a dead stream.
+#[tokio::test]
+async fn h2_streams_in_flight_outlive_the_client_that_opened_them() {
+    let read = |response: reqwest::Response| async move {
+        tokio::time::timeout(Duration::from_secs(5), response.text())
+            .await
+            .expect("the body read must finish, not hang")
+    };
+    let h2_client = || {
+        Arc::new(
+            crate::base::http_client::builder()
+                .http2_prior_knowledge()
+                .build()
+                .expect("client builds"),
+        )
+    };
+
+    let (addr, release, _) = spawn_two_chunk_upstream().await;
+    let url = format!("http://{addr}/v1/messages");
+    let client = h2_client();
+    let a = client.get(&url).send().await.expect("stream a opens");
+    let b = client.get(&url).send().await.expect("stream b opens");
+    assert_eq!(a.version(), reqwest::Version::HTTP_2);
+    drop(client);
+    release.send(true).expect("the server is listening");
+    assert_eq!(
+        read(a).await.expect("stream a completes"),
+        "first second",
+        "retiring the client must not cut a stream already in flight on it"
+    );
+    assert_eq!(
+        read(b).await.expect("stream b completes"),
+        "first second",
+        "nor the other account's stream sharing the connection"
+    );
+
+    let (addr, _hold, connections) = spawn_two_chunk_upstream().await;
+    let url = format!("http://{addr}/v1/messages");
+    let client = h2_client();
+    let a = client.get(&url).send().await.expect("stream a opens");
+    for connection in connections.lock().unwrap().iter() {
+        connection.abort();
+    }
+    assert!(
+        read(a).await.is_err(),
+        "positive control: a stream whose connection really died must fail its read"
+    );
+}
+
 /// Issue a real GET over cleartext HTTP/2 (prior knowledge, no TLS) and
 /// hand back the real `reqwest::Error`. Mirrors `transport_error_for` in
 /// `manager/mod.rs`'s tests: a hand-built stub would prove nothing about
@@ -299,7 +411,8 @@ fn each_client_recycle_logs_only_its_own_reason() {
         .with_ansi(false)
         .finish();
     tracing::subscriber::with_default(subscriber, || {
-        manager.recycle_client_after_reset(0);
+        let failed = manager.http_client(0).expect("account 0 exists");
+        manager.recycle_client_after_reset(0, &failed);
     });
     let reset_log = reset_log.contents();
     assert!(
@@ -352,7 +465,7 @@ async fn recycle_client_after_reset_swaps_the_arc_only_when_called() {
         classify_transport_failure(&reset),
         TransportFailureReason::StreamReset
     );
-    manager.recycle_client_after_reset(0);
+    manager.recycle_client_after_reset(0, &before);
     let after_reset = manager.http_client(0).expect("account 0 exists");
     assert!(
         !Arc::ptr_eq(&before, &after_reset),
