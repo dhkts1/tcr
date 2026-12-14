@@ -111,15 +111,22 @@ enum AppIcon {
             var outer = (small ? 12.3 : 12.5) * u
             var width = (small ? 3.3 : 2.6) * u
             var hubRadius = (small ? 2.6 : 2.3) * u
+            var diagonalWidth = width
             if size <= 16 {
                 // Hinted to whole pixels. The centre of a 16 px canvas is a
-                // pixel corner, so a 2 px ray covers two columns exactly; the
-                // scaled 1.3 px ray split each across two at 60% and read as
-                // a dim grey-green smudge. The rays start clear of the hub,
-                // or the 2 px ends fuse with it into one blob.
-                inner = 2.6
-                outer = 5.0
-                width = 2
+                // pixel corner, so the 45° rays run through pixel centres and
+                // a thin one is a crisp one-pixel staircase, while an upright
+                // ray straddles two columns and is only as bright as its
+                // width. So the diagonals are thin and the uprights 1.6 px
+                // (two columns at ~80%), started close to the hub so the
+                // diagonals are long enough to read and the red and amber
+                // ends each land on a pixel of their own. The hub covers
+                // the 2x2 pixels round the corner nearly whole, so it stays
+                // white.
+                inner = 1.9
+                outer = 5.3
+                width = 1.6
+                diagonalWidth = 1.2
                 hubRadius = 1.3
             }
 
@@ -132,7 +139,7 @@ enum AppIcon {
                 let path = NSBezierPath()
                 path.move(to: NSPoint(x: centre.x + dx * inner, y: centre.y + dy * inner))
                 path.line(to: NSPoint(x: centre.x + dx * end, y: centre.y + dy * end))
-                path.lineWidth = width
+                path.lineWidth = index.isMultiple(of: 2) ? width : diagonalWidth
                 path.lineCapStyle = .round
                 return path
             }
