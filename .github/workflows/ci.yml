@@ -127,8 +127,17 @@ jobs:
       # Caches ~/.cargo/{registry,git} + target/. Auto-keys on Cargo.lock +
       # rustc version + job id, so each ci-* job keeps its own target cache,
       # isolated from the tsan/miri jobs' sanitizer builds.
+      #
+      # Every rust-cache step in this file saves on `main` only. A pull
+      # request reads `main`'s caches but can save only into its own ref,
+      # which no other branch can read. Saving per PR filled the repository's
+      # 10 GB cache allowance (10.6 GB on 2026-12-14, two thirds of it
+      # dependabot PRs), and GitHub then evicted `main`'s caches, so the next
+      # pull request compiled every dependency again.
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format
         run: cargo fmt --all --check
@@ -241,6 +250,8 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # tcr's own unit tests, then every other workspace package whole (lib,
       # bins, integration tests, doctests).
@@ -263,6 +274,8 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Everything in tcr except its lib unit tests: the bin's tests, every
       # integration test target (`--test '*'`), the one example with
@@ -289,6 +302,8 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build (release)
         run: cargo build --release --locked
@@ -429,6 +444,8 @@ jobs:
       # job keeps its own target cache.
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The modules whose behaviour differs on macOS, and only those: the rest of
       # the suite is platform-neutral and `ci` runs it on Linux. singleton shells
@@ -463,6 +480,8 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The same command as `ci`'s Clippy step, here for the code that step
       # never compiles: everything under `#[cfg(target_os = "macos")]`.
@@ -490,6 +509,8 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Clippy (tailnet-node feature)
         run: cargo clippy --workspace --all-targets --locked --features tailnet-node -- -D warnings
@@ -648,6 +669,8 @@ jobs:
         with:
           components: rust-src
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: ThreadSanitizer (stress harness)
         env:
           RUSTFLAGS: "-Zsanitizer=thread"
@@ -677,6 +700,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # cargo test takes ONE filter positional; run each pure module separately.
       # disable-isolation lets miri tolerate time/env access in the pure tests.
       - name: miri (pure tests)
