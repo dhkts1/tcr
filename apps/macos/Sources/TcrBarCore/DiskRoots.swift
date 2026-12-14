@@ -104,9 +104,10 @@ public struct DiskRoots: Sendable {
                             touchedHint: .distantPast))
                     continue
                 }
+                guard st.st_mode & S_IFMT == S_IFDIR else { continue }
                 if root.groupsLookAlikes {
                     groups[Self.groupKey(name), default: []].append(path)
-                } else if st.st_mode & S_IFMT == S_IFDIR {
+                } else {
                     out.append(
                         DiskItem(
                             ref: .init(path: path, kind: root.kind, name: name),

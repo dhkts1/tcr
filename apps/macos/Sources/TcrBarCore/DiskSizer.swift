@@ -38,16 +38,52 @@ public struct DirectorySizerError: Error, Equatable, CustomStringConvertible {
 /// only when it holds the `CACHEDIR.TAG` cargo writes, so a source folder that
 /// happens to be called `target` is never offered to Clean.
 public enum BuildOutputTable {
-    public static func kind(name: String, directoryFD fd: Int32) -> BuildOutputKind? {
-        switch name {
-        case "target":
-            return faccessat(fd, "CACHEDIR.TAG", F_OK, AT_SYMLINK_NOFOLLOW) == 0 ? .cargo : nil
-        case ".build": return .swiftpm
-        case "node_modules": return .node
-        case ".next": return .next
-        case "DerivedData": return .xcode
-        default: return nil
+    /// How a class of directory is measured (Gil, 2026-12-14: "no need to go
+    /// into huge folders like node_modules or stuff you know are worktrees").
+    public enum Strategy: Equatable, Sendable {
+        /// Walked once, then again only after FSEvents names something inside
+        /// and the change has settled (an active build is not re-walked).
+        case walkOnce
+        /// A few dozen files are read first. bun and pnpm fill it by clone or
+        /// hard link from their package cache, which deleting frees ~nothing
+        /// of: then it is not walked at all. Re-measured when one of
+        /// `lockfiles` beside it changes, never on events inside it.
+        case sampleFirst(lockfiles: [String])
+    }
+
+    public struct Row: Sendable {
+        public let name: String
+        /// A file that must be inside for the name to count.
+        public let marker: String?
+        public let kind: BuildOutputKind
+        public let strategy: Strategy
+    }
+
+    /// Adding a class of directory is a row here, not code.
+    public static let rows: [Row] = [
+        Row(name: "target", marker: "CACHEDIR.TAG", kind: .cargo, strategy: .walkOnce),
+        Row(name: ".build", marker: nil, kind: .swiftpm, strategy: .walkOnce),
+        Row(name: "DerivedData", marker: nil, kind: .xcode, strategy: .walkOnce),
+        Row(name: ".next", marker: nil, kind: .next, strategy: .walkOnce),
+        Row(
+            name: "node_modules", marker: nil, kind: .node,
+            strategy: .sampleFirst(lockfiles: [
+                "bun.lock", "bun.lockb", "pnpm-lock.yaml", "package-lock.json", "yarn.lock",
+            ])),
+    ]
+
+    public static func row(name: String, directoryFD fd: Int32) -> Row? {
+        rows.first { row in
+            row.name == name && (row.marker.map { faccessat(fd, $0, F_OK, AT_SYMLINK_NOFOLLOW) == 0 } ?? true)
         }
+    }
+
+    public static func kind(name: String, directoryFD fd: Int32) -> BuildOutputKind? {
+        row(name: name, directoryFD: fd)?.kind
+    }
+
+    public static func strategy(for kind: BuildOutputKind) -> Strategy {
+        rows.first { $0.kind == kind }?.strategy ?? .walkOnce
     }
 }
 
@@ -56,7 +92,19 @@ public enum BuildOutputTable {
 /// Symlinks are never followed (`O_NOFOLLOW` on every open, `FSOPT_NOFOLLOW`);
 /// a directory on another volume is not entered.
 public struct BulkAttributeSizer: DirectorySizer {
-    public init() {}
+    /// Entries one walk reads before it stops and reports a lower bound
+    /// ("at least"). The background never grinds through a million-file tree;
+    /// the exact walk of one row is on demand, with no limit.
+    public let entryLimit: Int
+    /// Sample `node_modules` and skip one filled from a package cache.
+    public let sampleDependencies: Bool
+
+    public static let backgroundEntryLimit = 200_000
+
+    public init(entryLimit: Int = BulkAttributeSizer.backgroundEntryLimit, sampleDependencies: Bool = true) {
+        self.entryLimit = entryLimit
+        self.sampleDependencies = sampleDependencies
+    }
 
     public func measure(
         path: String, role: DiskPartRole, shallow: Bool, isCancelled: () -> Bool
@@ -69,6 +117,8 @@ public struct BulkAttributeSizer: DirectorySizer {
         return try withoutActuallyEscaping(isCancelled) { isCancelled in
             var walk = BulkWalk(
                 rootPath: path, rootDevice: st.st_dev, shallow: shallow, isCancelled: isCancelled)
+            walk.entryLimit = entryLimit
+            walk.sampleDependencies = sampleDependencies
             var bucket = BulkWalk.source
             switch role {
             case .source: break
@@ -76,6 +126,10 @@ public struct BulkAttributeSizer: DirectorySizer {
             case .build(let kind):
                 walk.buckets.append(BulkWalk.Bucket(relativePath: ".", kind: kind))
                 bucket = 0
+                if kind == .node, sampleDependencies, BulkWalk.isFromPackageCache(fd: fd) {
+                    walk.buckets[0].fromPackageCache = true
+                    return walk.finish()
+                }
             }
             walk.walk(fd: fd, relativePath: "", bucket: bucket, depth: 0)
             if walk.cancelled { throw DirectorySizerError.cancelled(path) }
@@ -95,6 +149,7 @@ struct BulkWalk {
         var kind: BuildOutputKind
         var allocated: Int64 = 0
         var freed: Int64 = 0
+        var fromPackageCache = false
     }
 
     /// An inode's names, or a full-clone group's members, seen so far.
@@ -128,6 +183,12 @@ struct BulkWalk {
     let isCancelled: () -> Bool
     var cancelled = false
     var directories = 0
+    var entries = 0
+    var entryLimit = Int.max
+    var sampleDependencies = false
+    var truncated = false
+    /// Repositories found inside, relative paths: each is its own row, not walked here.
+    var nestedRepos: [String] = []
     var buckets: [Bucket] = []
     var source = (allocated: Int64(0), freed: Int64(0))
     var gitBytes = (allocated: Int64(0), freed: Int64(0))
@@ -154,8 +215,13 @@ struct BulkWalk {
         // Checked every 64 directories: a cancel lands within milliseconds
         // and costs nothing per entry.
         if directories % 64 == 0, isCancelled() { cancelled = true }
-        if cancelled { return }
+        if cancelled || truncated { return }
         for entry in read(fd: fd) {
+            entries += 1
+            if entries > entryLimit {
+                truncated = true
+                return
+            }
             if entry.error != 0 {
                 counts.unreadable += 1
                 continue
@@ -178,6 +244,11 @@ struct BulkWalk {
                     counts.unreadable += 1
                     continue
                 }
+                if bucket != Self.git, faccessat(child, ".git", F_OK, AT_SYMLINK_NOFOLLOW) == 0 {
+                    // Another repository: its own row, never walked from outside.
+                    if nestedRepos.count < 32 { nestedRepos.append(path) }
+                    continue
+                }
                 var into = bucket
                 if bucket == Self.source {
                     if depth == 0, entry.name == ".git" {
@@ -185,10 +256,14 @@ struct BulkWalk {
                     } else if let kind = BuildOutputTable.kind(name: entry.name, directoryFD: child) {
                         buckets.append(Bucket(relativePath: path, kind: kind))
                         into = buckets.count - 1
+                        if kind == .node, sampleDependencies, Self.isFromPackageCache(fd: child) {
+                            buckets[into].fromPackageCache = true
+                            continue
+                        }
                     }
                 }
                 walk(fd: child, relativePath: path, bucket: into, depth: depth + 1)
-                if cancelled { return }
+                if cancelled || truncated { return }
             case UInt32(VLNK.rawValue):
                 counts.symlinks += 1
                 if pointsOutside(fd: fd, name: entry.name, directory: relativePath) {
@@ -212,6 +287,36 @@ struct BulkWalk {
                 add(entry, bucket: into)
             }
         }
+    }
+
+    /// Up to 64 regular files, breadth-first over at most 32 folders (a few
+    /// `getattrlistbulk` calls): 90% or more hard links or full clones means
+    /// a bun or pnpm install, whose blocks belong to the package cache.
+    static func isFromPackageCache(fd: Int32) -> Bool {
+        var probe = BulkWalk(rootPath: "", rootDevice: 0)
+        // A fresh descriptor: a `dup` shares the directory offset, and sampling
+        // through it consumed the listing the walk then read as empty.
+        var queue: [Int32] = [openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)].filter { $0 >= 0 }
+        defer { for leftover in queue { close(leftover) } }
+        var files = 0
+        var shared = 0
+        var folders = 0
+        while !queue.isEmpty, files < 64, folders < 32 {
+            let directory = queue.removeFirst()
+            folders += 1
+            for entry in probe.read(fd: directory) where files < 64 {
+                if entry.type == UInt32(VDIR.rawValue) {
+                    let child = openat(directory, entry.name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                    if child >= 0 { queue.append(child) }
+                } else if entry.type == UInt32(VREG.rawValue) {
+                    files += 1
+                    let fullClone = entry.extFlags & UInt64(EF_SHARES_ALL_BLOCKS) != 0 && entry.cloneRefs > 1
+                    if entry.linkCount > 1 || fullClone { shared += 1 }
+                }
+            }
+            close(directory)
+        }
+        return files >= 8 && shared * 10 >= files * 9
     }
 
     mutating func note(_ modified: timespec?, bucket: Int) {
@@ -317,9 +422,13 @@ struct BulkWalk {
         }
         var usage = DiskUsage()
         usage.buildOutputs = buckets.map {
-            BuildOutput(
+            var output = BuildOutput(
                 relativePath: $0.relativePath, kind: $0.kind, allocated: $0.allocated, freed: $0.freed)
+            if $0.fromPackageCache { output.fromPackageCache = true }
+            return output
         }
+        usage.truncated = truncated
+        usage.nestedRepos = nestedRepos
         usage.git = gitBytes.allocated
         usage.gitIsPointer = gitIsPointer
         usage.allocated = source.allocated + gitBytes.allocated + buckets.reduce(0) { $0 + $1.allocated }

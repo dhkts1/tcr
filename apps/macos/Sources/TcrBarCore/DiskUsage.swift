@@ -38,6 +38,10 @@ public struct BuildOutput: Codable, Equatable, Sendable {
     public var kind: BuildOutputKind
     public var allocated: Int64
     public var freed: Int64
+    /// Filled by clone or hard link from a package cache (bun, pnpm), so it was
+    /// sampled and not walked: deleting it frees about nothing, and its size
+    /// is not known. `nil` when walked.
+    public var fromPackageCache: Bool?
 
     public init(relativePath: String, kind: BuildOutputKind, allocated: Int64, freed: Int64) {
         self.relativePath = relativePath
@@ -138,6 +142,11 @@ public struct DiskUsage: Codable, Equatable, Sendable {
     public var partial: [SharedIdentity] = []
     /// Some partial identities were dropped at the cap; `freed` is a lower bound.
     public var freedIsLowerBound = false
+    /// The walk stopped at ``BulkAttributeSizer/entryLimit``: every figure is
+    /// a lower bound ("at least X") until the row is measured exactly.
+    public var truncated = false
+    /// Repositories found inside, relative paths: each is its own row.
+    public var nestedRepos: [String] = []
 
     public init() {}
 
@@ -160,6 +169,8 @@ public struct DiskUsage: Codable, Equatable, Sendable {
             out.gitIsPointer = out.gitIsPointer || part.gitIsPointer
             out.counts = out.counts + part.counts
             out.freedIsLowerBound = out.freedIsLowerBound || part.freedIsLowerBound
+            out.truncated = out.truncated || part.truncated
+            out.nestedRepos += part.nestedRepos.map { prefix.isEmpty ? $0 : prefix + "/" + $0 }
             out.newestSource = latest(out.newestSource, part.newestSource)
             out.newestAny = latest(out.newestAny, part.newestAny)
             out.buildOutputs += part.buildOutputs.map {
@@ -215,6 +226,9 @@ public struct DiskItemRef: Codable, Hashable, Sendable {
     public var name: String
     /// A group's members (the suffix-stripped look-alikes), empty for a plain row.
     public var members: [String]
+    /// How many members the row had when listed; kept in the cache, which does
+    /// not keep the list itself (a heap of launch copies is hundreds of paths).
+    public var memberCount: Int
     /// The entry is a symlink to another row (`~/git/x` -> `~/personal/x`):
     /// listed so it is visible, never measured twice.
     public var linkTarget: String?
@@ -226,6 +240,7 @@ public struct DiskItemRef: Codable, Hashable, Sendable {
         self.kind = kind
         self.name = name
         self.members = members
+        self.memberCount = members.count
         self.linkTarget = linkTarget
     }
 
@@ -266,4 +281,145 @@ public struct DiskItem: Codable, Equatable, Identifiable, Sendable {
     /// newer. Source is never walked, so this is what a git operation or a new
     /// top-level entry leaves behind.
     public var touched: Date { touchedHint }
+}
+
+// MARK: Compact coding
+
+/// The cache holds hundreds of these, nearly all of whose fields are zero or
+/// empty; writing only the rest keeps `disk.json` small. Absent means zero.
+extension DiskUsage {
+    /// Per part in `disk.json`. Partial identities are kept largest first, so
+    /// the 16 kept carry most of what a set could still free; past them,
+    /// freed reads as a lower bound.
+    static let cachedIdentities = 16
+    static let cachedBuildOutputs = 8
+}
+
+extension DiskUsage {
+    enum CodingKeys: String, CodingKey {
+        case allocated, freed, buildOutputs, git, gitIsPointer, newestSource, newestAny, counts, partial
+        case freedIsLowerBound, truncated, nestedRepos
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        allocated = try c.decodeIfPresent(Int64.self, forKey: .allocated) ?? 0
+        freed = try c.decodeIfPresent(Int64.self, forKey: .freed) ?? 0
+        buildOutputs = try c.decodeIfPresent([BuildOutput].self, forKey: .buildOutputs) ?? []
+        git = try c.decodeIfPresent(Int64.self, forKey: .git) ?? 0
+        gitIsPointer = try c.decodeIfPresent(Bool.self, forKey: .gitIsPointer) ?? false
+        newestSource = try c.decodeIfPresent(Date.self, forKey: .newestSource)
+        newestAny = try c.decodeIfPresent(Date.self, forKey: .newestAny)
+        counts = try c.decodeIfPresent(DiskFileCounts.self, forKey: .counts) ?? DiskFileCounts()
+        partial = try c.decodeIfPresent([SharedIdentity].self, forKey: .partial) ?? []
+        freedIsLowerBound = try c.decodeIfPresent(Bool.self, forKey: .freedIsLowerBound) ?? false
+        truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+        nestedRepos = try c.decodeIfPresent([String].self, forKey: .nestedRepos) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        if allocated != 0 { try c.encode(allocated, forKey: .allocated) }
+        if freed != 0 { try c.encode(freed, forKey: .freed) }
+        // The cache keeps the largest few: Clean re-walks exactly when it acts.
+        if !buildOutputs.isEmpty {
+            let largest = buildOutputs.sorted { $0.allocated > $1.allocated }.prefix(Self.cachedBuildOutputs)
+            try c.encode(Array(largest), forKey: .buildOutputs)
+        }
+        if git != 0 { try c.encode(git, forKey: .git) }
+        if gitIsPointer { try c.encode(true, forKey: .gitIsPointer) }
+        try c.encodeIfPresent(newestSource, forKey: .newestSource)
+        try c.encodeIfPresent(newestAny, forKey: .newestAny)
+        if counts != DiskFileCounts() { try c.encode(counts, forKey: .counts) }
+        if !partial.isEmpty { try c.encode(Array(partial.prefix(Self.cachedIdentities)), forKey: .partial) }
+        if freedIsLowerBound || partial.count > Self.cachedIdentities {
+            try c.encode(true, forKey: .freedIsLowerBound)
+        }
+        if truncated { try c.encode(true, forKey: .truncated) }
+        if !nestedRepos.isEmpty { try c.encode(nestedRepos, forKey: .nestedRepos) }
+    }
+}
+
+extension DiskFileCounts {
+    enum CodingKeys: String, CodingKey {
+        case files, symlinks, externalSymlinks, hardlinked, cloned, sparse, compressed, unreadable,
+            otherVolume
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func read(_ key: CodingKeys) throws -> Int { try c.decodeIfPresent(Int.self, forKey: key) ?? 0 }
+        files = try read(.files)
+        symlinks = try read(.symlinks)
+        externalSymlinks = try read(.externalSymlinks)
+        hardlinked = try read(.hardlinked)
+        cloned = try read(.cloned)
+        sparse = try read(.sparse)
+        compressed = try read(.compressed)
+        unreadable = try read(.unreadable)
+        otherVolume = try read(.otherVolume)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        let fields: [(CodingKeys, Int)] = [
+            (.files, files), (.symlinks, symlinks), (.externalSymlinks, externalSymlinks),
+            (.hardlinked, hardlinked),
+            (.cloned, cloned), (.sparse, sparse), (.compressed, compressed), (.unreadable, unreadable),
+            (.otherVolume, otherVolume),
+        ]
+        for (key, value) in fields where value != 0 { try c.encode(value, forKey: key) }
+    }
+}
+
+extension DiskItemRef {
+    enum CodingKeys: String, CodingKey { case path, kind, name, memberCount, linkTarget }
+
+    /// Members are not cached: the listing at each opening restores them.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        path = try c.decode(String.self, forKey: .path)
+        kind = try c.decode(DiskRootKind.self, forKey: .kind)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? (path as NSString).lastPathComponent
+        members = []
+        memberCount = try c.decodeIfPresent(Int.self, forKey: .memberCount) ?? 0
+        linkTarget = try c.decodeIfPresent(String.self, forKey: .linkTarget)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(path, forKey: .path)
+        try c.encode(kind, forKey: .kind)
+        if name != (path as NSString).lastPathComponent { try c.encode(name, forKey: .name) }
+        if memberCount > 0 { try c.encode(memberCount, forKey: .memberCount) }
+        try c.encodeIfPresent(linkTarget, forKey: .linkTarget)
+    }
+}
+
+extension DiskItem {
+    enum CodingKeys: String, CodingKey {
+        case ref, touchedHint, usage, measuredAt, sourceEstimate, pendingParts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ref = try c.decode(DiskItemRef.self, forKey: .ref)
+        touchedHint = try c.decode(Date.self, forKey: .touchedHint)
+        usage = try c.decodeIfPresent(DiskUsage.self, forKey: .usage)
+        measuredAt = try c.decodeIfPresent(Date.self, forKey: .measuredAt)
+        sourceEstimate = try c.decodeIfPresent(Int64.self, forKey: .sourceEstimate)
+        pendingParts = try c.decodeIfPresent(Int.self, forKey: .pendingParts) ?? 0
+    }
+
+    /// `usage` is written only when the row has no parts to rebuild it from
+    /// (``DiskRowRecord`` drops it otherwise).
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(ref, forKey: .ref)
+        try c.encode(touchedHint, forKey: .touchedHint)
+        try c.encodeIfPresent(usage, forKey: .usage)
+        try c.encodeIfPresent(measuredAt, forKey: .measuredAt)
+        try c.encodeIfPresent(sourceEstimate, forKey: .sourceEstimate)
+        if pendingParts > 0 { try c.encode(pendingParts, forKey: .pendingParts) }
+    }
 }
