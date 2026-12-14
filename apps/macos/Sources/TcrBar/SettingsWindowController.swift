@@ -119,6 +119,7 @@ struct SettingsDependencies {
     var cupPoolPreference: MenuBarCupPoolPreference
     var defaultTabPreference: DefaultTabPreference
     var panelDensityPreference: PanelDensityPreference
+    var panelTabsPreference: PanelTabsPreference
     var groupController: GroupController
     var updater: Updater
     var claudeRoute: ClaudeRouteController

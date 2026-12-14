@@ -253,6 +253,29 @@ final class SegmentedTabsFitTests: XCTestCase {
         }
     }
 
+    /// Five tabs (Accts, Sessions, Tools, Disk, Peers), measured at the real
+    /// system font: each tab's icon, label and two insets, plus four gaps,
+    /// against the strip's width. It fits (323.9 of 334 pt, measured
+    /// 2026-12-15), so Settings shows Disk and Peers as two switches
+    /// (`PanelTabsPreference`), and both on is five tabs.
+    func testFiveTabsWithTheirInsetsAgainstTheStrip() throws {
+        let inset = try token("tabInset")
+        let leading = try token("tabIconBox") + (try token("tabGap"))
+        let labelSize = try token("tabLabelSize_comfortable")
+        let tracking = try token("tabLabelTracking")
+        let labels = try ["accounts", "sessions", "tools", "disk", "peers"].map(panelTabTitle)
+        let wanted = labels.map {
+            leading + measure($0, size: labelSize, weight: .semibold) + tracking + 2 * inset
+        }
+        let available = try allottedSegmentWidth(tabCount: 5) * 5
+        print(
+            "TAB-FIT five wanted=\(String(format: "%.1f", wanted.reduce(0, +))) available="
+                + "\(String(format: "%.1f", available)) per-tab=\(wanted.map { String(format: "%.1f", $0) })")
+        XCTAssertLessThanOrEqual(
+            wanted.reduce(0, +), available,
+            "five tabs no longer fit the strip with their insets: Disk and Peers must become one choice")
+    }
+
     /// The four tabs, in the strip's order, with the badge each would draw for
     /// `badges` (tab case name to count).
     private func stripTabs(badges: [String: Int?]) throws -> [TabStripFit.Tab] {

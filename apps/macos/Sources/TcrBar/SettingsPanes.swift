@@ -389,6 +389,7 @@ struct MenuBarSettingsPane: View {
     @ObservedObject private var runningToolsPreference: ShowRunningToolsPreference
     @ObservedObject private var defaultTabPreference: DefaultTabPreference
     @ObservedObject private var panelDensityPreference: PanelDensityPreference
+    @ObservedObject private var panelTabsPreference: PanelTabsPreference
     @ObservedObject private var poller: StatusPoller
     @ObservedObject private var cupPoolPreference: MenuBarCupPoolPreference
 
@@ -398,6 +399,7 @@ struct MenuBarSettingsPane: View {
         self.runningToolsPreference = dependencies.runningToolsPreference
         self.defaultTabPreference = dependencies.defaultTabPreference
         self.panelDensityPreference = dependencies.panelDensityPreference
+        self.panelTabsPreference = dependencies.panelTabsPreference
         self.poller = dependencies.poller
         self.cupPoolPreference = dependencies.cupPoolPreference
     }
@@ -468,6 +470,20 @@ struct MenuBarSettingsPane: View {
                     SettingsRowLabel(systemImage: "list.bullet", title: "Open on")
                 }
                 .pickerStyle(.menu)
+                // A hidden tab is not drawn, so it runs nothing. Five tabs fit
+                // the strip, so both may be on.
+                Toggle(isOn: $panelTabsPreference.showsDisk) {
+                    SettingsRowLabel(
+                        systemImage: "internaldrive", title: "Show the Disk tab",
+                        detail: "Sizes worktrees, checkouts and leftovers while the tab is open.")
+                }
+                .toggleStyle(.switch)
+                Toggle(isOn: $panelTabsPreference.showsPeers) {
+                    SettingsRowLabel(
+                        systemImage: "network", title: "Show the Peers tab",
+                        detail: "Its controls stay in Settings › Peers either way.")
+                }
+                .toggleStyle(.switch)
                 Picker(selection: $panelDensityPreference.density) {
                     Text(
                         "Automatic (compact above "

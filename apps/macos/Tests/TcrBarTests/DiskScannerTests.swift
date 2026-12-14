@@ -146,6 +146,54 @@ final class DiskScannerTests: XCTestCase {
             Set(again.items().map(\.ref.name)), Set(rows.keys), "the lifted row did not survive a reload")
     }
 
+    /// A cache folder's mtime moves all day and its size is only shown, so a
+    /// moved mtime does not re-read it; a leftover pattern that gains a member
+    /// is re-read, since it is acted on.
+    func testACacheFoldersMtimeIsNoReasonToReadItAgainButALeftoversIs() throws {
+        try write(root + "/caches/Tool/blob", bytes: 3 << 20)
+        try write(root + "/caches/playwright-artifacts-aB1cD2/x", bytes: 4_096)
+        let counting = CountingSize()
+        scanner(counting, floor: 1 << 20).tick(budget: 60)
+        XCTAssertTrue(counting.take().contains(root + "/caches/playwright-artifacts-aB1cD2"))
+        let later = Date().addingTimeInterval(5)
+        for folder in ["/caches/Tool", "/caches"] {
+            try FileManager.default.setAttributes([.modificationDate: later], ofItemAtPath: root + folder)
+        }
+        scanner(counting, floor: 1 << 20).tick(budget: 60)
+        XCTAssertEqual(counting.take(), [], "a cache folder was read again for a moved mtime")
+        try write(root + "/caches/playwright-artifacts-eF3gH4/x", bytes: 4_096)
+        scanner(counting, floor: 1 << 20).tick(budget: 60)
+        XCTAssertTrue(
+            counting.take().contains(root + "/caches/playwright-artifacts-eF3gH4"),
+            "a leftover pattern that gained a member was not read again")
+    }
+
+    /// Closing the tab stops a row between its kernel calls and saves nothing
+    /// half-sized: the closed tab runs nothing.
+    func testClosingStopsARowInFlightAndKeepsNoHalfSize() throws {
+        let repo = root + "/worktrees/repo"
+        try makeCheckout(repo)
+        let started = DispatchSemaphore(value: 0)
+        let asked = CountingSize()
+        let slow: DiskScanner.Sizer = { path in
+            _ = asked.size(path)
+            started.signal()
+            usleep(300_000)
+            return (1, .dirStats)
+        }
+        let scan = DiskScanner(
+            roots: DiskRoots(roots: [DiskRoot(kind: .worktrees, path: root + "/worktrees")]),
+            cache: DiskScanCache(url: URL(fileURLWithPath: root + "/state/disk-sizes.json")),
+            size: slow
+        ) { _, _ in }
+        scan.open()
+        XCTAssertEqual(started.wait(timeout: .now() + 30), .success)
+        scan.close()
+        usleep(1_000_000)
+        XCTAssertEqual(asked.take().count, 1, "the row went on sizing after the close")
+        XCTAssertNil(scan.items().first { $0.ref.path == repo }?.size, "a half-sized row was kept")
+    }
+
     /// A worktree root's "other" is never one call on the root (that would size
     /// every checkout in it again): each non-checkout entry is one call.
     func testAWorktreeRootsOtherSumsItsEntriesWithoutReadingTheRoot() throws {

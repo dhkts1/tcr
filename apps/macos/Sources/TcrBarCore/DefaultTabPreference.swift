@@ -35,7 +35,7 @@ public final class DefaultTabPreference: ObservableObject {
 
     /// The only four values this preference accepts; anything else in
     /// `UserDefaults` (an old key, a hand edit) is treated as absent.
-    public static let validTabs: Set<String> = ["accounts", "sessions", "tools", "peers"]
+    public static let validTabs: Set<String> = ["accounts", "sessions", "tools", "disk", "peers"]
     public static let fallback = "accounts"
 
     private let defaults: UserDefaults

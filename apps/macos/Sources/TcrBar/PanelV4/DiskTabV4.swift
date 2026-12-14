@@ -1,0 +1,580 @@
+import AppKit
+import SwiftUI
+import TcrBarCore
+
+extension Notification.Name {
+    /// Posted by `MenuBarShell` when the panel is shown (`object` is `true`)
+    /// or closed (`false`), from the popover's own notifications: a closing
+    /// popover does not reliably tear its views down, so `onDisappear` alone
+    /// cannot be what stops the Disk scanner.
+    static let tcrPanelShown = Notification.Name("TcrBarPanelShown")
+}
+
+/// The Disk tab's one owner of a ``DiskScanner``. It runs only while the tab
+/// is selected AND the panel is on screen; the scanner is built on the first
+/// start, so a panel whose Disk tab is hidden or never opened builds none.
+@MainActor
+final class DiskController: ObservableObject {
+    @Published private(set) var items: [DiskItem] = []
+    @Published private(set) var progress = DiskScanProgress()
+    @Published private(set) var volume: DiskVolume?
+    @Published private(set) var order = DiskTabOrder()
+    /// What deleting a row frees, measured on demand (the exact walk), by row id.
+    @Published private(set) var freed: [String: Int64] = [:]
+    @Published private(set) var measuring: Set<String> = []
+
+    let roots: DiskRoots
+    private let isPinned: Bool
+    private var scanner: DiskScanner?
+    private var tabSelected = false
+    private var panelShown = PeerPollGate.shouldRead()
+    private var observer: NSObjectProtocol?
+
+    init() {
+        roots = DiskRoots.standard(home: NSHomeDirectory(), environment: ProcessInfo.processInfo.environment)
+        isPinned = false
+        observer = NotificationCenter.default.addObserver(
+            forName: .tcrPanelShown, object: nil, queue: .main
+        ) { [weak self] note in
+            let shown = note.object as? Bool ?? false
+            Task { @MainActor in self?.panelShown(shown) }
+        }
+    }
+
+    private init(
+        pinned items: [DiskItem], progress: DiskScanProgress, volume: DiskVolume?, roots: DiskRoots,
+        freed: [String: Int64]
+    ) {
+        self.roots = roots
+        isPinned = true
+        self.items = items
+        self.progress = progress
+        self.volume = volume
+        self.freed = freed
+        order.update(items, progress: progress)
+    }
+
+    /// A controller for `--render-states`: fixed rows, no scanner, no stream.
+    static func pinned(
+        _ items: [DiskItem], progress: DiskScanProgress, volume: DiskVolume?, roots: DiskRoots,
+        freed: [String: Int64] = [:]
+    ) -> DiskController {
+        DiskController(pinned: items, progress: progress, volume: volume, roots: roots, freed: freed)
+    }
+
+    deinit {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
+    }
+
+    func setSelected(_ selected: Bool) {
+        tabSelected = selected
+        reconcile()
+    }
+
+    private func panelShown(_ shown: Bool) {
+        panelShown = shown
+        reconcile()
+    }
+
+    /// Open the scanner when the tab is looked at, close it otherwise. Each
+    /// opening starts a fresh order: the list may re-sort once per opening.
+    private func reconcile() {
+        guard !isPinned else { return }
+        let wanted = tabSelected && panelShown
+        if wanted, scanner == nil {
+            volume = DiskVolume.read(NSHomeDirectory())
+            order = DiskTabOrder()
+            let scanner = DiskScanner(roots: roots, cache: .standard(home: NSHomeDirectory())) {
+                [weak self] items, progress in
+                Task { @MainActor in self?.apply(items, progress) }
+            }
+            self.scanner = scanner
+            scanner.open()
+        } else if !wanted, let scanner {
+            scanner.close()
+            self.scanner = nil
+        }
+    }
+
+    private func apply(_ items: [DiskItem], _ progress: DiskScanProgress) {
+        guard scanner != nil else { return }
+        self.items = items
+        self.progress = progress
+        order.update(items, progress: progress)
+    }
+
+    /// The exact walk of one row, off the main thread. Seconds on a large row.
+    func measureFreed(_ item: DiskItem) {
+        guard let scanner, !measuring.contains(item.id) else { return }
+        measuring.insert(item.id)
+        let ref = item.ref
+        Task {
+            let result = await Task.detached(priority: .utility) {
+                Result { try scanner.measureFreed([ref]).freed }
+            }.value
+            measuring.remove(ref.path)
+            switch result {
+            case .success(let bytes): freed[ref.path] = bytes
+            case .failure(let error): freedError[ref.path] = "\(error)"
+            }
+        }
+    }
+
+    /// Why measuring a row's freed bytes failed, by row id, shown in its facts.
+    @Published private(set) var freedError: [String: String] = [:]
+}
+
+/// The Disk tab, read only: what takes the disk, by root, largest first
+/// (`docs/design/disk-tab-mockup.html`, scenes 1 to 3). Remove and Clean come
+/// with the safety checks; their column is reserved here at its worst case so
+/// adding them moves nothing.
+struct DiskTabV4: View {
+    @ObservedObject var controller: DiskController
+    var snapshotMode = false
+    var isActive = true
+    @State var expanded: String?
+    @State var filter: DiskRootKind?
+    @State var showAll = false
+    /// Paths under it are written `~/...`; the render harness passes its fixture home.
+    var home = NSHomeDirectory()
+
+    /// Fixed columns, sized from their worst cases ("999.9 GB", "11mo", "Remove").
+    static let sizeColumn: CGFloat = 62
+    static let ageColumn: CGFloat = 34
+    static let actionColumn: CGFloat = 60
+    static let rowsShown = 8
+    /// A closed row's exact height: 6 + 24 + 3 + 17 + 4 + 2 + 6, so the
+    /// list's viewport is eight rows to the point.
+    static let rowHeight: CGFloat = 62
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            headline
+            diskBar
+            rootFilter
+            list
+        }
+        .onAppear { if !snapshotMode { controller.setSelected(isActive) } }
+        .onChange(of: isActive) { active in
+            guard !snapshotMode else { return }
+            controller.setSelected(active)
+        }
+        .onDisappear { if !snapshotMode { controller.setSelected(false) } }
+    }
+
+    // MARK: Values
+
+    private var now: Date { snapshotMode ? DiskTabV4.snapshotNow : Date() }
+    static let snapshotNow = Date(timeIntervalSince1970: 1_797_000_000)
+
+    private var byID: [String: DiskItem] {
+        Dictionary(controller.items.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+    }
+
+    private var ordered: [DiskItem] {
+        let rows = byID
+        return controller.order.ids.compactMap { rows[$0] }.filter { filter == nil || $0.ref.kind == filter }
+    }
+
+    private var totals: [DiskRootKind: Int64] { DiskTab.totals(controller.items) }
+    private var firstFillDone: Bool { controller.order.bySize }
+    private var sizedCount: Int { DiskTab.counted(controller.items).filter { $0.size != nil }.count }
+
+    // MARK: Headline
+
+    private var headline: some View {
+        let total = filter.map { totals[$0] ?? 0 } ?? totals.values.reduce(0, +)
+        let counted = DiskTab.counted(controller.items).filter { filter == nil || $0.ref.kind == filter }
+        return HStack(alignment: .bottom, spacing: 8) {
+            Text(DiskTab.sizeText(total))
+                .font(V4.font(24, .bold))
+                .foregroundStyle(total == 0 ? Tok.dim : Tok.ink)
+                .fixedSize()
+                .frame(minWidth: 118, alignment: .leading)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(firstFillDone ? "on disk" : "so far")
+                    .font(V4.font(12.5))
+                    .foregroundStyle(Tok.dim)
+                Text(
+                    firstFillDone
+                        ? "\(counted.count) rows"
+                        : "sizing \(sizedCount) of \(DiskTab.counted(controller.items).count)"
+                )
+                .font(V4.font(11.5))
+                .foregroundStyle(Tok.mute)
+            }
+            Spacer(minLength: 0)
+            if let volume = controller.volume {
+                VStack(alignment: .trailing, spacing: 1) {
+                    (Text(DiskTab.shortSizeText(volume.free)).foregroundColor(Tok.ink).fontWeight(.semibold)
+                        + Text(" free").foregroundColor(Tok.mute))
+                    Text("of \(DiskTab.shortSizeText(volume.total))").foregroundStyle(Tok.mute)
+                }
+                .font(V4.font(12))
+            }
+        }
+        .lineLimit(1)
+        .frame(height: 44, alignment: .bottom)
+        .padding(.horizontal, 4)
+        .padding(.bottom, 8)
+    }
+
+    /// Disk used per root, against the whole volume; during the first fill,
+    /// the share of rows sized, in the same 8 pt box.
+    private var diskBar: some View {
+        GeometryReader { proxy in
+            HStack(spacing: 0) {
+                if firstFillDone, let volume = controller.volume, volume.total > 0 {
+                    ForEach(DiskRootKind.allCases, id: \.self) { kind in
+                        Self.color(kind).frame(
+                            width: proxy.size.width * CGFloat(totals[kind] ?? 0) / CGFloat(volume.total))
+                    }
+                } else {
+                    let all = max(DiskTab.counted(controller.items).count, 1)
+                    Tok.info.frame(width: proxy.size.width * CGFloat(sizedCount) / CGFloat(all))
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .frame(height: 8)
+        .background(Tok.ink.opacity(firstFillDone ? 0.08 : 0.12))
+        .clipShape(RoundedRectangle(cornerRadius: 4))
+        .padding(.horizontal, 4)
+        .padding(.bottom, 8)
+    }
+
+    private var rootFilter: some View {
+        HStack(spacing: 3) {
+            filterCell(nil, title: "All", width: 48)
+            ForEach(DiskRootKind.allCases, id: \.self) { kind in
+                filterCell(kind, title: Self.title(kind), width: nil)
+            }
+        }
+        .padding(3)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Tok.ink.opacity(0.06)))
+        .padding(.bottom, 10)
+    }
+
+    private func filterCell(_ kind: DiskRootKind?, title: String, width: CGFloat?) -> some View {
+        let on = filter == kind
+        let bytes = kind.map { totals[$0] ?? 0 } ?? totals.values.reduce(0, +)
+        return Button {
+            filter = kind
+            showAll = false
+        } label: {
+            VStack(spacing: 1) {
+                HStack(spacing: 4) {
+                    if let kind {
+                        RoundedRectangle(cornerRadius: 2).fill(Self.color(kind)).frame(width: 7, height: 7)
+                    }
+                    Text(title).font(V4.font(11, .semibold)).foregroundStyle(on ? Tok.ink : Tok.dim)
+                }
+                Text(DiskTab.shortSizeText(bytes)).font(V4.font(10.5)).foregroundStyle(Tok.mute)
+            }
+            .lineLimit(1)
+            .frame(maxWidth: width == nil ? .infinity : width)
+            .frame(width: width, height: 36)
+            .background(RoundedRectangle(cornerRadius: 7).fill(on ? Tok.ink.opacity(0.12) : .clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(on ? [.isSelected] : [])
+    }
+
+    // MARK: The list
+
+    private var list: some View {
+        let rows = ordered
+        let shown = showAll ? rows : Array(rows.prefix(Self.rowsShown))
+        let largest = max(rows.compactMap(\.size).max() ?? 1, 1)
+        let viewport = CGFloat(min(max(rows.count, 1), Self.rowsShown)) * Self.rowHeight
+        let body = VStack(alignment: .leading, spacing: 0) {
+            ForEach(shown) { item in
+                row(item, largest: largest)
+                Divider().overlay(Tok.cardLine)
+            }
+        }
+        return VStack(alignment: .leading, spacing: 0) {
+            columnHeader(count: rows.count)
+            Group {
+                if snapshotMode {
+                    // Each row at its own height, the viewport cutting what is past it.
+                    body.fixedSize(horizontal: false, vertical: true)
+                        .frame(height: viewport, alignment: .top).clipped()
+                } else {
+                    ScrollView { body }.frame(height: viewport)
+                }
+            }
+            if rows.count > Self.rowsShown {
+                Button {
+                    showAll.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: showAll ? "chevron.up" : "chevron.down").font(.system(size: 10))
+                        Text(showAll ? "Show fewer" : "Show \(rows.count - Self.rowsShown) more")
+                    }
+                    .font(V4.font(12.5, .semibold))
+                    .foregroundStyle(Tok.dim)
+                    .frame(maxWidth: .infinity, minHeight: 28)
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Tok.cardLine))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 6)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: V4.cardRadius).fill(Tok.cardFill))
+        .overlay(RoundedRectangle(cornerRadius: V4.cardRadius).strokeBorder(Tok.cardLine))
+    }
+
+    private func columnHeader(count: Int) -> some View {
+        HStack(spacing: 8) {
+            Text("\(count) · \(firstFillDone ? "by size" : "by touched")")
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text("size").frame(width: Self.sizeColumn, alignment: .trailing)
+            Text("touched").frame(width: Self.ageColumn + Self.actionColumn + 8, alignment: .leading)
+        }
+        .font(V4.font(10.5, .bold))
+        .tracking(0.8)
+        .textCase(.uppercase)
+        .foregroundStyle(Tok.mute)
+        .lineLimit(1)
+        .padding(.bottom, 4)
+    }
+
+    private func row(_ item: DiskItem, largest: Int64) -> some View {
+        let open = expanded == item.id
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    RoundedRectangle(cornerRadius: 2).fill(Self.color(item.ref.kind)).frame(
+                        width: 7, height: 7)
+                    Text(displayName(item))
+                        .font(V4.font(13.5, .semibold))
+                        .foregroundStyle(Tok.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                sizeCell(item).frame(width: Self.sizeColumn, alignment: .trailing)
+                Text(DiskTab.ageText(since: item.touched, now: now))
+                    .font(V4.font(12))
+                    .foregroundStyle(Tok.mute)
+                    .frame(width: Self.ageColumn, alignment: .trailing)
+                // Reserved for Remove / Clean, which arrive with their checks.
+                Color.clear.frame(width: Self.actionColumn, height: 24)
+            }
+            HStack(spacing: 5) {
+                ForEach(chips(item), id: \.text) { chip in
+                    chipView(chip)
+                }
+                Text(why(item))
+                    .font(V4.font(11.5))
+                    .foregroundStyle(Tok.mute)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .frame(height: 17)
+            .padding(.leading, 13)
+            .padding(.top, 3)
+            GeometryReader { proxy in
+                Self.color(item.ref.kind).opacity(0.75)
+                    .frame(width: proxy.size.width * CGFloat(item.size ?? 0) / CGFloat(largest))
+            }
+            .frame(height: 2)
+            .background(Tok.ink.opacity(0.05))
+            .padding(.leading, 13)
+            .padding(.top, 4)
+            if open { inside(item) }
+        }
+        .padding(.vertical, 6)
+        .frame(minHeight: Self.rowHeight, maxHeight: open ? nil : Self.rowHeight, alignment: .top)
+        .background(open ? Tok.ink.opacity(0.035) : .clear)
+        .contentShape(Rectangle())
+        .onTapGesture { expanded = open ? nil : item.id }
+    }
+
+    @ViewBuilder
+    private func sizeCell(_ item: DiskItem) -> some View {
+        if let size = item.size {
+            Text(DiskTab.sizeText(size)).font(V4.font(13)).foregroundStyle(Tok.ink).lineLimit(1)
+        } else if item.ref.linkTarget != nil {
+            Text("link").font(V4.font(12)).foregroundStyle(Tok.mute)
+        } else {
+            RoundedRectangle(cornerRadius: 3).fill(Tok.ink.opacity(0.10)).frame(width: 44, height: 9)
+        }
+    }
+
+    // MARK: Inside an opened row
+
+    private func inside(_ item: DiskItem) -> some View {
+        let builds = item.buildOutputs.filter { $0.fromPackageCache != true }
+        let buildBytes = builds.reduce(0) { $0 + $1.allocated }
+        let source = item.sourceEstimate ?? 0
+        let rest = max((item.size ?? 0) - buildBytes - source, 0)
+        let scale = max(item.size ?? 1, 1)
+        var lines: [(key: String, detail: String, bytes: Int64?)] = builds.map {
+            ($0.relativePath + "/", $0.kind.rawValue, $0.allocated)
+        }
+        lines += item.buildOutputs.filter { $0.fromPackageCache == true }.map {
+            ($0.relativePath + "/", "from a package cache, not sized", nil)
+        }
+        if item.sourceEstimate != nil {
+            lines.append(("source", "tracked files, git index estimate", source))
+        }
+        if item.sourceEstimate != nil || !builds.isEmpty {
+            lines.append(("everything else", ".git and untracked", rest))
+        }
+        return VStack(alignment: .leading, spacing: 5) {
+            ForEach(lines, id: \.key) { line in
+                HStack(spacing: 8) {
+                    (Text(line.key).font(V4.mono(11.5)).foregroundColor(Tok.ink)
+                        + Text("  " + line.detail).font(V4.font(11)).foregroundColor(Tok.mute))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    GeometryReader { proxy in
+                        Self.color(item.ref.kind)
+                            .frame(width: proxy.size.width * CGFloat(line.bytes ?? 0) / CGFloat(scale))
+                    }
+                    .frame(width: 92, height: 5)
+                    .background(Tok.ink.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 2))
+                    Text(line.bytes.map(DiskTab.sizeText) ?? "-")
+                        .font(V4.font(12.5))
+                        .foregroundStyle(Tok.ink)
+                        .frame(width: Self.sizeColumn, alignment: .trailing)
+                }
+            }
+            Text(facts(item))
+                .font(V4.font(11.5))
+                .foregroundStyle(Tok.mute)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                if item.ref.linkTarget == nil, controller.freed[item.id] == nil {
+                    V4Button(
+                        title: controller.measuring.contains(item.id) ? "Measuring…" : "Measure freed",
+                        help: "Walks the folder once and counts what deleting it would give back."
+                    ) { controller.measureFreed(item) }
+                }
+                V4Button(title: "Reveal") {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.ref.path)])
+                }
+            }
+        }
+        .padding(.leading, 13)
+        .padding(.top, 8)
+    }
+
+    private func facts(_ item: DiskItem) -> String {
+        var parts = [tilde(item.ref.path)]
+        if let scanned = item.scannedAt {
+            let how: String
+            switch item.method {
+            case .walk?: how = "Sized by a walk"
+            case .walkCapped?: how = "Sized by a walk that stopped early, so at least this"
+            default: how = "Sized by one directory-stats call"
+            }
+            parts.append("\(how), \(DiskTab.ageText(since: scanned, now: now)) ago")
+        }
+        if let freed = controller.freed[item.id] {
+            parts.append("Deleting it frees \(DiskTab.sizeText(freed)), measured")
+        }
+        if let error = controller.freedError[item.id] {
+            parts.append("Measuring what it frees failed: \(error)")
+        }
+        return parts.joined(separator: ". ") + "."
+    }
+
+    // MARK: Words
+
+    private func displayName(_ item: DiskItem) -> String {
+        guard controller.roots.isRest(item.ref) else { return item.ref.name }
+        return "other in " + (item.ref.path as NSString).lastPathComponent
+    }
+
+    fileprivate struct Chip {
+        let text: String
+        var role: V4Pill.Role = .neutral
+        /// Dashed and muted: a state still to be learned, or a figure that is an estimate.
+        var pending = false
+    }
+
+    private func chips(_ item: DiskItem) -> [Chip] {
+        var out: [Chip] = []
+        if item.ref.linkTarget != nil { return [Chip(text: "link", role: .neutral)] }
+        switch item.ref.kind {
+        case .worktrees: out.append(Chip(text: "worktree", role: .neutral))
+        case .checkouts: out.append(Chip(text: "checkout", role: .neutral))
+        case .targets: out.append(Chip(text: "build output", role: .neutral))
+        case .caches:
+            if controller.roots.isRest(item.ref) {
+                out.append(Chip(text: "other", role: .neutral))
+            } else {
+                out.append(Chip(text: item.ref.memberCount > 0 ? "leftovers" : "cache", role: .neutral))
+            }
+        }
+        if item.sourceEstimate != nil { out.append(Chip(text: "estimate", pending: true)) }
+        if item.method == .walkCapped { out.append(Chip(text: "at least", role: .warn)) }
+        return out
+    }
+
+    private func why(_ item: DiskItem) -> String {
+        if let target = item.ref.linkTarget { return "→ " + tilde(target) }
+        if let freed = controller.freed[item.id] { return "frees \(DiskTab.sizeText(freed))" }
+        if controller.roots.isRest(item.ref) { return "everything else here, folders under 1 GB" }
+        if item.ref.memberCount > 0 { return "\(item.ref.memberCount) folders" }
+        if let largest = item.buildOutputs.filter({ $0.fromPackageCache != true }).first,
+            largest.allocated > 0
+        {
+            return "\(largest.relativePath)/ \(DiskTab.sizeText(largest.allocated))"
+        }
+        if let source = item.sourceEstimate { return "tracked files about \(DiskTab.sizeText(source))" }
+        return ""
+    }
+
+    func tilde(_ path: String) -> String {
+
+        return path.hasPrefix(home) ? "~" + path.dropFirst(home.count) : path
+    }
+
+    static func title(_ kind: DiskRootKind) -> String {
+        switch kind {
+        case .worktrees: return "Worktrees"
+        case .checkouts: return "Checkouts"
+        case .targets: return "Targets"
+        case .caches: return "Caches"
+        }
+    }
+
+    /// Root identity colours, never a status hue (the mockup's `--root-*`).
+    static func color(_ kind: DiskRootKind) -> Color {
+        switch kind {
+        case .worktrees: return Color(red: 0x6a / 255, green: 0xa9 / 255, blue: 0xff / 255)
+        case .checkouts: return Color(red: 0xc7 / 255, green: 0x9a / 255, blue: 0xe8 / 255)
+        case .targets: return Color(red: 0xe3 / 255, green: 0x9a / 255, blue: 0x6b / 255)
+        case .caches: return Color(red: 0x8f / 255, green: 0xa0 / 255, blue: 0xb3 / 255)
+        }
+    }
+}
+
+extension DiskTabV4 {
+    /// The mockup's `.chip`: 9.5 pt bold caps, smaller than a `V4Pill`, so
+    /// two of them and a reason fit the row's second line.
+    fileprivate func chipView(_ chip: Chip) -> some View {
+        Text(chip.text.uppercased())
+            .font(V4.font(9.5, .bold))
+            .tracking(0.6)
+            .foregroundStyle(chip.pending ? Tok.mute : chip.role.tint)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 5)
+            .frame(height: 15)
+            .overlay(
+                RoundedRectangle(cornerRadius: 5)
+                    .strokeBorder(
+                        chip.pending ? Tok.cardLine : chip.role.border,
+                        style: StrokeStyle(lineWidth: 1, dash: chip.pending ? [2, 2] : [])))
+    }
+}
