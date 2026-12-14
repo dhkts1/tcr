@@ -317,6 +317,12 @@ struct FleetView: View {
     /// says to start codex with `tcr run --codex`; `nil` while unknown.
     private let bundledTcrSeed: String?
 
+    /// The version the footer line states, as the render harness names it. An
+    /// unbundled binary has no Info.plist, so without a seed every render read
+    /// a bare "TcrBar" and the version line was never drawn at its real width.
+    /// `nil` in the live app, which reads ``AppBuild``.
+    private let appVersionSeed: String?
+
     /// The kill a confirm is currently open for, `nil` when none is.
     ///
     /// The request holds what the DIALOG needs to name — the command and the
@@ -411,6 +417,9 @@ struct FleetView: View {
         // names. Seeded because a render never reads the bundle or the disk for
         // it; the live app resolves it beside ``codexPresence``.
         initialBundledTcrWithoutCLI: String? = nil,
+        // The marketing version the footer line states. Seeded because a render
+        // runs outside the bundle and has none; the live app reads the bundle.
+        initialAppVersion: String? = nil,
         // The row (``FleetSectionRow/id``) whose hover card shows on the first
         // frame. The render harness has no pointer, so this is the only way it
         // can draw the card; the live app leaves it `nil` and the pointer
@@ -464,6 +473,7 @@ struct FleetView: View {
         self.peerSharingSeed = initialPeerSharing
         self.homeDirectory = initialHomeDirectory ?? HomePath.current
         self.bundledTcrSeed = initialBundledTcrWithoutCLI
+        self.appVersionSeed = initialAppVersion
         self._hoverCard = State(initialValue: HoverCardTracker(shown: initialHoverCard))
         self._litAccount = State(initialValue: initialLitAccount)
         self._keptOpen = State(
@@ -1144,6 +1154,8 @@ struct FleetView: View {
         PanelFooter(
             leading: v4FooterLeading(tab),
             leadingSystemImage: tab == .sessions ? "shippingbox" : nil,
+            leadingHelp: tab == .accounts ? appBuildHelp : nil,
+            link: tab == .accounts ? updateCheckLink : nil,
             trailing: v4FooterTrailing(tab)
         ) {
             VStack(alignment: .leading, spacing: V4.buttonGap) {
@@ -1156,20 +1168,50 @@ struct FleetView: View {
                         .foregroundStyle(Tok.spent)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                // Only when something is off. `.supervising` says "Supervised
-                // by TcrBar (pid N)", which the row of controls right above it
-                // already says by offering "Stop server" — a footer line that
-                // repeats the state of the button beside it is a line the
-                // mockup's footer does not have and does not need.
-                if !server.state.isOurChild {
-                    Text(server.summary)
-                        .font(V4.font(V4.footerSize))
-                        .foregroundStyle(Tok.mute)
-                        .fixedSize(horizontal: false, vertical: true)
+                // The Accounts tab draws this sentence inside `v4Actions`,
+                // beside "Take over port…"; the other tabs, which draw no
+                // server buttons, keep it on a line of its own.
+                if !server.state.isOurChild, tab != .accounts {
+                    serverSummaryText
                 }
                 v4FooterAwakeQuit
             }
         }
+    }
+
+    /// What the server is doing, when it is not TcrBar's own child.
+    ///
+    /// Only when something is off. `.supervising` says "Supervised by TcrBar
+    /// (pid N)", which the row of controls right above it already says by
+    /// offering "Stop server" — a footer line that repeats the state of the
+    /// button beside it is a line the mockup's footer does not have and does
+    /// not need.
+    private var serverSummaryText: some View {
+        Text(server.summary)
+            .font(V4.font(V4.footerSize))
+            .foregroundStyle(Tok.mute)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// "Check for updates", the footer line's link beside the version (the
+    /// footer mockup's option B). The same `Updater` as the menu bar item and
+    /// the "Update…" button, so the panel cannot start a second kind of update
+    /// check.
+    private var updateCheckLink: PanelFooterLink {
+        PanelFooterLink(
+            title: "Check for updates",
+            help: "Runs the same check as Check for Updates in the menu bar."
+        ) { updater.checkForUpdates() }
+    }
+
+    /// The version line's hover help: the full label with its build sha, then
+    /// the build number, so the line itself can state the version alone.
+    private var appBuildHelp: String? {
+        guard let label = AppBuild.label else { return nil }
+        guard let build = AppBuild.buildDetail(buildNumber: AppBuild.buildNumber) else {
+            return label
+        }
+        return "\(label), \(build)"
     }
 
     /// Last row above the rule, on every tab: it is app state, not tab state,
@@ -1179,15 +1221,14 @@ struct FleetView: View {
     /// Settings uses (``QuitConfirmation``) — the panel's own most-expensive
     /// action, same as `v4Actions`' "Take over port…".
     ///
-    /// Beside Quit, "Check for updates" as a text link rather than a fifth
-    /// button: five bordered buttons do not fit across the panel, which is why
-    /// the check left it once already (see ``fleetActions``). It sits on THIS row
-    /// because the row is about TcrBar itself, and because the version line
-    /// below the rule, its first home in the mockup, has no room: with the
-    /// build hash the label already runs to the server sha, and the link cut it
-    /// to "TcrBar 1.1.18 · a…" in `--render-states`. The same `Updater` as the
-    /// menu bar item and the "Update…" button, so the panel cannot start a
-    /// second kind of update check.
+    /// "Check for updates" no longer sits here, beside Quit: it is a link on
+    /// the version line below the rule (``updateCheckLink``), the footer
+    /// mockup's option B. It left that line once because the build hash ran
+    /// the label into the server sha and the link cut it to "TcrBar 1.1.18 ·
+    /// a…"; the line now states the version alone and the hash is its hover
+    /// help (``appBuildHelp``), which is what makes the room. Here it drew in
+    /// the system accent, a blue no mockup uses, on a row that is otherwise
+    /// app state.
     private var v4FooterAwakeQuit: some View {
         HStack(spacing: V4.buttonGap) {
             if snapshotMode {
@@ -1216,18 +1257,6 @@ struct FleetView: View {
                 .accessibilityLabel("Keep this Mac awake")
             }
             Spacer(minLength: 0)
-            Button {
-                updater.checkForUpdates()
-            } label: {
-                Text("Check for updates")
-                    .font(V4.font(V4.muteSize))
-                    .foregroundStyle(Tok.accent)
-                    .lineLimit(1)
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .help("Runs the same check as Check for Updates in the menu bar.")
-            .accessibilityLabel("Check for updates")
             V4Button(title: "Quit", role: .danger) { QuitConfirmation.confirm() }
         }
     }
@@ -1239,7 +1268,13 @@ struct FleetView: View {
     /// they always said.
     private func v4FooterLeading(_ tab: PanelTab) -> String {
         switch tab {
-        case .accounts: return AppBuild.label ?? "TcrBar"
+        // The version alone: its build sha is the hover help
+        // (``appBuildHelp``), which leaves the line room for its link.
+        case .accounts:
+            guard let version = snapshotMode ? appVersionSeed : AppBuild.shortVersion else {
+                return "TcrBar"
+            }
+            return "TcrBar \(version)"
         // Both Claude-only lines, here and in ``SessionsCodexCopy``, are sized
         // to fit beside their trailing fact at 372 pt: the longer "proxy +
         // Claude Code session files" and "from request bodies only · nothing
@@ -1311,8 +1346,16 @@ struct FleetView: View {
             // Disabled rather than silently no-op: the spawn path refuses a
             // second child, so with one already supervised the click would do
             // nothing and look like a failure.
+            //
+            // The sentence that says why sits on the same row, at its left: it
+            // and the button are one fact about the proxy, and on a row of
+            // their own each left the other's side empty, so the not-supervised
+            // footer ran to four rows where the footer mockup draws two.
+            // Baselines, not centres: a long refusal wraps, and the button
+            // stays beside its first line.
             if !server.state.isOurChild {
-                HStack(spacing: V4.buttonGap) {
+                HStack(alignment: .firstTextBaseline, spacing: V4.buttonGap) {
+                    serverSummaryText
                     Spacer(minLength: 0)
                     V4Button(
                         title: "Take over port…",
@@ -1320,6 +1363,8 @@ struct FleetView: View {
                         help:
                             "Replace the proxy currently holding the port. Expensive — asks first."
                     ) { confirmTakeover() }
+                    // The sentence wraps; the button never truncates for it.
+                    .fixedSize()
                 }
             }
         }

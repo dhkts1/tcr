@@ -208,6 +208,11 @@ public enum Tok {
     /// nobody observed. Low chroma on purpose — an absent reading is not an
     /// alarm, so it must not sit on the traffic-light scale at all.
     public static let unmeasured = dyn(dark: "#82bad5", light: "#0a7196")
+    /// The mockups' `--info`: one hue for the unmeasured state and for the
+    /// footer's "Check for updates" link (`panel-footer-mockup.html`, `.link`).
+    /// An alias, not a new value, so the link is gated with the palette rather
+    /// than drawn in the system accent, whose blue no mockup uses.
+    public static let info = unmeasured
     /// Operator-disabled: a decision, not an alarm.
     public static let disabled = dyn(dark: "#909295", light: "#67696b")
     /// A value this build cannot classify. Distinct from `unmeasured`: "a state

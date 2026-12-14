@@ -1292,6 +1292,7 @@ enum RenderStates {
                 initialPeerSharing: seeds.peerSharing,
                 initialHomeDirectory: seeds.home,
                 initialBundledTcrWithoutCLI: seeds.bundledTcr,
+                initialAppVersion: fixtureAppVersion,
                 initialHoverCard: hoverCard,
                 initialLitAccount: litAccount,
                 initialKeptOpen: keptOpenFixture(for: scene.name)
@@ -1464,6 +1465,7 @@ enum RenderStates {
                 snapshotMode: true,
                 initialTab: .accounts,
                 initialSessionFiles: [:],
+                initialAppVersion: fixtureAppVersion,
                 initialKeptOpen: KeptOpenCards()
             )
             .environment(\.colorScheme, appearance == .dark ? .dark : .light)
@@ -3806,6 +3808,13 @@ enum RenderStates {
     /// "updated 50d ago" and grew by a day every day. A poll two seconds
     /// before the render reads "updated 2s ago" whatever the date.
     private static var recentPoll: Date { Date().addingTimeInterval(-2) }
+
+    /// The version every panel's footer line states. A render runs the bare
+    /// binary, outside any bundle, so ``AppBuild`` has no version to read and
+    /// the line read "TcrBar" alone, narrower than any shipped build draws it.
+    /// A release-shaped number, so the line and its link are reviewed at the
+    /// width a user sees.
+    private static let fixtureAppVersion = "1.2.32"
 
     // MARK: - Fixtures
     //
