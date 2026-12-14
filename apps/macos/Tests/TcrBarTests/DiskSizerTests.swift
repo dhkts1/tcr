@@ -85,18 +85,18 @@ final class DiskSizerTests: XCTestCase {
     func testAHardLinkSplitAcrossTwoRowsIsFreedOnlyByTheSet() throws {
         let item = try dir("half")
         let other = try dir("other")
-        try write(item + "/a.bin", bytes: 64 * mb)
+        try write(item + "/a.bin", bytes: 256 * mb)
         try run("/bin/ln", item + "/a.bin", other + "/a.bin")
         let usage = try measure(item)
         let otherUsage = try measure(other)
-        XCTAssertGreaterThanOrEqual(usage.allocated, 64 * mb)
+        XCTAssertGreaterThanOrEqual(usage.allocated, 256 * mb)
         XCTAssertEqual(usage.freed, 0, "a file still linked outside the row was counted as freed")
         XCTAssertEqual(usage.partial.map(\.kind), [.link])
         let both = DiskUsage.combined([("half", usage), ("other", otherUsage)])
-        XCTAssertGreaterThanOrEqual(both.freed, 64 * mb, "the set holding both names did not free the inode")
+        XCTAssertGreaterThanOrEqual(both.freed, 256 * mb, "the set holding both names did not free the inode")
         XCTAssertTrue(both.partial.isEmpty)
         let gained = try freeSpaceGained { try FileManager.default.removeItem(atPath: item) }
-        XCTAssertLessThan(gained, 32 * mb, "deleting one name freed \(gained) bytes on disk")
+        XCTAssertLessThan(gained, 64 * mb, "deleting one name freed \(gained) bytes on disk")
     }
 
     /// Cargo hard-links `deps/<bin>-<hash>` to `<bin>`; cargo 1.100 clones it
