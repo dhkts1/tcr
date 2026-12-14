@@ -82,7 +82,7 @@ public struct DiskRoots: Sendable {
                 out.append(
                     DiskItem(
                         ref: .init(path: root.path, kind: root.kind, name: name),
-                        touchedHint: Self.touched(root.path)))
+                        touched: Self.touched(root.path)))
                 continue
             }
             guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else {
@@ -101,7 +101,7 @@ public struct DiskRoots: Sendable {
                     out.append(
                         DiskItem(
                             ref: .init(path: path, kind: root.kind, name: name, linkTarget: target ?? "?"),
-                            touchedHint: .distantPast))
+                            touched: .distantPast))
                     continue
                 }
                 guard st.st_mode & S_IFMT == S_IFDIR else { continue }
@@ -111,7 +111,7 @@ public struct DiskRoots: Sendable {
                     out.append(
                         DiskItem(
                             ref: .init(path: path, kind: root.kind, name: name),
-                            touchedHint: Self.touched(path)))
+                            touched: Self.touched(path)))
                 }
             }
             for (key, paths) in groups.sorted(by: { $0.key < $1.key }) {
@@ -136,7 +136,7 @@ public struct DiskRoots: Sendable {
         let display = paths.count > 1 ? Self.displayName(key) : name
         let touched = paths.map(Self.touched).max() ?? .distantPast
         return DiskItem(
-            ref: .init(path: first, kind: kind, name: display, members: members), touchedHint: touched)
+            ref: .init(path: first, kind: kind, name: display, members: members), touched: touched)
     }
 
     /// The name with its random part folded: every digit run becomes `#`,

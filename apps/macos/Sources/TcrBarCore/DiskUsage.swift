@@ -27,6 +27,8 @@ public enum BuildOutputKind: String, Codable, Sendable {
     case next
     /// `DerivedData/`, Xcode.
     case xcode
+    /// `.venv/` holding a `pyvenv.cfg`, Python.
+    case venv
     /// A row whose whole directory is regenerable: a target root or a cache.
     case whole
 }
@@ -248,41 +250,6 @@ public struct DiskItemRef: Codable, Hashable, Sendable {
     public var paths: [String] { members.isEmpty ? [path] : members }
 }
 
-/// A row: identity, a cheap "touched" read taken at listing, and its measured
-/// size once its walk finished.
-public struct DiskItem: Codable, Equatable, Identifiable, Sendable {
-    public var ref: DiskItemRef
-    /// The directory's own mtime or its git index's, whichever is newer: two
-    /// `stat`s at listing, so the first scan can order before any size is known.
-    public var touchedHint: Date
-    /// The walked parts combined: build output, untracked entries, a cache.
-    /// Never tracked source, which is ``sourceEstimate``.
-    public var usage: DiskUsage?
-    public var measuredAt: Date?
-    /// Tracked files' logical size from the git index: an estimate, labelled
-    /// as one, never walked. `nil` for a row with no index.
-    public var sourceEstimate: Int64?
-    /// Parts planned but not measured yet: the row shows a skeleton while > 0.
-    public var pendingParts = 0
-
-    public init(ref: DiskItemRef, touchedHint: Date, usage: DiskUsage? = nil, measuredAt: Date? = nil) {
-        self.ref = ref
-        self.touchedHint = touchedHint
-        self.usage = usage
-        self.measuredAt = measuredAt
-    }
-
-    /// The size column: walked bytes plus the source estimate.
-    public var displaySize: Int64 { (usage?.allocated ?? 0) + (sourceEstimate ?? 0) }
-
-    public var id: String { ref.path }
-
-    /// The "touched" column: the row's own mtime or its index's, whichever is
-    /// newer. Source is never walked, so this is what a git operation or a new
-    /// top-level entry leaves behind.
-    public var touched: Date { touchedHint }
-}
-
 // MARK: Compact coding
 
 /// The cache holds hundreds of these, nearly all of whose fields are zero or
@@ -396,30 +363,119 @@ extension DiskItemRef {
     }
 }
 
+/// A row as the tab shows it and the cache keeps it.
+///
+/// `size` is one directory-statistics call (``DiskDirStats``), `du`'s number,
+/// never what deleting frees: that is ``DiskScanner/measureFreed(_:isCancelled:)``,
+/// on demand for the selected set.
+public struct DiskItem: Codable, Equatable, Identifiable, Sendable {
+    public var ref: DiskItemRef
+    /// The newest of the row's staleness signals (its folder, its git index,
+    /// HEAD and its log, its build folders, their lockfiles): "touched", and
+    /// what "idle N days" counts from.
+    public var touched: Date
+    public var size: Int64?
+    public var method: DiskDirStats.Method?
+    /// The kernel's change counter; set only for a marked folder (none are).
+    public var counter: UInt64?
+    public var scannedAt: Date?
+    /// `touched` when `size` was read: a newer signal makes the row stale.
+    public var signalAtScan: Date?
+    /// Tracked files' logical size from the git index: an estimate, labelled
+    /// as one, never walked.
+    public var sourceEstimate: Int64?
+    /// Build-output folders inside, each sized by one call. `freed` is 0 here:
+    /// it is known only on demand.
+    public var buildOutputs: [BuildOutput] = []
+    /// Repositories at the row's top level, relative: each is its own row.
+    public var nested: [String]?
+    /// Re-size before trusting `size`: a signal moved, it is old, or a live
+    /// event named it.
+    public var stale = true
+    /// When a live event last named the row; a row changed within the settle
+    /// time is being written to and is not re-sized yet.
+    public var changedAt: Date?
+
+    public init(ref: DiskItemRef, touched: Date) {
+        self.ref = ref
+        self.touched = touched
+    }
+
+    public var id: String { ref.path }
+}
+
 extension DiskItem {
     enum CodingKeys: String, CodingKey {
-        case ref, touchedHint, usage, measuredAt, sourceEstimate, pendingParts
+        case ref, touched, size, method, counter, scannedAt, signalAtScan, sourceEstimate, buildOutputs,
+            nested
+        case stale, changedAt
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         ref = try c.decode(DiskItemRef.self, forKey: .ref)
-        touchedHint = try c.decode(Date.self, forKey: .touchedHint)
-        usage = try c.decodeIfPresent(DiskUsage.self, forKey: .usage)
-        measuredAt = try c.decodeIfPresent(Date.self, forKey: .measuredAt)
+        func date(_ key: CodingKeys) throws -> Date? {
+            try c.decodeIfPresent(Int64.self, forKey: key).map {
+                Date(timeIntervalSince1970: TimeInterval($0))
+            }
+        }
+        touched = try date(.touched) ?? .distantPast
+        size = try c.decodeIfPresent(Int64.self, forKey: .size)
+        method =
+            try c.decodeIfPresent(DiskDirStats.Method.self, forKey: .method)
+            ?? (size == nil ? nil : .dirStats)
+        counter = try c.decodeIfPresent(UInt64.self, forKey: .counter)
+        scannedAt = try date(.scannedAt)
+        signalAtScan = try date(.signalAtScan) ?? (scannedAt == nil ? nil : touched)
         sourceEstimate = try c.decodeIfPresent(Int64.self, forKey: .sourceEstimate)
-        pendingParts = try c.decodeIfPresent(Int.self, forKey: .pendingParts) ?? 0
+        buildOutputs = try c.decodeIfPresent([BuildOutput].self, forKey: .buildOutputs) ?? []
+        nested = try c.decodeIfPresent([String].self, forKey: .nested)
+        stale = try c.decodeIfPresent(Bool.self, forKey: .stale) ?? false
+        changedAt = try date(.changedAt)
     }
 
-    /// `usage` is written only when the row has no parts to rebuild it from
-    /// (``DiskRowRecord`` drops it otherwise).
+    /// Dates as whole seconds since 1970, and nothing that is empty, false or
+    /// equal to `touched`: the cache holds a row per worktree, checkout and
+    /// cache entry.
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        func date(_ value: Date?, _ key: CodingKeys) throws {
+            guard let value, value != .distantPast else { return }
+            try c.encode(Int64(value.timeIntervalSince1970), forKey: key)
+        }
         try c.encode(ref, forKey: .ref)
-        try c.encode(touchedHint, forKey: .touchedHint)
-        try c.encodeIfPresent(usage, forKey: .usage)
-        try c.encodeIfPresent(measuredAt, forKey: .measuredAt)
+        try date(touched, .touched)
+        try c.encodeIfPresent(size, forKey: .size)
+        if method != .dirStats { try c.encodeIfPresent(method, forKey: .method) }
+        try c.encodeIfPresent(counter, forKey: .counter)
+        try date(scannedAt, .scannedAt)
+        if signalAtScan != touched { try date(signalAtScan, .signalAtScan) }
         try c.encodeIfPresent(sourceEstimate, forKey: .sourceEstimate)
-        if pendingParts > 0 { try c.encode(pendingParts, forKey: .pendingParts) }
+        if !buildOutputs.isEmpty { try c.encode(buildOutputs, forKey: .buildOutputs) }
+        if let nested, !nested.isEmpty { try c.encode(nested, forKey: .nested) }
+        if stale { try c.encode(true, forKey: .stale) }
+        try date(changedAt, .changedAt)
+    }
+}
+
+extension BuildOutput {
+    enum CodingKeys: String, CodingKey { case relativePath, kind, allocated, freed, fromPackageCache }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        relativePath = try c.decode(String.self, forKey: .relativePath)
+        kind = try c.decode(BuildOutputKind.self, forKey: .kind)
+        allocated = try c.decodeIfPresent(Int64.self, forKey: .allocated) ?? 0
+        freed = try c.decodeIfPresent(Int64.self, forKey: .freed) ?? 0
+        fromPackageCache = try c.decodeIfPresent(Bool.self, forKey: .fromPackageCache)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(relativePath, forKey: .relativePath)
+        try c.encode(kind, forKey: .kind)
+        if allocated != 0 { try c.encode(allocated, forKey: .allocated) }
+        if freed != 0 { try c.encode(freed, forKey: .freed) }
+        try c.encodeIfPresent(fromPackageCache, forKey: .fromPackageCache)
     }
 }

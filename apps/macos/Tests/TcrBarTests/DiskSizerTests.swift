@@ -228,6 +228,22 @@ final class DiskSizerTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(usage.freed, 4 * mb - 64 * 1024)
     }
 
+    /// A file that is a hard link AND a full clone: the link is resolved
+    /// first, then the inode counts once in its clone group. With the clone
+    /// outside, both names inside still free nothing; with it inside too, the
+    /// blocks are freed once.
+    func testAHardLinkedCloneIsResolvedLinkFirstThenCloneGroup() throws {
+        let item = try dir("linkclone")
+        try write(item + "/a.bin", bytes: 16 * mb)
+        try run("/bin/cp", "-c", item + "/a.bin", root + "/b.bin")
+        try run("/bin/ln", item + "/a.bin", item + "/a2.bin")
+        let linkedOnly = try measure(item)
+        XCTAssertEqual(linkedOnly.freed, 0, "the clone outside still holds the blocks")
+        try run("/bin/mv", root + "/b.bin", item + "/b.bin")
+        let all = try measure(item)
+        XCTAssertEqual(Double(all.freed), Double(16 * mb), accuracy: Double(mb), "freed \(all.freed)")
+    }
+
     /// `chrome.sh` phase B: five launch copies of an app that was since
     /// replaced. Each copy alone frees 0; the five as a set free the app once,
     /// and deleting all five gives that back on the disk.

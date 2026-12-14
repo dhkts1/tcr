@@ -1,65 +1,24 @@
 import Darwin
 import Foundation
 
-/// One walked directory of a row: a build-output folder, an untracked
-/// top-level entry, a cache entry, a launch copy, a repository's packs.
-public struct DiskPart: Codable, Equatable, Sendable {
-    /// Absolute, canonical.
-    public var path: String
-    /// `nil` walks it as source (build folders found inside become buckets);
-    /// otherwise every byte is that kind of build output.
-    public var build: BuildOutputKind?
-    /// Only the folder's own files: a repository's `.git` and its `objects/pack`.
-    public var git: Bool?
-    public var usage: DiskUsage?
-    public var dirty = true
-    /// When FSEvents last named something inside. A build-output part that
-    /// changed within ``DiskScanner/defaultSettle`` is in use and not re-walked yet.
-    public var changedAt: Date?
-    /// The newest lockfile beside a sampled dependency folder when it was
-    /// measured: that, not events inside, is what makes it stale.
-    public var lockModified: Date?
-    /// Walk the row's members as one set: a group of look-alike leftovers,
-    /// whose shared blocks only the whole group frees.
-    public var members: Bool?
-
-    public init(path: String, build: BuildOutputKind?, git: Bool? = nil) {
-        self.path = path
-        self.build = build
-        self.git = git
-    }
-
-    public var role: DiskPartRole { git == true ? .git : build.map { .build($0) } ?? .source }
-}
-
-/// One row as the cache keeps it.
-public struct DiskRowRecord: Codable, Equatable, Sendable {
-    public var item: DiskItem
-    public var parts: [DiskPart] = []
-    /// Something changed at the row's top level or in its index: list its top
-    /// level and re-read its index before the next walk.
-    public var needsPlan = true
-    /// Repositories at the row's top level, relative: each is its own row.
-    public var nested: [String]?
-}
-
-/// The cache file, `~/.cache/tcr/disk.json`, readable by scripts that want
-/// sizes without running `du`. Shape (version 1):
+/// The cache file, `~/.cache/tcr/disk-sizes.json`, written for scripts that
+/// want sizes without running `du` as much as for the tab. Shape (version 1):
 ///
-///     { "version": 1, "mark": { "eventID": UInt64, "volumeUUID": String },
-///       "rows": [ { "item": { "ref": { "path", "kind", "name", "members"?, "linkTarget"? },
-///                             "touchedHint", "usage"?: DiskUsage, "sourceEstimate"?, "pendingParts" },
-///                   "parts": [ { "path", "build"?, "git"?, "usage"?, "dirty", ... } ],
-///                   "needsPlan": Bool } ] }
+///     { "version": 1,
+///       "rows": [ { "ref": { "path", "kind", "name"?, "memberCount"?, "linkTarget"? },
+///                   "touched", "size"?, "method"?: "walk" | "walkCapped" (absent: "dirStats"),
+///                   "counter"?, "scannedAt"?, "signalAtScan"?, "sourceEstimate"?,
+///                   "buildOutputs"?: [ { "relativePath", "kind", "allocated"?, "fromPackageCache"? } ],
+///                   "nested"?, "stale"?, "changedAt"? } ] }
 ///
-/// `DiskUsage` omits zero and empty fields. Dates are seconds since 2001
-/// (Foundation's default). A row's size is `usage.allocated` (walked parts)
-/// plus `sourceEstimate` (tracked files, from the git index, never walked).
-public struct DiskScanSnapshot: Codable, Equatable, Sendable {
+/// `size` is `du`'s figure for the row's folder (or the sum over a group's
+/// members). Dates are whole seconds since 1970. An absent number is 0, an
+/// absent flag false, `signalAtScan` absent means equal to `touched`, and
+/// `name` absent means the path's last component.
+public struct DiskSizesFile: Codable, Equatable, Sendable {
     public static let currentVersion = 1
-    public var version = DiskScanSnapshot.currentVersion
-    public var mark: DiskEventMark?
-    public var rows: [DiskRowRecord] = []
+    public var version = DiskSizesFile.currentVersion
+    public var rows: [DiskItem] = []
 }
 
 public struct DiskScanCache: Sendable {
@@ -68,161 +27,179 @@ public struct DiskScanCache: Sendable {
     public init(url: URL) { self.url = url }
 
     public static func standard(home: String) -> DiskScanCache {
-        DiskScanCache(url: URL(fileURLWithPath: home + "/.cache/tcr/disk.json"))
+        DiskScanCache(url: URL(fileURLWithPath: home + "/.cache/tcr/disk-sizes.json"))
     }
 
-    /// `nil` when there is no cache or it is another version: a full rescan.
-    public func load() -> DiskScanSnapshot? {
+    /// `nil` when there is no cache or it is another version: everything is re-sized.
+    public func load() -> DiskSizesFile? {
         guard let data = try? Data(contentsOf: url),
-            let snapshot = try? JSONDecoder().decode(DiskScanSnapshot.self, from: data),
-            snapshot.version == DiskScanSnapshot.currentVersion
+            let file = try? JSONDecoder().decode(DiskSizesFile.self, from: data),
+            file.version == DiskSizesFile.currentVersion
         else { return nil }
-        return snapshot
+        return file
     }
 
-    public func save(_ snapshot: DiskScanSnapshot) throws {
+    public func save(_ file: DiskSizesFile) throws {
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONEncoder().encode(snapshot).write(to: url, options: .atomic)
+        try JSONEncoder().encode(file).write(to: url, options: .atomic)
     }
 }
 
 public struct DiskScanProgress: Equatable, Sendable {
-    public var pendingParts = 0
-    /// Some row has never had a part measured: the first population is running.
-    public var populating = false
+    /// Rows waiting to be re-sized.
+    public var stale = 0
+    public var sizing = false
     public var lastError: String?
 }
 
-/// Keeps the Disk tab's rows current without walking anything twice.
+/// Keeps the Disk tab's row sizes current at about no cost.
 ///
-/// Nothing runs while the tab is hidden. ``open()`` draws from the cache at
-/// once, replays FSEvents history since the stored mark, holds a live stream
-/// only while the tab is visible, and walks the dirty parts one at a time on
-/// one utility-QoS queue. ``close()`` stops the stream, cancels the walk and
-/// saves. ``tick(budget:)`` is the same pass, bounded, for the hourly activity.
+/// A row's size is one kernel call (``DiskDirStats``), or the bounded walk
+/// when the call is refused. Nothing is sized twice without a reason: a row is
+/// re-sized only when one of its signals moved (a handful of `stat`s: its
+/// folder, its git index, HEAD and its log, its build folders and lockfiles),
+/// when its size is older than ``maxAge``, or when the live stream named it
+/// while the tab was visible, and then only once it has been quiet for
+/// ``settle`` (a build in progress is in use anyway).
 ///
-/// What is walked, and when, is ``BuildOutputTable``'s strategy per class of
-/// folder: tracked source never (the git index's estimate), build output once
-/// and after settled changes, dependency folders only when a sample shows real
-/// copies, a repository's `.git` at its packs and top level. A nested
-/// repository is its own row. Each walk stops at an entry limit and reports
-/// "at least"; ``measureExactly(_:)`` is the full walk of one row, on demand.
+/// ``open()`` draws from the cache at once, re-checks signals, holds the live
+/// stream and sizes stale rows, the ones on screen first, two at a time, for
+/// at most ``openBudget``. ``close()`` stops all of it. ``tick(budget:)`` is the
+/// same without the stream, for the hourly background activity. With the tab
+/// closed and no tick running, nothing of this runs.
+///
+/// What deleting frees is a property of a SET of rows and needs the exact
+/// walk: ``measureFreed(_:isCancelled:)``, on demand.
 public final class DiskScanner: @unchecked Sendable {
     public typealias Observer = (_ items: [DiskItem], _ progress: DiskScanProgress) -> Void
+    public typealias Sizer = (String) -> (bytes: Int64, counter: UInt64?, method: DiskDirStats.Method)?
 
-    /// How long a changed build-output part must stay quiet before it is
-    /// re-walked: an active build is in use anyway, and re-walking it on every
-    /// write is the cost this tab must not have.
     public static let defaultSettle: TimeInterval = 10 * 60
-    private let settle: TimeInterval
+    public static let defaultMaxAge: TimeInterval = 7 * 86_400
 
     private let roots: DiskRoots
-    private let sizer: DirectorySizer
-    private let exactSizer: DirectorySizer
     private let cache: DiskScanCache
+    private let size: Sizer
+    private let exactSizer: DirectorySizer
+    private let settle: TimeInterval
+    private let maxAge: TimeInterval
+    private let openBudget: TimeInterval
     private let observer: Observer
-    private let queue = DispatchQueue(label: "tcr.disk.scan", qos: .utility)
+    private let state = DispatchQueue(label: "tcr.disk.state", qos: .utility)
+    private let workers = DispatchQueue(label: "tcr.disk.size", qos: .utility, attributes: .concurrent)
     private let lock = NSLock()
     private var generation = 0
-    // Below: touched on `queue` only.
-    private var snapshot = DiskScanSnapshot()
+    // Below: touched on `state` only.
+    private var file = DiskSizesFile()
     private var loaded = false
     private var live: DiskLiveStream?
+    private var claimed: Set<String> = []
+    private var visible: Set<String> = []
     private var lastSave = Date.distantPast
     private var progress = DiskScanProgress()
 
     public init(
-        roots: DiskRoots, sizer: DirectorySizer = BulkAttributeSizer(),
+        roots: DiskRoots, cache: DiskScanCache, size: @escaping Sizer = { DiskDirStats.size(of: $0) },
         exactSizer: DirectorySizer = BulkAttributeSizer(entryLimit: .max, sampleDependencies: false),
-        cache: DiskScanCache, settle: TimeInterval = DiskScanner.defaultSettle, observer: @escaping Observer
+        settle: TimeInterval = DiskScanner.defaultSettle, maxAge: TimeInterval = DiskScanner.defaultMaxAge,
+        openBudget: TimeInterval = 120, observer: @escaping Observer
     ) {
-        self.settle = settle
         self.roots = roots
-        self.sizer = sizer
-        self.exactSizer = exactSizer
         self.cache = cache
+        self.size = size
+        self.exactSizer = exactSizer
+        self.settle = settle
+        self.maxAge = maxAge
+        self.openBudget = openBudget
         self.observer = observer
     }
 
     // MARK: Lifetime
 
     public func open() {
-        let current = bump()
-        queue.async { [self] in
+        let token = bump()
+        state.async { [self] in
             loadIfNeeded()
             publish()
-            catchUp()
-            if isCurrent(current), let mark = snapshot.mark {
-                live = DiskLiveStream(roots: roots.roots.map(\.path), since: mark) { [weak self] batch in
-                    self?.queue.async { self?.apply(batch, updateMark: false) }
-                }
+            refresh()
+            live = DiskLiveStream(roots: roots.roots.map(\.path)) { [weak self] batch in
+                self?.state.async { self?.apply(batch) }
             }
-            step(current)
+            let deadline = Date().addingTimeInterval(openBudget)
+            for _ in 0..<2 { workers.async { [self] in work(token, deadline: deadline) } }
         }
     }
 
     public func close() {
         _ = bump()
-        queue.async { [self] in
-            if let mark = live?.stop() { snapshot.mark = mark }
+        state.async { [self] in
+            live?.stop()
             live = nil
             save(force: true)
         }
     }
 
-    /// One pass with the tab hidden: replay, walk until `budget` runs out
-    /// (always at least one part, so a spent budget still makes progress),
-    /// save. Blocks the caller; run it at background QoS.
+    /// One pass with the tab hidden: re-check signals, size stale rows two at
+    /// a time until `budget` runs out, save. Blocks the caller; run it at
+    /// background QoS.
     @discardableResult
     public func tick(budget: TimeInterval) -> DiskScanProgress {
-        let current = bump()
-        return queue.sync {
+        let token = bump()
+        state.sync {
             loadIfNeeded()
-            catchUp()
-            let deadline = Date().addingTimeInterval(budget)
-            var first = true
-            while isCurrent(current), first || Date() < deadline,
-                walkOnePart(current, deadline: first ? nil : deadline)
-            {
-                first = false
-            }
+            refresh()
+        }
+        let deadline = Date().addingTimeInterval(budget)
+        let group = DispatchGroup()
+        for _ in 0..<2 { workers.async(group: group) { [self] in work(token, deadline: deadline) } }
+        group.wait()
+        return state.sync {
             save(force: true)
             return progress
         }
     }
 
+    /// Rows on screen, sized first.
+    public func prioritize(_ paths: [String]) {
+        state.async { [self] in visible = Set(paths) }
+    }
+
     public func items() -> [DiskItem] {
-        queue.sync {
+        state.sync {
             loadIfNeeded()
-            return snapshot.rows.map(\.item)
+            return file.rows
         }
     }
 
-    /// Every byte of one row, tracked source and dependency folders included,
-    /// no entry limit: what a confirm sheet's "Frees X" and an automatic
-    /// removal use. Runs on the caller's thread and is never cached.
-    public func measureExactly(_ ref: DiskItemRef, isCancelled: () -> Bool = { false }) throws -> DiskUsage {
-        let role: DiskPartRole = ref.kind == .caches || ref.kind == .targets ? .build(.whole) : .source
-        let parts = try ref.paths.map { path in
-            (
-                prefix: "",
-                usage: try exactSizer.measure(
-                    path: path, role: role, shallow: false, isCancelled: isCancelled)
-            )
+    /// What deleting these rows together gives back: the exact walk of every
+    /// folder they stand for, resolved as one set (a hard link or a clone
+    /// group is freed only when all its names are in the set). Seconds on a
+    /// large row, so the caller shows a measuring state; never cached.
+    public func measureFreed(_ refs: [DiskItemRef], isCancelled: () -> Bool = { false }) throws -> DiskUsage {
+        var parts: [(prefix: String, usage: DiskUsage)] = []
+        for ref in refs {
+            let role: DiskPartRole = ref.kind == .caches || ref.kind == .targets ? .build(.whole) : .source
+            for path in ref.paths {
+                parts.append(
+                    (
+                        prefix: "",
+                        usage: try exactSizer.measure(
+                            path: path, role: role, shallow: false, isCancelled: isCancelled)
+                    ))
+            }
         }
         return DiskUsage.combined(parts)
     }
 
-    /// Applies changes as if FSEvents had delivered them (tests).
+    /// Applies changes as if the live stream had delivered them (tests).
     func ingest(_ changes: DiskChanges) {
-        queue.sync {
+        state.sync {
             loadIfNeeded()
-            apply(changes, updateMark: false)
+            apply(changes)
         }
     }
 
-    /// A new generation: every walk started under an older one stops.
     private func bump() -> Int {
         lock.lock()
         defer { lock.unlock() }
@@ -236,176 +213,223 @@ public final class DiskScanner: @unchecked Sendable {
         return generation == token
     }
 
-    // MARK: Cache and history
+    // MARK: Rows and signals
 
     private func loadIfNeeded() {
         guard !loaded else { return }
         loaded = true
-        if let stored = cache.load() {
-            snapshot = stored
-            for index in snapshot.rows.indices where !snapshot.rows[index].parts.isEmpty { recombine(index) }
-        }
+        if let stored = cache.load() { file = stored }
     }
 
-    private func catchUp() {
-        let changes = DiskEvents.replay(roots: roots.roots.map(\.path), since: snapshot.mark)
-        relist()
-        apply(changes, updateMark: true)
-        // Planning can find nested repositories; they are rows from this pass on.
-        let count = snapshot.rows.count
-        relist()
-        if snapshot.rows.count != count {
-            for index in snapshot.rows.indices where snapshot.rows[index].needsPlan { plan(index) }
+    /// The roots' rows plus nested repositories, each with its signals read
+    /// again: a moved signal or an old size makes the row stale.
+    private func refresh() {
+        var known = Dictionary(uniqueKeysWithValues: file.rows.map { ($0.id, $0) })
+        var listed = roots.list()
+        for parent in file.rows {
+            for relative in parent.nested ?? [] {
+                let path = parent.ref.path + "/" + relative
+                guard !listed.contains(where: { $0.id == path }), Self.isDirectory(path) else { continue }
+                let name = (parent.ref.name as NSString).appendingPathComponent(relative)
+                listed.append(
+                    DiskItem(ref: .init(path: path, kind: parent.ref.kind, name: name), touched: .distantPast)
+                )
+            }
+        }
+        let now = Date()
+        file.rows = listed.map { fresh in
+            var row = known.removeValue(forKey: fresh.id) ?? fresh
+            row.ref = fresh.ref
+            row.touched = Self.signal(for: row)
+            if row.ref.linkTarget != nil {
+                row.stale = false
+            } else if row.size == nil || row.touched > (row.signalAtScan ?? .distantPast)
+                || now.timeIntervalSince(row.scannedAt ?? .distantPast) > maxAge
+            {
+                row.stale = true
+            }
+            return row
+        }
+        publish()
+    }
+
+    /// A live batch: the rows it names are stale and changed now.
+    private func apply(_ changes: DiskChanges) {
+        let now = Date()
+        for index in file.rows.indices {
+            let paths = file.rows[index].ref.paths
+            let root = roots.rowPath(for: file.rows[index].ref.path)?.root.path
+            let named =
+                root.map { changes.rescanRoots.contains($0) } == true
+                || changes.paths.contains { changed in
+                    paths.contains { changed == $0 || changed.hasPrefix($0 + "/") }
+                }
+            guard named, file.rows[index].ref.linkTarget == nil else { continue }
+            file.rows[index].stale = true
+            file.rows[index].changedAt = now
+        }
+        publish()
+    }
+
+    /// The newest mtime among a row's signals: its folders (a group's first
+    /// 16), and for a checkout its git index, HEAD, HEAD's log, each known
+    /// build folder, cargo's tag in it and the lockfile beside a dependency
+    /// folder. A handful of `lstat`s.
+    static func signal(for row: DiskItem) -> Date {
+        var paths = Array(row.ref.paths.prefix(16))
+        if row.ref.kind == .worktrees || row.ref.kind == .checkouts, row.ref.linkTarget == nil {
+            if let index = try? GitIndexReader.indexPath(checkout: row.ref.path) {
+                let gitdir = (index as NSString).deletingLastPathComponent
+                paths += [index, gitdir + "/HEAD", gitdir + "/logs/HEAD"]
+            }
+            for output in row.buildOutputs {
+                let folder = row.ref.path + "/" + output.relativePath
+                paths.append(folder)
+                if output.kind == .cargo { paths.append(folder + "/CACHEDIR.TAG") }
+                if case .sampleFirst(let lockfiles) = BuildOutputTable.strategy(for: output.kind) {
+                    let parent = (folder as NSString).deletingLastPathComponent
+                    paths += lockfiles.map { parent + "/" + $0 }
+                }
+            }
+        }
+        var newest = Date.distantPast
+        for path in paths {
+            var st = stat()
+            guard lstat(path, &st) == 0 else { continue }
+            newest = max(newest, Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec)))
+        }
+        return newest
+    }
+
+    // MARK: Sizing
+
+    /// Visible rows first, then payoff (caches and leftovers, target roots,
+    /// worktrees, checkouts); a row a live event named within ``settle`` waits.
+    private func claimNext(now: Date = Date()) -> DiskItem? {
+        let candidates = file.rows.filter { row in
+            row.stale && !claimed.contains(row.id)
+                && !(row.size != nil && row.changedAt.map { now.timeIntervalSince($0) < settle } == true)
+        }
+        func rank(_ row: DiskItem) -> Int {
+            let base: Int
+            switch row.ref.kind {
+            case .caches: base = 0
+            case .targets: base = 1
+            case .worktrees: base = 2
+            case .checkouts: base = 3
+            }
+            return visible.contains(row.id) ? base : 10 + base
+        }
+        guard let next = candidates.min(by: { rank($0) < rank($1) }) else { return nil }
+        claimed.insert(next.id)
+        return next
+    }
+
+    private func work(_ token: Int, deadline: Date) {
+        while isCurrent(token), Date() < deadline {
+            guard let row = state.sync(execute: { claimNext() }) else { break }
+            let sized = measure(row)
+            state.sync {
+                claimed.remove(row.id)
+                if let index = file.rows.firstIndex(where: { $0.id == row.id }) { file.rows[index] = sized }
+                // Nested repositories are rows from now, sized in this same pass.
+                for relative in sized.nested ?? [] {
+                    let path = sized.ref.path + "/" + relative
+                    guard !file.rows.contains(where: { $0.id == path }) else { continue }
+                    let name = (sized.ref.name as NSString).appendingPathComponent(relative)
+                    file.rows.append(
+                        DiskItem(
+                            ref: .init(path: path, kind: sized.ref.kind, name: name), touched: .distantPast))
+                }
+                publish()
+                save(force: false)
+            }
+        }
+        state.sync {
+            progress.sizing = !claimed.isEmpty
             publish()
         }
     }
 
-    /// The roots' rows plus the repositories walks found nested inside them.
-    private func relist() {
-        var known = Dictionary(uniqueKeysWithValues: snapshot.rows.map { ($0.item.id, $0) })
-        var listed = roots.list()
-        let nested = snapshot.rows.flatMap { record in
-            ((record.nested ?? []) + (record.item.usage?.nestedRepos ?? [])).map { (record.item.ref, $0) }
+    /// One row: its size, and for a checkout its build folders (one call
+    /// each, a dependency folder sampled for clones of a package cache), its
+    /// source estimate from the index, and the repositories at its top level.
+    func measure(_ row: DiskItem) -> DiskItem {
+        var out = row
+        out.stale = false
+        out.changedAt = nil
+        out.scannedAt = Date()
+        var total: Int64 = 0
+        var method = DiskDirStats.Method.dirStats
+        var sized = false
+        for path in row.ref.paths {
+            guard let reading = size(path) else { continue }
+            sized = true
+            total += reading.bytes
+            out.counter = reading.counter
+            // The weakest method of any member names the row's: capped, then walk.
+            if Self.weakness(reading.method) > Self.weakness(method) { method = reading.method }
         }
-        for (parent, relative) in nested
-        where !listed.contains(where: { $0.id == parent.path + "/" + relative }) {
-            let path = parent.path + "/" + relative
-            guard Self.isDirectory(path) else { continue }
-            let name = (parent.name as NSString).appendingPathComponent(relative)
-            let kind: DiskRootKind = parent.kind == .worktrees ? .worktrees : .checkouts
-            listed.append(
-                DiskItem(ref: .init(path: path, kind: kind, name: name), touchedHint: DiskRoots.touched(path))
-            )
-        }
-        snapshot.rows = listed.map { item in
-            guard var record = known.removeValue(forKey: item.id) else { return DiskRowRecord(item: item) }
-            if record.item.ref != item.ref { record.needsPlan = true }
-            record.item.ref = item.ref
-            record.item.touchedHint = item.touchedHint
-            return record
-        }
-    }
-
-    /// Marks what `changes` touched. A change inside a dependency folder only
-    /// re-plans the row (its lockfile decides); inside any other part it makes
-    /// that part dirty; anywhere else in the row it re-plans the row.
-    private func apply(_ changes: DiskChanges, updateMark: Bool) {
-        if updateMark, let mark = changes.mark { snapshot.mark = mark }
-        let now = Date()
-        for index in snapshot.rows.indices {
-            let paths = snapshot.rows[index].item.ref.paths
-            let rowRoot = paths.first.flatMap { roots.rowPath(for: $0)?.root.path }
-            if let rowRoot, changes.rescanRoots.contains(rowRoot) {
-                snapshot.rows[index].needsPlan = true
-                for part in snapshot.rows[index].parts.indices {
-                    snapshot.rows[index].parts[part].dirty = true
+        out.size = sized ? total : nil
+        out.method = sized ? method : nil
+        if row.ref.kind == .worktrees || row.ref.kind == .checkouts {
+            let index = try? GitIndexReader.read(checkout: row.ref.path)
+            out.sourceEstimate = index?.trackedBytes
+            let plan = Self.buildFolders(checkout: row.ref.path, index: index)
+            out.nested = plan.nested.isEmpty ? nil : plan.nested
+            out.buildOutputs = plan.folders.compactMap { path, kind in
+                var output = BuildOutput(
+                    relativePath: String(path.dropFirst(row.ref.path.count + 1)), kind: kind,
+                    allocated: size(path)?.bytes ?? 0, freed: 0)
+                if case .sampleFirst = BuildOutputTable.strategy(for: kind), Self.isFromPackageCache(path) {
+                    output.fromPackageCache = true
                 }
-                continue
-            }
-            for changed in changes.paths
-            where paths.contains(where: { changed == $0 || changed.hasPrefix($0 + "/") }) {
-                let parts = snapshot.rows[index].parts
-                // A group's one part holds a change under any of its members.
-                let holder =
-                    parts.count == 1 && parts[0].members == true
-                    ? 0
-                    : parts.indices.filter { parts[$0].holds(changed) }
-                        .max { parts[$0].path.count < parts[$1].path.count }
-                if let holder, !Self.isSampled(parts[holder]) {
-                    snapshot.rows[index].parts[holder].dirty = true
-                    snapshot.rows[index].parts[holder].changedAt = now
-                    // A changed `.git` may be a new index: re-read the source estimate.
-                    if parts[holder].git == true { snapshot.rows[index].needsPlan = true }
-                } else {
-                    snapshot.rows[index].needsPlan = true
-                }
-            }
+                return output
+            }.sorted { $0.allocated > $1.allocated }
         }
-        for index in snapshot.rows.indices where snapshot.rows[index].needsPlan { plan(index) }
-        publish()
+        out.touched = Self.signal(for: out)
+        out.signalAtScan = out.touched
+        return out
     }
 
-    // MARK: Planning
-
-    private func plan(_ index: Int) {
-        var record = snapshot.rows[index]
-        record.needsPlan = false
-        let ref = record.item.ref
-        var planned: [DiskPart] = []
-        switch ref.kind {
-        case .caches, .targets:
-            var part = DiskPart(path: ref.path, build: .whole)
-            // A heap of launch copies is its folder; look-alikes at the root are a set.
-            if !ref.members.isEmpty, ref.members.first != nil,
-                !ref.members.allSatisfy({ $0.hasPrefix(ref.path + "/") })
-            {
-                part.members = true
-            }
-            planned = [part]
-        case .worktrees, .checkouts:
-            guard ref.linkTarget == nil else { break }
-            let index = try? GitIndexReader.read(checkout: ref.path)
-            record.item.sourceEstimate = index?.trackedBytes
-            (planned, record.nested) = Self.walkPlan(checkout: ref.path, index: index)
-        }
-        let old = Dictionary(record.parts.map { ($0.path, $0) }, uniquingKeysWith: { first, _ in first })
-        record.parts = planned.map { fresh in
-            guard var part = old[fresh.path] else { return fresh }
-            part.build = fresh.build
-            part.git = fresh.git
-            if Self.isSampled(part), Self.lockModified(beside: part.path) != part.lockModified {
-                part.dirty = true
-            }
-            return part
-        }
-        snapshot.rows[index] = record
-        recombine(index)
-    }
-
-    /// What a checkout's walk covers: each top-level entry the index does not
-    /// list (a nested repository excepted: it is its own row), each build
-    /// folder beside a manifest the index lists, and `.git` at its top level
-    /// and its packs. Without an index, only the build-output table's folders.
-    static func walkPlan(checkout: String, index: GitIndexSummary?) -> (parts: [DiskPart], nested: [String]) {
-        var out: [DiskPart] = []
+    /// The build folders a checkout holds, found without walking it: each
+    /// top-level folder the table names, and each table folder beside a
+    /// manifest the index lists. Untracked top-level folders holding a `.git`
+    /// are reported as nested repositories, their own rows.
+    static func buildFolders(checkout: String, index: GitIndexSummary?)
+        -> (folders: [(String, BuildOutputKind)], nested: [String])
+    {
+        var folders: [(String, BuildOutputKind)] = []
         var nested: [String] = []
         let names = (try? FileManager.default.contentsOfDirectory(atPath: checkout)) ?? []
-        var untracked: Set<String> = []
         for name in names.sorted() where name != ".git" {
             let path = checkout + "/" + name
             guard isDirectory(path) else { continue }
-            let kind = buildKind(name: name, path: path)
-            if let index {
-                guard !index.topLevel.contains(name) || kind != nil else { continue }
-                if kind == nil, FileManager.default.fileExists(atPath: path + "/.git") {
-                    nested.append(name)
-                    continue
-                }
-                untracked.insert(name)
-                out.append(DiskPart(path: path, build: kind))
-            } else if let kind {
-                out.append(DiskPart(path: path, build: kind))
+            if let kind = buildKind(name: name, path: path) {
+                folders.append((path, kind))
+            } else if let index, !index.topLevel.contains(name),
+                FileManager.default.fileExists(atPath: path + "/.git")
+            {
+                nested.append(name)
             }
         }
-        for directory in (index?.manifestDirectories ?? []).sorted() {
+        for directory in (index?.manifestDirectories ?? []).sorted() where !directory.isEmpty {
             for row in BuildOutputTable.rows {
-                let relative = directory.isEmpty ? row.name : directory + "/" + row.name
-                guard !untracked.contains(String(relative.split(separator: "/").first ?? "")) else {
-                    continue
-                }
-                let path = checkout + "/" + relative
+                let path = checkout + "/" + directory + "/" + row.name
                 if isDirectory(path), let kind = buildKind(name: row.name, path: path) {
-                    out.append(DiskPart(path: path, build: kind))
+                    folders.append((path, kind))
                 }
             }
         }
-        if isDirectory(checkout + "/.git") {
-            out.append(DiskPart(path: checkout + "/.git", build: nil, git: true))
-            if isDirectory(checkout + "/.git/objects/pack") {
-                out.append(DiskPart(path: checkout + "/.git/objects/pack", build: nil, git: true))
-            }
+        return (folders, nested)
+    }
+
+    static func weakness(_ method: DiskDirStats.Method) -> Int {
+        switch method {
+        case .dirStats: return 0
+        case .walk: return 1
+        case .walkCapped: return 2
         }
-        return (out, nested)
     }
 
     static func isDirectory(_ path: String) -> Bool {
@@ -420,215 +444,26 @@ public final class DiskScanner: @unchecked Sendable {
         return BuildOutputTable.kind(name: name, directoryFD: fd)
     }
 
-    static func isSampled(_ part: DiskPart) -> Bool {
-        guard let kind = part.build, case .sampleFirst = BuildOutputTable.strategy(for: kind) else {
-            return false
-        }
-        return true
-    }
-
-    /// The newest of the class's lockfiles in the folder holding `path`.
-    static func lockModified(beside path: String) -> Date? {
-        let parent = (path as NSString).deletingLastPathComponent
-        let kind = buildKind(name: (path as NSString).lastPathComponent, path: path)
-        guard let kind, case .sampleFirst(let lockfiles) = BuildOutputTable.strategy(for: kind) else {
-            return nil
-        }
-        return lockfiles.compactMap { name -> Date? in
-            var st = stat()
-            guard stat(parent + "/" + name, &st) == 0 else { return nil }
-            return Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec))
-        }.max()
-    }
-
-    /// The row's usage from its parts as one set, its build-output list
-    /// relative to the row.
-    private func recombine(_ index: Int) {
-        let record = snapshot.rows[index]
-        let rowPath = record.item.ref.path
-        let whole = record.item.ref.kind == .caches || record.item.ref.kind == .targets
-        func relative(_ path: String) -> String {
-            if whole || path == rowPath { return "." }
-            return path.hasPrefix(rowPath + "/") ? String(path.dropFirst(rowPath.count + 1)) : path
-        }
-        var measured: [(prefix: String, usage: DiskUsage)] = []
-        var outputs: [BuildOutput] = []
-        for part in record.parts {
-            guard let usage = part.usage else { continue }
-            let base = relative(part.path)
-            measured.append((prefix: "", usage: usage))
-            outputs += usage.buildOutputs.map { output in
-                var output = output
-                output.relativePath =
-                    output.relativePath == "."
-                    ? base : base == "." ? output.relativePath : base + "/" + output.relativePath
-                return output
-            }
-        }
-        var usage = measured.isEmpty ? nil : DiskUsage.combined(measured)
-        usage?.buildOutputs = outputs.sorted { $0.allocated > $1.allocated }
-        usage?.nestedRepos = record.parts.flatMap { part in
-            (part.usage?.nestedRepos ?? []).map {
-                relative(part.path) == "." ? $0 : relative(part.path) + "/" + $0
-            }
-        }
-        snapshot.rows[index].item.usage = usage
-        snapshot.rows[index].item.pendingParts = record.parts.filter(\.dirty).count
-    }
-
-    // MARK: Walking
-
-    /// Payoff first: caches and leftovers, target roots, build output in
-    /// worktrees, then in checkouts; untracked source and `.git` last.
-    static func priority(kind: DiskRootKind, part: DiskPart) -> Int {
-        let base: Int
-        switch kind {
-        case .caches: base = 0
-        case .targets: base = 1
-        case .worktrees: base = 2
-        case .checkouts: base = 3
-        }
-        return part.build == nil ? 10 + base : base
-    }
-
-    /// The next dirty part, skipping a measured one that changed within
-    /// ``defaultSettle``: it is being written to and will be read when it settles.
-    private func nextDirty(now: Date = Date()) -> (row: Int, part: Int)? {
-        var best: (row: Int, part: Int, rank: Int)?
-        for (row, record) in snapshot.rows.enumerated() {
-            for (part, candidate) in record.parts.enumerated() where candidate.dirty {
-                if candidate.usage != nil, let changed = candidate.changedAt,
-                    now.timeIntervalSince(changed) < settle
-                {
-                    continue
-                }
-                let rank = Self.priority(kind: record.item.ref.kind, part: candidate)
-                if best.map({ rank < $0.rank }) ?? true { best = (row, part, rank) }
-            }
-        }
-        return best.map { ($0.row, $0.part) }
-    }
-
-    /// One part per queue step, so event batches interleave with the walk and
-    /// a close lands between parts.
-    private func step(_ token: Int) {
-        guard isCurrent(token), walkOnePart(token) else {
-            save(force: true)
-            return
-        }
-        queue.async { [self] in step(token) }
-    }
-
-    /// `false` when nothing is left to walk now, or the walk was cancelled.
-    /// A part cut off by `deadline` is left dirty and walked from the start by
-    /// a later pass; the entry limit keeps every part short enough to finish
-    /// as the first of one.
-    private func walkOnePart(_ token: Int, deadline: Date? = nil) -> Bool {
-        guard let (row, part) = nextDirty() else {
-            publish()
-            return false
-        }
-        let target = snapshot.rows[row].parts[part]
-        do {
-            let cancelled: () -> Bool = { [weak self] in
-                (self.map { !$0.isCurrent(token) } ?? true) || deadline.map { Date() >= $0 } == true
-            }
-            let paths = target.members == true ? snapshot.rows[row].item.ref.paths : [target.path]
-            let usage = DiskUsage.combined(
-                try paths.map { path in
-                    (
-                        prefix: "",
-                        usage: try sizer.measure(
-                            path: path, role: target.role, shallow: target.git == true, isCancelled: cancelled
-                        )
-                    )
-                })
-            snapshot.rows[row].parts[part].usage = usage
-            snapshot.rows[row].parts[part].dirty = false
-            if Self.isSampled(target) {
-                snapshot.rows[row].parts[part].lockModified = Self.lockModified(beside: target.path)
-            }
-        } catch let error as DirectorySizerError where error.errno == ECANCELED {
-            return false
-        } catch let error as DirectorySizerError where error.errno == ENOENT || error.errno == ENOTDIR {
-            snapshot.rows[row].parts.remove(at: part)
-        } catch {
-            snapshot.rows[row].parts[part].dirty = false
-            progress.lastError = String(describing: error)
-        }
-        recombine(row)
-        publish()
-        save(force: false)
-        return true
+    static func isFromPackageCache(_ path: String) -> Bool {
+        let fd = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        return BulkWalk.isFromPackageCache(fd: fd)
     }
 
     private func publish() {
-        progress.pendingParts = snapshot.rows.reduce(0) { $0 + $1.item.pendingParts }
-        progress.populating = snapshot.rows.contains { record in
-            !record.parts.isEmpty && record.parts.allSatisfy { $0.usage == nil }
-        }
-        observer(snapshot.rows.map(\.item), progress)
+        progress.stale = file.rows.filter(\.stale).count
+        observer(file.rows, progress)
     }
 
-    /// At most every ten seconds while walking, and always on close and at
-    /// the end of a pass. The mark is saved with the dirty flags it implies,
-    /// so a crash between saves replays the gap rather than losing it.
+    /// At most every ten seconds while sizing, always on close and at the end of a tick.
     private func save(force: Bool) {
         guard force || Date().timeIntervalSince(lastSave) > 10 else { return }
         lastSave = Date()
         do {
-            try cache.save(snapshot)
+            try cache.save(file)
         } catch {
             progress.lastError = "could not save \(cache.url.path): \(error)"
         }
-    }
-}
-
-extension DiskRowRecord {
-    enum CodingKeys: String, CodingKey { case item, parts, needsPlan, nested }
-
-    /// Part paths are written relative to the row, and the row's combined
-    /// usage is left out when its parts can rebuild it (``DiskScanner`` does
-    /// on load): the two together were most of the cache's bytes.
-    public init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        item = try c.decode(DiskItem.self, forKey: .item)
-        let base = item.ref.path
-        parts = try (c.decodeIfPresent([DiskPart].self, forKey: .parts) ?? []).map { part in
-            var part = part
-            part.path =
-                part.path == "." ? base : part.path.hasPrefix("/") ? part.path : base + "/" + part.path
-            return part
-        }
-        needsPlan = try c.decodeIfPresent(Bool.self, forKey: .needsPlan) ?? false
-        nested = try c.decodeIfPresent([String].self, forKey: .nested)
-    }
-
-    public func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        var stored = item
-        if !parts.isEmpty { stored.usage = nil }
-        try c.encode(stored, forKey: .item)
-        let base = item.ref.path
-        let relative = parts.map { part -> DiskPart in
-            var part = part
-            if part.path == base {
-                part.path = "."
-            } else if part.path.hasPrefix(base + "/") {
-                part.path = String(part.path.dropFirst(base.count + 1))
-            }
-            return part
-        }
-        if !relative.isEmpty { try c.encode(relative, forKey: .parts) }
-        if needsPlan { try c.encode(true, forKey: .needsPlan) }
-        if let nested, !nested.isEmpty { try c.encode(nested, forKey: .nested) }
-    }
-}
-
-extension DiskPart {
-    /// Whether a changed directory belongs to this part. A `.git` part is
-    /// its own folder only, not what is below it.
-    func holds(_ changed: String) -> Bool {
-        git == true ? changed == path : changed == path || changed.hasPrefix(path + "/")
     }
 }

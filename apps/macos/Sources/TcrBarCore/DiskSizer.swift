@@ -70,6 +70,11 @@ public enum BuildOutputTable {
             strategy: .sampleFirst(lockfiles: [
                 "bun.lock", "bun.lockb", "pnpm-lock.yaml", "package-lock.json", "yarn.lock",
             ])),
+        // uv fills a .venv by clone from its cache, like bun and pnpm (a 3.22 GB
+        // worktree measured to free 0.55 GB).
+        Row(
+            name: ".venv", marker: "pyvenv.cfg", kind: .venv,
+            strategy: .sampleFirst(lockfiles: ["uv.lock", "poetry.lock", "Pipfile.lock", "requirements.txt"])),
     ]
 
     public static func row(name: String, directoryFD fd: Int32) -> Row? {
@@ -159,6 +164,9 @@ struct BulkWalk {
         let allocated: Int64
         let freed: Int64
         let bucket: Int
+        /// A hard-linked inode that is also a full clone: its clone group, by id
+        /// and reference count, resolved once the link is.
+        var clone: (id: UInt64, references: Int)?
     }
 
     struct Entry {
@@ -338,17 +346,18 @@ struct BulkWalk {
         let mayShare = entry.extFlags & UInt64(EF_MAY_SHARE_BLOCKS) != 0
         // A decmpfs file reports PRIVATESIZE 0 (measured): its allocation is its own.
         let freed = compressed && !mayShare ? alloc : min(entry.privateBytes ?? alloc, alloc)
+        let fullClone = entry.extFlags & UInt64(EF_SHARES_ALL_BLOCKS) != 0 && entry.cloneRefs > 1
         if entry.type == UInt32(VREG.rawValue), entry.linkCount > 1 {
             if links[entry.fileID] == nil { counts.hardlinked += 1 }
             links[
                 entry.fileID,
                 default: Group(
-                    seen: 0, expected: Int(entry.linkCount), allocated: alloc, freed: freed, bucket: bucket)
+                    seen: 0, expected: Int(entry.linkCount), allocated: alloc, freed: freed, bucket: bucket,
+                    clone: fullClone ? (entry.cloneID, Int(entry.cloneRefs)) : nil)
             ].seen += 1
             return
         }
         credit(bucket, allocated: alloc, freed: 0)
-        let fullClone = entry.extFlags & UInt64(EF_SHARES_ALL_BLOCKS) != 0 && entry.cloneRefs > 1
         if fullClone {
             counts.cloned += 1
             clones[
@@ -401,7 +410,17 @@ struct BulkWalk {
         var partial: [SharedIdentity] = []
         for (key, inode) in links {
             credit(inode.bucket, allocated: inode.allocated, freed: 0)
-            if inode.seen >= inode.expected {
+            if inode.seen >= inode.expected, let clone = inode.clone {
+                // Every name is here; the inode now counts once in its clone group.
+                counts.cloned += 1
+                clones[
+                    clone.id,
+                    default: Group(
+                        seen: 0, expected: clone.references, allocated: inode.allocated,
+                        freed: inode.allocated,
+                        bucket: inode.bucket)
+                ].seen += 1
+            } else if inode.seen >= inode.expected {
                 credit(inode.bucket, allocated: 0, freed: inode.freed)
             } else {
                 partial.append(

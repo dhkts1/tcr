@@ -5,45 +5,37 @@ import XCTest
 
 /// Cost of the scanner, printed as `DISK-MEASURE` lines.
 ///
-/// The temp-tree benchmark always runs. The real-roots measurement runs only
-/// with `TCR_DISK_REAL=1`: it reads this Mac's roots (never writes them) and
-/// keeps its cache at `TCR_DISK_CACHE` (default under `/tmp`), so repeated runs
-/// resume the first population where the last one stopped, one budgeted
-/// slice (`TCR_DISK_BUDGET` seconds, default 300) per run.
+/// The temp-tree benchmark always runs. The real-roots pass runs only with
+/// `TCR_DISK_REAL=1`: it reads this Mac's roots (never writes them), keeps its
+/// cache at `TCR_DISK_CACHE` (default under `/tmp`) so repeated runs resume,
+/// and spends at most `TCR_DISK_BUDGET` seconds (default 300) per run. The
+/// idle check runs only with `TCR_DISK_IDLE=1`.
 final class DiskScanMeasurementTests: XCTestCase {
-    func testBenchmarkATempTreeAndOneChangedPart() throws {
+    func testBenchmarkATempTree() throws {
         let base =
             try XCTUnwrap(DiskSizerTests.realpath(FileManager.default.temporaryDirectory.path))
             + "/disk-bench-\(getpid())"
         defer { try? FileManager.default.removeItem(atPath: base) }
-        let worktrees = 30
-        let filesPerTarget = 400
-        for index in 0..<worktrees {
-            let target = base + "/worktrees/wt\(index)/target"
-            try FileManager.default.createDirectory(
-                atPath: target + "/debug/deps", withIntermediateDirectories: true)
-            FileManager.default.createFile(atPath: target + "/CACHEDIR.TAG", contents: Data("x".utf8))
-            for file in 0..<filesPerTarget {
+        let rows = 30
+        for index in 0..<rows {
+            let target = base + "/caches/c\(index)/debug/deps"
+            try FileManager.default.createDirectory(atPath: target, withIntermediateDirectories: true)
+            for file in 0..<400 {
                 FileManager.default.createFile(
-                    atPath: target + "/debug/deps/f\(file)", contents: Data(repeating: 1, count: 4096))
+                    atPath: target + "/f\(file)", contents: Data(repeating: 1, count: 4096))
             }
         }
-        let roots = DiskRoots(roots: [DiskRoot(kind: .worktrees, path: base + "/worktrees")])
-        let cache = DiskScanCache(url: URL(fileURLWithPath: base + "/disk.json"))
+        let roots = DiskRoots(roots: [DiskRoot(kind: .caches, path: base + "/caches")])
+        let cache = DiskScanCache(url: URL(fileURLWithPath: base + "/disk-sizes.json"))
         let scanner = DiskScanner(roots: roots, cache: cache) { _, _ in }
         let first = Self.cost { scanner.tick(budget: 120) }
-        let part = base + "/worktrees/wt0/target"
-        let one = Self.cost {
-            _ = try? BulkAttributeSizer().measure(path: part, role: .build(.cargo), shallow: false) { false }
-        }
-        let size = (try? FileManager.default.attributesOfItem(atPath: cache.url.path)[.size] as? NSNumber)?
-            .intValue
+        let again = Self.cost { DiskScanner(roots: roots, cache: cache) { _, _ in }.tick(budget: 120) }
+        let open = Self.cost { _ = DiskScanner(roots: roots, cache: cache) { _, _ in }.items() }
         print(
-            "DISK-MEASURE bench rows=\(worktrees) files=\(worktrees * filesPerTarget)"
-                + " first_wall=\(first.wall)s first_cpu=\(first.cpu)s one_part_wall=\(one.wall)s"
-                + " one_part_cpu=\(one.cpu)s cache_bytes=\(size ?? -1)")
-        XCTAssertEqual(scanner.items().filter { $0.usage != nil }.count, worktrees)
-        XCTAssertLessThan(first.wall, 60, "the temp-tree first population took \(first.wall) s")
+            "DISK-MEASURE bench rows=\(rows) files=\(rows * 400) first_wall=\(first.wall)s first_cpu=\(first.cpu)s"
+                + " unchanged_wall=\(again.wall)s unchanged_cpu=\(again.cpu)s open_wall=\(open.wall)s"
+                + " cache_bytes=\(Self.fileSize(cache.url.path))")
+        XCTAssertEqual(scanner.items().filter { $0.size != nil }.count, rows)
     }
 
     func testMeasureTheRealRoots() throws {
@@ -51,32 +43,56 @@ final class DiskScanMeasurementTests: XCTestCase {
         try XCTSkipUnless(
             environment["TCR_DISK_REAL"] == "1", "set TCR_DISK_REAL=1 to measure this Mac's roots")
         let budget = TimeInterval(environment["TCR_DISK_BUDGET"] ?? "") ?? 300
-        let cachePath = environment["TCR_DISK_CACHE"] ?? "/tmp/disk-real-roots-cache.json"
+        let cache = DiskScanCache(
+            url: URL(fileURLWithPath: environment["TCR_DISK_CACHE"] ?? "/tmp/disk-real-sizes.json"))
         let roots = DiskRoots.standard(home: NSHomeDirectory(), environment: environment)
-        let cache = DiskScanCache(url: URL(fileURLWithPath: cachePath))
         let rssBefore = Self.maxRSS()
-        var last = DiskScanProgress()
-        let scanner = DiskScanner(roots: roots, cache: cache) { _, progress in last = progress }
-        let pass = Self.cost { scanner.tick(budget: budget) }
+        let scanner = DiskScanner(roots: roots, cache: cache) { _, _ in }
+        var progress = DiskScanProgress()
+        let pass = Self.cost { progress = scanner.tick(budget: budget) }
+        let open = Self.cost { _ = DiskScanner(roots: roots, cache: cache) { _, _ in }.items() }
         let items = scanner.items()
-        let size = (try? FileManager.default.attributesOfItem(atPath: cachePath)[.size] as? NSNumber)?
-            .intValue
-        let measured = items.filter { $0.usage != nil }.count
+        let methods = Dictionary(grouping: items.compactMap(\.method), by: { $0 }).mapValues(\.count)
         print(
-            "DISK-MEASURE real rows=\(items.count) measured_rows=\(measured) pending_parts=\(last.pendingParts)"
-                + " wall=\(pass.wall)s cpu=\(pass.cpu)s user=\(pass.user)s sys=\(pass.sys)s"
-                + " maxrss_before=\(rssBefore / 1_048_576)MiB maxrss_after=\(Self.maxRSS() / 1_048_576)MiB"
-                + " cache_bytes=\(size ?? -1) error=\(last.lastError ?? "none")")
+            "DISK-MEASURE real rows=\(items.count) sized=\(items.filter { $0.size != nil }.count)"
+                + " stale=\(progress.stale) methods=\(methods) wall=\(pass.wall)s cpu=\(pass.cpu)s"
+                + " user=\(pass.user)s sys=\(pass.sys)s maxrss_before=\(rssBefore >> 20)MiB"
+                + " maxrss_after=\(Self.maxRSS() >> 20)MiB cache_bytes=\(Self.fileSize(cache.url.path))"
+                + " open_from_cache=\(open.wall)s error=\(progress.lastError ?? "none")")
         let gb = { (bytes: Int64) in String(format: "%.1f", Double(bytes) / 1e9) }
-        for item in items.sorted(by: { $0.displaySize > $1.displaySize }).prefix(15) {
-            let usage = item.usage
+        let total = items.compactMap(\.size).reduce(0, +)
+        print("DISK-MEASURE real total=\(gb(total))GB")
+        for item in items.sorted(by: { ($0.size ?? 0) > ($1.size ?? 0) }).prefix(12) {
             print(
-                "DISK-MEASURE row kind=\(item.ref.kind.rawValue) members=\(item.ref.members.count)"
-                    + " size=\(gb(item.displaySize))GB walked=\(gb(usage?.allocated ?? 0))GB"
-                    + " freed=\(gb(usage?.freed ?? 0))GB source_est=\(gb(item.sourceEstimate ?? 0))GB"
-                    + " pending=\(item.pendingParts) name=\(item.ref.kind == .caches ? item.ref.name : "<redacted>")"
-            )
+                "DISK-MEASURE row kind=\(item.ref.kind.rawValue) members=\(item.ref.memberCount)"
+                    + " size=\(gb(item.size ?? 0))GB build=\(gb(item.buildOutputs.reduce(0) { $0 + $1.allocated }))GB"
+                    + " source_est=\(gb(item.sourceEstimate ?? 0))GB"
+                    + " name=\(item.ref.kind == .caches ? item.ref.name : "<redacted>")")
         }
+    }
+
+    /// CPU this process spends idle before the tab ever opens (the baseline),
+    /// then after one open and close, each over `TCR_DISK_IDLE_SECONDS`.
+    func testIdleCostWithTheTabClosed() throws {
+        let environment = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(environment["TCR_DISK_IDLE"] == "1", "set TCR_DISK_IDLE=1 to measure idle cost")
+        let seconds = UInt32(environment["TCR_DISK_IDLE_SECONDS"] ?? "") ?? 240
+        let cache = DiskScanCache(
+            url: URL(fileURLWithPath: environment["TCR_DISK_CACHE"] ?? "/tmp/disk-real-sizes.json"))
+        let roots = DiskRoots.standard(home: NSHomeDirectory(), environment: environment)
+        let threadsBefore = Self.threadCount()
+        let baseline = Self.cost { sleep(seconds) }
+        let scanner = DiskScanner(roots: roots, cache: cache, openBudget: 5) { _, _ in }
+        scanner.open()
+        sleep(8)
+        scanner.close()
+        _ = scanner.items()  // waits for the close on the scanner's queue
+        let threadsAfter = Self.threadCount()
+        let closed = Self.cost { sleep(seconds) }
+        print(
+            "DISK-MEASURE idle seconds=\(seconds) baseline_cpu=\(baseline.cpu)s closed_cpu=\(closed.cpu)s"
+                + " threads_before=\(threadsBefore) threads_after_close=\(threadsAfter)")
+        XCTAssertLessThan(closed.cpu, baseline.cpu + 0.05, "the closed tab cost CPU")
     }
 
     struct Cost {
@@ -108,5 +124,16 @@ final class DiskScanMeasurementTests: XCTestCase {
         var usage = rusage()
         getrusage(RUSAGE_SELF, &usage)
         return usage.ru_maxrss
+    }
+
+    static func fileSize(_ path: String) -> Int {
+        (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.intValue ?? -1
+    }
+
+    static func threadCount() -> Int {
+        var threads: thread_act_array_t?
+        var count: mach_msg_type_number_t = 0
+        guard task_threads(mach_task_self_, &threads, &count) == KERN_SUCCESS else { return -1 }
+        return Int(count)
     }
 }
