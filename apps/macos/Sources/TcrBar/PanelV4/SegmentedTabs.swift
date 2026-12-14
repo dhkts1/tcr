@@ -19,6 +19,16 @@ struct SegmentedTabs: View {
     let onSelect: (PanelTab) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+
+    /// The selected pill: the mockup's white at .12 on dark, and on light the
+    /// lightest surface in the palette (`Tok.void`, near white), raised off
+    /// the grey strip the way a macOS segmented control's selection is. Ink
+    /// at .12 on light was a grey pill on a grey strip, the selection told
+    /// apart by a step of about 1.1:1.
+    private var selectedFill: Color {
+        colorScheme == .light ? Tok.void : Tok.ink.opacity(V4.tabSelectedAlpha)
+    }
 
     var body: some View {
         TabStripLayout(spacing: V4.segGap, inset: V4.tabInset) {
@@ -71,9 +81,10 @@ struct SegmentedTabs: View {
             .frame(minHeight: V4.tabMinHeight)
             .background(
                 RoundedRectangle(cornerRadius: V4.tabRadius)
-                    .fill(isOn ? Tok.ink.opacity(V4.tabSelectedAlpha) : Color.clear)
+                    .fill(isOn ? selectedFill : Color.clear)
                     .shadow(
-                        color: isOn ? Color.black.opacity(0.4) : .clear,
+                        color: isOn
+                            ? Color.black.opacity(V4.tabSelectedShadowAlpha(colorScheme)) : .clear,
                         radius: 1, x: 0, y: 1)
             )
             .animation(reduceMotion ? nil : .easeOut(duration: V4.hoverDuration), value: isOn)

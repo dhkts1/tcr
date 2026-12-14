@@ -80,6 +80,13 @@ enum V4 {
     static var tabMinHeight: CGFloat { compact ? 28 : 32 }
     static let tabRadius: CGFloat = 8
     static let tabSelectedAlpha: Double = 0.12
+    /// The selected tab's shadow, by appearance. Dark keeps the mockup's
+    /// black at .4; light takes a quarter of it, since there the pill is
+    /// lifted by its own near-white fill (``SegmentedTabs``) and a .4 shadow
+    /// drew a dark smudge under it.
+    static func tabSelectedShadowAlpha(_ scheme: ColorScheme) -> Double {
+        scheme == .light ? 0.1 : 0.4
+    }
     static let tabIconBox: CGFloat = 14
     static let tabIconStroke: CGFloat = 1.8
     static let tabGap: CGFloat = 6
@@ -199,6 +206,15 @@ enum V4 {
     static var barHeight: CGFloat { compact ? 6 : 7 }
     static let barRadius: CGFloat = 4
     static let barTrackAlpha: Double = 0.08
+    /// The light appearance's track alpha. The mockup's `.08` is a dark-panel
+    /// figure: near-black ink at 8% over the light card drew the empty part
+    /// of a bar about one step off the card, so a 7%-used bar read as a lone
+    /// dot. Double it on light, which puts the track at the hairline's tone.
+    static let barTrackAlphaLight: Double = 0.16
+    /// The empty part of a bar, in the appearance it is drawn in.
+    static func barTrack(_ scheme: ColorScheme) -> Color {
+        Tok.ink.opacity(scheme == .light ? barTrackAlphaLight : barTrackAlpha)
+    }
     /// What an ENDED lease dims: the freshness dot beside its row, and
     /// nothing that carries a word.
     ///
@@ -254,6 +270,9 @@ enum V4 {
     static let sparklineWidth: CGFloat = 56
     static let sparklineHeight: CGFloat = 14
     static let sparklineStroke: CGFloat = 1.5
+    /// How far the Sessions lead line ("12 sessions · ● 7 busy · …") steps
+    /// down when its counts run too wide for the panel at the summary size.
+    static let sessionsLeadStepDown: CGFloat = 2
 
     // MARK: - Section head (`.sec`)
 
@@ -764,6 +783,10 @@ enum V4 {
     /// rgba(148,146,141,.3)}`: the whole segment washed, no fill.
     static let stripSpentAlpha: Double = 0.55
     static let stripOffAlpha: Double = 0.3
+    /// The light appearance's: `mute` at .3 over the light panel landed about
+    /// one step off it, so a parked account's segment read as a gap in the
+    /// strip rather than a grey cell.
+    static let stripOffAlphaLight: Double = 0.5
     /// A live segment's outline, in its own tone: the empty part stays the
     /// neutral bar track (``barTrack(_:)``) and the cell is ringed in amber,
     /// green or red, so an account near its limit (94% used, 6% room) reads
