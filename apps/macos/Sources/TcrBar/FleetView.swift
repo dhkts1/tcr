@@ -132,6 +132,7 @@ struct FleetView: View {
 
     /// Honour the system Reduce Motion setting, the way ``QuotaBar`` does.
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
 
     /// Measured height of every child the list draws — each account row, each
     /// group heading and each band heading — keyed by that child's identity in
@@ -2021,7 +2022,7 @@ struct FleetView: View {
                 HStack(spacing: V4.dotTrailingGap) {
                     StatusDot(activity: row.activity)
                     NameText(text: row.displayName)
-                    DimText(text: sessionSubtitle(row, showProject: showProjectTag))
+                    MuteText(text: sessionSubtitle(row, showProject: showProjectTag))
                 }
                 .layoutPriority(1)
             } trailing: {
@@ -2051,7 +2052,12 @@ struct FleetView: View {
                 // the right of the row, as the mockup wraps it. Kept
                 // inline, it competes with a 64 pt sparkline for the same width
                 // and the SESSION NAME is what loses — "teamclau…".
-                DimText(text: sessionSubtitle(row, showProject: showProjectTag))
+                //
+                // `mute` at 12, the mockup's `.sub`, one step under the
+                // metrics line below it. In `dim` at the metrics' own size the
+                // name, the subtitle and the metrics were three lines of near
+                // equal weight, and the row had no order to read in.
+                MuteText(text: sessionSubtitle(row, showProject: showProjectTag))
                 HStack(spacing: 0) {
                     Text("\(row.session.requests) req")
                         .monospacedDigit()
@@ -2496,7 +2502,7 @@ struct FleetView: View {
                 HStack(spacing: V4.quotaGap) {
                     ZStack(alignment: .leading) {
                         RoundedRectangle(cornerRadius: V4.barRadius)
-                            .fill(Tok.ink.opacity(V4.barTrackAlpha))
+                            .fill(V4.barTrack(colorScheme))
                             .frame(width: V4.barCappedWidth)
                         RoundedRectangle(cornerRadius: V4.barRadius)
                             // Amber, not the neutral ink the BY TOOL bars
@@ -3058,11 +3064,17 @@ struct FleetView: View {
         return "updated \(Int((elapsed / 86400).rounded()))d ago"
     }
 
-    /// Sessions tab summary — two lines, top to bottom: a state sentence with
-    /// a right-aligned "waiting on you" count, then the numbers line.
-    /// `docs/design/panel-tabs-mockup.html`'s Sessions panel: "10 live, 4
-    /// working" / "0 waiting on you" over "$143/h · $2,995 today · $1,582
-    /// live · 10/18 accounts · 303 err".
+    /// Sessions tab summary — two lines, top to bottom: the lead line, then
+    /// the numbers line ("$143/h · $2,995 today · $1,582 live · 10/18 accounts
+    /// · 303 err").
+    ///
+    /// The lead line is `panel-tabs-mockup.html`'s `.sum`: "12 sessions · ●
+    /// 7 busy · ● 1 waiting · ● 4 idle" at the summary size, the total in ink
+    /// at 600 and each state behind its own dot (``sessionsLead``). It was
+    /// "5 live, 2 working" at 11 pt with "1 waiting on you" pushed to the
+    /// right edge: the one line that says what the tab holds drew smaller than
+    /// the rows under it, and idle sessions were never counted at all. The
+    /// waiting clause keeps its urgency by turning amber when it is not zero.
     ///
     /// Joined with ``sessionFiles`` the same way ``sessionsList(_:)`` does,
     /// through the identical ``JoinedSession/activity`` reading — so the
@@ -3100,21 +3112,60 @@ struct FleetView: View {
                 numbers.append(summaryPhrase("\(fleet.toolsTotalErrors) err"))
             }
         }
+        let idle = joined.count - working - waiting
         return VStack(alignment: .leading, spacing: Tok.tightSpacing) {
-            HStack(alignment: .firstTextBaseline) {
-                (Text("\(joined.count) live, ").fontWeight(.semibold)
-                    + Text("\(working) working").fontWeight(.semibold).foregroundColor(Tok.ok))
-                    .font(Tok.secondaryDigitFont)
-                Spacer(minLength: V4.buttonGap)
-                Text("\(waiting) waiting on you")
-                    .font(V4.font(V4.muteSize))
-                    .foregroundColor(waiting > 0 ? Tok.near : Tok.mute)
+            // Two sizes, widest first, at one fixed line height: a fleet with
+            // three-digit counts steps the line down two points rather than
+            // wrapping it, so no count can move the list below.
+            ViewThatFits(in: .horizontal) {
+                sessionsLead(joined.count, working, waiting, idle, size: V4.summarySize)
+                sessionsLead(
+                    joined.count, working, waiting, idle,
+                    size: V4.summarySize - V4.sessionsLeadStepDown)
             }
+            .frame(height: V4.lineHeight(V4.summarySize), alignment: .leading)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(
+                "\(joined.count) sessions, \(working) busy, \(waiting) waiting, \(idle) idle")
             joinedBySeparator(numbers)
                 .font(V4.font(V4.muteSize))
                 .foregroundColor(Tok.mute)
                 .fixedSize(horizontal: false, vertical: true)
                 .lineSpacing(Tok.secondaryLineSpacing)
+        }
+    }
+
+    /// One rendering of the Sessions lead line at `size`, unwrapped, for
+    /// ``sessionsSummaryLine(_:)``'s `ViewThatFits`.
+    private func sessionsLead(
+        _ total: Int, _ busy: Int, _ waiting: Int, _ idle: Int, size: CGFloat
+    ) -> some View {
+        HStack(spacing: 0) {
+            Text("\(total) sessions")
+                .font(V4.font(size, .semibold))
+                .foregroundStyle(Tok.ink)
+            sessionsLeadClause("\(busy) busy", dot: Tok.statusBusy, halo: true)
+            sessionsLeadClause(
+                "\(waiting) waiting", dot: Tok.statusWaiting, halo: true,
+                ink: waiting > 0 ? Tok.near : Tok.dim)
+            sessionsLeadClause("\(idle) idle", dot: Tok.statusIdle, halo: false)
+        }
+        .font(V4.font(size))
+        .foregroundStyle(Tok.dim)
+        .monospacedDigit()
+        .lineLimit(1)
+        .fixedSize()
+    }
+
+    /// ` · ● 7 busy`: the separator, the state's dot, then the clause.
+    private func sessionsLeadClause(
+        _ text: String, dot: Color, halo: Bool, ink: Color = Tok.dim
+    ) -> some View {
+        HStack(spacing: 0) {
+            Text(" · ").foregroundStyle(Tok.mute)
+            SummaryDot(tint: dot, halo: halo)
+                .padding(.trailing, V4.dotTrailingGap)
+            Text(text).foregroundStyle(ink)
         }
     }
 

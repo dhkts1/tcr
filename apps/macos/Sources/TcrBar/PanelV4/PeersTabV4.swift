@@ -2720,6 +2720,7 @@ struct GatewayMeter: View {
 /// The bar both meters draw. Private geometry, no payload of its own: it takes
 /// a number and a string, so it cannot be the place a unit goes missing.
 private struct MeterBody: View {
+    @Environment(\.colorScheme) private var colorScheme
     /// Wide enough for `carried`, the longer of the two labels, so the two
     /// meters' bars start at one x whichever kind of row draws them.
     static let labelWidth: CGFloat = 48
@@ -2740,7 +2741,7 @@ private struct MeterBody: View {
                 GeometryReader { proxy in
                     ZStack(alignment: .leading) {
                         RoundedRectangle(cornerRadius: V4.barRadius)
-                            .fill(Tok.ink.opacity(V4.barTrackAlpha))
+                            .fill(V4.barTrack(colorScheme))
                         RoundedRectangle(cornerRadius: V4.barRadius)
                             .fill(tint)
                             .frame(

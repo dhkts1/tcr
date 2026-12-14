@@ -142,6 +142,7 @@ struct FleetStripHeader: View {
 /// from the bottom by the account's 5-hour room, or
 /// washed whole in red (out of tokens) or grey (parked, never measured).
 private struct StripSegmentView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let kind: StripSegmentKind
     let ringed: Bool
 
@@ -176,9 +177,11 @@ private struct StripSegmentView: View {
 
     private var background: Color {
         switch kind {
-        case .room: return Tok.ink.opacity(V4.barTrackAlpha)
+        case .room: return V4.barTrack(colorScheme)
         case .outOfTokens: return Tok.spent.opacity(V4.stripSpentAlpha)
-        case .off: return Tok.mute.opacity(V4.stripOffAlpha)
+        case .off:
+            return Tok.mute.opacity(
+                colorScheme == .light ? V4.stripOffAlphaLight : V4.stripOffAlpha)
         }
     }
 
