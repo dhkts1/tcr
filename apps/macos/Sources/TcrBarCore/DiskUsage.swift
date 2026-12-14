@@ -240,8 +240,15 @@ public struct DiskItem: Codable, Equatable, Identifiable, Sendable {
     /// The directory's own mtime or its git index's, whichever is newer: two
     /// `stat`s at listing, so the first scan can order before any size is known.
     public var touchedHint: Date
+    /// The walked parts combined: build output, untracked entries, a cache.
+    /// Never tracked source, which is ``sourceEstimate``.
     public var usage: DiskUsage?
     public var measuredAt: Date?
+    /// Tracked files' logical size from the git index: an estimate, labelled
+    /// as one, never walked. `nil` for a row with no index.
+    public var sourceEstimate: Int64?
+    /// Parts planned but not measured yet: the row shows a skeleton while > 0.
+    public var pendingParts = 0
 
     public init(ref: DiskItemRef, touchedHint: Date, usage: DiskUsage? = nil, measuredAt: Date? = nil) {
         self.ref = ref
@@ -250,10 +257,13 @@ public struct DiskItem: Codable, Equatable, Identifiable, Sendable {
         self.measuredAt = measuredAt
     }
 
+    /// The size column: walked bytes plus the source estimate.
+    public var displaySize: Int64 { (usage?.allocated ?? 0) + (sourceEstimate ?? 0) }
+
     public var id: String { ref.path }
 
-    /// The "touched" column: newest source edit once measured, the hint before.
-    public var touched: Date {
-        usage.flatMap { $0.newestSource ?? $0.newestAny } ?? touchedHint
-    }
+    /// The "touched" column: the row's own mtime or its index's, whichever is
+    /// newer. Source is never walked, so this is what a git operation or a new
+    /// top-level entry leaves behind.
+    public var touched: Date { touchedHint }
 }
