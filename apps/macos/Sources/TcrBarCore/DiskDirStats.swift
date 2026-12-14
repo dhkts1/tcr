@@ -27,8 +27,6 @@ public enum DiskDirStats {
     public struct Reading: Equatable, Sendable {
         public var bytes: Int64
         public var descendants: Int64
-        /// Rises on every write below a MARKED directory; 0 when unmarked.
-        public var counter: UInt64
     }
 
     static let request: UInt = 0xC110_4A71
@@ -44,8 +42,7 @@ public enum DiskDirStats {
         let reading = buffer.withUnsafeBytes { raw in
             Reading(
                 bytes: Int64(bitPattern: raw.loadUnaligned(fromByteOffset: 0x40, as: UInt64.self)),
-                descendants: Int64(bitPattern: raw.loadUnaligned(fromByteOffset: 0x38, as: UInt64.self)),
-                counter: raw.loadUnaligned(fromByteOffset: 0x30, as: UInt64.self))
+                descendants: Int64(bitPattern: raw.loadUnaligned(fromByteOffset: 0x38, as: UInt64.self)))
         }
         guard reading.bytes > 0, reading.descendants > 0 else { return nil }
         return reading
@@ -67,14 +64,14 @@ public enum DiskDirStats {
     /// `reader` is the kernel call; tests pass one that refuses, to drive the fallback.
     public static func size(
         of path: String, fallback: DirectorySizer = BulkAttributeSizer(), reader: (String) -> Reading? = read
-    ) -> (bytes: Int64, counter: UInt64?, method: Method)? {
+    ) -> (bytes: Int64, method: Method)? {
         if let reading = reader(path) {
-            return (reading.bytes, reading.counter == 0 ? nil : reading.counter, .dirStats)
+            return (reading.bytes, .dirStats)
         }
         guard
             let usage = try? fallback.measure(
                 path: path, role: .source, shallow: false, isCancelled: { false })
         else { return nil }
-        return (usage.allocated, nil, usage.truncated ? .walkCapped : .walk)
+        return (usage.allocated, usage.truncated ? .walkCapped : .walk)
     }
 }
