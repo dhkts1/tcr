@@ -149,6 +149,15 @@ private struct StripSegmentView: View {
         ZStack(alignment: .bottom) {
             Rectangle().fill(background)
             if case .room(let room, let tone) = kind {
+                // The outline UNDER the fill: it rings the empty part of the
+                // cell and the fill paints over the rest, so a full segment is
+                // flat green and only the part with no room left is outlined.
+                // Drawn over the fill, every full segment wore a darker 1 pt
+                // edge at 2x that read as a bevel nobody asked for.
+                RoundedRectangle(cornerRadius: V4.stripSegmentRadius)
+                    .strokeBorder(
+                        Self.color(tone).opacity(V4.stripRoomEdgeAlpha),
+                        lineWidth: V4.stripRoomEdgeWidth)
                 Rectangle()
                     .fill(Self.color(tone))
                     .frame(height: V4.stripFillHeight(room: room))
@@ -156,16 +165,6 @@ private struct StripSegmentView: View {
         }
         .frame(maxWidth: .infinity)
         .clipShape(RoundedRectangle(cornerRadius: V4.stripSegmentRadius))
-        .overlay {
-            if case .room(_, let tone) = kind {
-                RoundedRectangle(cornerRadius: V4.stripSegmentRadius)
-                    .strokeBorder(
-                        Self.color(tone).opacity(V4.stripRoomEdgeAlpha),
-                        lineWidth: V4.stripRoomEdgeWidth
-                    )
-                    .allowsHitTesting(false)
-            }
-        }
         .overlay(
             RoundedRectangle(cornerRadius: V4.stripSegmentRadius + V4.stripRingWidth)
                 .strokeBorder(Tok.ink, lineWidth: V4.stripRingWidth)

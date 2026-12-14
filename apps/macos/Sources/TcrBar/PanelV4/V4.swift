@@ -772,8 +772,8 @@ enum V4 {
     /// Not a tinted track, which this replaced: amber washed over the dark
     /// panel mixes to olive at any alpha (0.22, then 0.32, both judged on
     /// scene 02 at full size), and the cell read as a dim khaki block beside
-    /// its green neighbours. A segment with room to spare is mostly fill, so
-    /// its outline barely shows.
+    /// its green neighbours. The outline is drawn under the fill, so it rings
+    /// only the empty part and a full segment shows none of it.
     static let stripRoomEdgeAlpha: Double = 0.75
     static let stripRoomEdgeWidth: CGFloat = 1
     /// The least fill a live segment with any room left draws: 3 pt of 14.
