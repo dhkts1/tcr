@@ -1084,6 +1084,19 @@ pub struct Config {
     /// opt-in. Set `"http1Only": true` to enable.
     #[serde(default)]
     pub http1_only: bool,
+    /// Serve every account from ONE upstream HTTP client and its connection
+    /// pool, instead of one client per account. Absent → `false`: each account
+    /// owns its client, see [`crate::manager::AccountRuntime::http`] for why that
+    /// became the default (2026-08-13) and
+    /// [`crate::manager::Manager::shared_upstream_pool`] for what changes when
+    /// this is on. A trial switch, OFF by default.
+    ///
+    /// **Boot-time snapshot**, like every field here except `groups` and
+    /// `groupSettings`: the manager builds the shared client at construction,
+    /// so an edit takes effect only after a restart. The `server started` log
+    /// line reports `shared_upstream_pool=` for the running process.
+    #[serde(default)]
+    pub shared_upstream_pool: bool,
     /// Per-model price overrides for the usage ledger's cost figures, keyed by a
     /// model id or any PREFIX of one (`"claude-opus-5"` covers every dated
     /// variant). `input` and `output` are USD per million tokens and are

@@ -217,8 +217,22 @@ impl Manager {
     /// only if `idx` is stale (accounts are appended, never removed, so this is
     /// never observed on the live serving path — it exists for the same reason
     /// [`Self::access_token`] and [`Self::account_name`] return `Option`).
+    ///
+    /// With [`Self::shared_upstream_pool`] on, every account is handed the same
+    /// shared client instead; a stale `idx` is still `None`.
     pub fn http_client(&self, idx: usize) -> Option<Arc<reqwest::Client>> {
-        self.account(idx, |a| Arc::clone(&a.http))
+        match &self.shared_upstream {
+            Some(shared) => {
+                self.account(idx, |_| ())?;
+                Some(
+                    shared
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .client(),
+                )
+            }
+            None => self.account(idx, |a| Arc::clone(&a.http)),
+        }
     }
 
     /// The access token to inject for account `idx` (a clone — the request

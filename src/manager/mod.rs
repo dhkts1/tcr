@@ -622,6 +622,11 @@ pub struct Manager {
     /// before the first post-wake send checks out one the sleep killed. See
     /// [`crate::clients::wake`] for why the pool's own idle timers cannot.
     wake: crate::clients::wake::WakeDetector,
+    /// `Some` when [`crate::base::config::Config::shared_upstream_pool`] is on:
+    /// the ONE client every account sends through, in place of each account's
+    /// own [`AccountRuntime::http`]. `None` is the default, per-account pools.
+    /// See [`serving::serving_client::SharedUpstream`].
+    shared_upstream: Option<Mutex<serving::serving_client::SharedUpstream>>,
     upstream: String,
     /// Where a Codex account's requests go ([`config::Config::codex_upstream`]). Read
     /// through [`Self::upstream_for`]; `upstream` above stays the Anthropic origin.

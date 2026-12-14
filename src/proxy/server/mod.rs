@@ -1660,6 +1660,10 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServeOutcome> {
     // budget are both silent from outside the process otherwise. See
     // `Manager::divert_budget` and the divert-budget design notes §4.7.
     let http1_only = manager.http1_only();
+    // `shared_upstream_pool` rides here for the same reason: a default-OFF trial
+    // switch whose state is otherwise invisible from outside the process. See
+    // `Manager::shared_upstream_pool`.
+    let shared_upstream_pool = manager.shared_upstream_pool();
     // `throttle_exempt_noise` rides on this same line for the same reason as
     // `http1_only` above: it is a default-OFF knob (see
     // `Manager::throttle_exempt_noise_enabled`) and this is the one place
@@ -1698,6 +1702,7 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServeOutcome> {
         pid = std::process::id(),
         port = bound.port(),
         http1_only,
+        shared_upstream_pool,
         throttle_exempt_noise,
         divert_budget,
         session_affinity,

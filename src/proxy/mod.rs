@@ -4826,7 +4826,9 @@ async fn handle_request(
         // loop (as it used to be) reused whichever account was selected FIRST
         // for every later rotation attempt too, which is the bug
         // `AccountRuntime::http` exists to fix: every account collapsing onto
-        // one shared connection pool regardless of which one is serving.
+        // one shared connection pool regardless of which one is serving. With
+        // `sharedUpstreamPool` on that collapse is the configured choice, and
+        // this hands back the one shared client (`Manager::shared_upstream_pool`).
         let Some(http) = manager.http_client(idx) else {
             ladder.bench(idx);
             continue;
@@ -5094,7 +5096,7 @@ async fn handle_request(
                         // account per request, a second reset here finds `idx`
                         // already recycled and goes straight to the retry,
                         // which by then really is on the fresh connection.
-                        manager.recycle_client_after_reset(idx);
+                        manager.recycle_client_after_reset(idx, &http);
                     }
                     if !err.is_connect()
                         && ladder.transport_retries(idx) < MAX_SAME_ACCOUNT_TRANSPORT_RETRIES

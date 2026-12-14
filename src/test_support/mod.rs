@@ -89,6 +89,7 @@ impl Config {
             control_identity: Default::default(),
             reset_urgency_tier_hours: 24,
             http1_only: false,
+            shared_upstream_pool: false,
             accounts,
             group_settings: HashMap::new(),
             pricing: Default::default(),

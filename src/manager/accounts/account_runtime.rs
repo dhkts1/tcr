@@ -252,6 +252,14 @@ pub struct AccountRuntime {
     /// [`Manager::recycle_client`]. "Never on every request" is not
     /// "never": an h2 connection held open indefinitely ages into the reset
     /// zone this field's own history describes.
+    ///
+    /// The cross-account reset evidence above was re-read on 2026-09-18: the
+    /// same reset pattern reproduced with plain `curl` and no tcr at all, on a
+    /// slow uplink. So whether this isolation still earns its cost (one
+    /// connection, ping stream and handshake per account) is an open question,
+    /// and [`crate::base::config::Config::shared_upstream_pool`] exists to
+    /// trial the alternative. With that switch on, this field is still built
+    /// but never sent through, and opens no connection.
     pub http: Arc<reqwest::Client>,
     /// Upstream sends dispatched on the CURRENT [`Self::http`] since it was
     /// built, and the trigger for retiring it (see

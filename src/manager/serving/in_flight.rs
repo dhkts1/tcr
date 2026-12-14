@@ -79,12 +79,22 @@ impl Manager {
     /// Replay-only entry; production sends use [`Self::enter_in_flight`] to observe sleep.
     #[doc(hidden)]
     pub fn enter_in_flight_at(self: &Arc<Self>, idx: usize, now: OffsetDateTime) -> InFlightGuard {
+        // With the shared pool on, the serve budget belongs to the shared client
+        // and is counted there, after the accounts lock is released (the two
+        // locks are never nested); the per-account counter stays at 0.
+        let mut sends_on_shared = false;
         let claimed_recycle = {
             let mut accounts = self
                 .accounts
                 .write()
                 .unwrap_or_else(PoisonError::into_inner);
             match accounts.get_mut(idx) {
+                Some(account) if self.shared_upstream.is_some() => {
+                    account.in_flight = account.in_flight.saturating_add(1);
+                    account.last_served_ms = odt_to_ms(now);
+                    sends_on_shared = true;
+                    false
+                }
                 Some(account) => {
                     account.in_flight = account.in_flight.saturating_add(1);
                     account.last_served_ms = odt_to_ms(now);
@@ -107,6 +117,17 @@ impl Manager {
         };
         if claimed_recycle {
             self.recycle_client(idx, RecycleReason::ServeBudget);
+        }
+        if sends_on_shared && let Some(shared) = &self.shared_upstream {
+            // A statement of its own so the guard drops here, before
+            // `recycle_shared_client` takes the same lock.
+            let claimed_shared = shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .count_serve();
+            if claimed_shared {
+                self.recycle_shared_client(idx, RecycleReason::ServeBudget, None);
+            }
         }
         InFlightGuard {
             accounts: Arc::clone(&self.accounts),

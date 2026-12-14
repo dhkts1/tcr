@@ -65,6 +65,11 @@ impl Manager {
         // `locked_name` above.
         let control_pooled = config.control_pooled;
         let control_identity = config.control_identity;
+        let shared_upstream = config.shared_upstream_pool.then(|| {
+            Mutex::new(serving::serving_client::SharedUpstream::new(
+                config.http1_only,
+            ))
+        });
 
         // Hours → ms once, at construction. `i64::from` then a checked multiply:
         // a hand-edited `resetUrgencyTierHours` of, say, 100_000_000 would
@@ -143,6 +148,7 @@ impl Manager {
             mutation_released: AtomicBool::new(false),
             usage_gates: Mutex::new(HashMap::new()),
             wake: crate::clients::wake::WakeDetector::new(),
+            shared_upstream,
             upstream,
             codex_upstream,
             proxy_api_key,
