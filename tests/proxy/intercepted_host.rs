@@ -275,9 +275,12 @@ fn trusting(ca_path: &Path) -> tokio_rustls::TlsConnector {
             .add(cert.expect("parse tcr's CA"))
             .expect("trust tcr's CA");
     }
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let config =
+        rustls::ClientConfig::builder_with_provider(tcr::base::http_client::ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     tokio_rustls::TlsConnector::from(Arc::new(config))
 }
 

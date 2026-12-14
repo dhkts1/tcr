@@ -25,22 +25,40 @@
 //! `clippy.toml` disallows `reqwest::Client::builder`, `reqwest::Client::new`
 //! and `reqwest::get` everywhere else, so a new site cannot skip it.
 
-use std::sync::Once;
+use std::sync::{Arc, Once};
 use std::time::Duration;
+
+use rustls::crypto::CryptoProvider;
 
 /// Per-probe wall-clock ceiling; a probe that outlives it reads as a timeout.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The ring rustls crypto provider: the one every TLS config in tcr is built
+/// with.
+///
+/// Every `ServerConfig` and `ClientConfig` passes this to
+/// `builder_with_provider`, so the provider is named at the call rather than
+/// read from the process default; [`install_crypto_provider`] installs the
+/// same one as that default for `reqwest` and the tailnet library.
+#[expect(
+    deprecated,
+    reason = "ring is the deliberate provider here (aws-lc-rs is a C library this repository \
+              does not build); rustls 0.23.48 deprecated it for lacking post-quantum key exchange"
+)]
+pub fn ring_provider() -> Arc<CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
 /// Install ring as the process-wide rustls crypto provider, once.
 ///
-/// Two places need it: a `reqwest` client (see the module doc) and the MITM
-/// listener's `ServerConfig`, whose `builder()` panics when no default is set.
-/// Another provider already installed is not an error: rustls then uses that
-/// one, and there is nothing to choose between.
+/// A `reqwest` client needs it (see the module doc), and so does the tailnet
+/// library, whose control client builds its own `ClientConfig` from the
+/// process default. Another provider already installed is not an error:
+/// rustls then uses that one, and there is nothing to choose between.
 pub fn install_crypto_provider() {
     static INSTALL: Once = Once::new();
     INSTALL.call_once(|| {
-        if rustls::crypto::ring::default_provider()
+        if Arc::unwrap_or_clone(ring_provider())
             .install_default()
             .is_err()
         {
@@ -142,8 +160,9 @@ mod tests {
         let cert = rustls::pki_types::CertificateDer::from(generated.cert.der().to_vec());
         let key = rustls::pki_types::PrivateKeyDer::try_from(generated.signing_key.serialize_der())
             .unwrap();
-        super::install_crypto_provider();
-        let config = rustls::ServerConfig::builder()
+        let config = rustls::ServerConfig::builder_with_provider(super::ring_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .unwrap();

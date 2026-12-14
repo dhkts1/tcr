@@ -388,10 +388,13 @@ fn fake_origin_on(
     let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut origin.key_pem.as_bytes())
         .expect("the key parses")
         .expect("the key is present");
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .expect("a server config");
+    let config =
+        rustls::ServerConfig::builder_with_provider(tcr::base::http_client::ring_provider())
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("a server config");
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
 
     tokio::spawn(async move {
