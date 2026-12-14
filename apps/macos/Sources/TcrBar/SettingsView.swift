@@ -100,9 +100,11 @@ struct SettingsRootView: View {
 
     var body: some View {
         NavigationSplitView(columnVisibility: .constant(.all)) {
-            SettingsSidebarView(selectedTab: $navigation.selectedTab)
-                .frame(width: 200)
-                .navigationSplitViewColumnWidth(min: 200, ideal: 200, max: 200)
+            SettingsSidebarView(
+                selectedTab: $navigation.selectedTab, buildFacts: dependencies.buildFacts
+            )
+            .frame(width: 200)
+            .navigationSplitViewColumnWidth(min: 200, ideal: 200, max: 200)
         } detail: {
             // S1's whole point: ONE pane, chosen by `activeTab`, never all
             // seven sections stacked under whichever tab happened to be
@@ -164,6 +166,8 @@ struct SettingsRootView: View {
 
 private struct SettingsSidebarView: View {
     @Binding var selectedTab: SettingsTab?
+    /// ``SettingsDependencies/buildFacts``: the version and sha this footer states.
+    let buildFacts: SettingsBuildFacts
 
     var body: some View {
         List(selection: $selectedTab) {
@@ -176,15 +180,23 @@ private struct SettingsSidebarView: View {
         .navigationTitle("Settings")
     }
 
-    /// `Version 0.2.48 (d3911a9)` / `server e187866` — the same two facts the
-    /// panel footer already states, so a reader who opened Settings from the
-    /// gear is not left guessing which build they are looking at.
+    /// `TcrBar 1.2.32` over `d3911a9`: which build of TcrBar this window
+    /// belongs to, so a reader who opened Settings from the gear is not left
+    /// guessing which build they are looking at. "Development build" when the
+    /// binary runs outside a bundle and has no version to state. The server's
+    /// sha is not here; the panel footer carries it.
     private var versionFooter: some View {
+        // One fact per line, as the settings mockup sets it: the sidebar is
+        // about 170 pt wide, and in this monospaced face one line cut
+        // "TcrBar (development build)" to "TcrBar (development buil…", and
+        // "TcrBar 1.2.32 · d3911a9-dirty" runs wider still. A build id with its
+        // tail cut off identifies nothing.
         VStack(alignment: .leading, spacing: 2) {
-            if let label = AppBuild.label {
-                Text(label)
+            if let version = buildFacts.version {
+                Text("TcrBar \(version)")
+                if let sha = buildFacts.sha { Text(sha) }
             } else {
-                Text("TcrBar (development build)")
+                Text("Development build")
             }
         }
         .font(.footnote)

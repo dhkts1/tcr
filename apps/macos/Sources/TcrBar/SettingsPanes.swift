@@ -77,6 +77,62 @@ private func rowTag(_ timing: SettingsRowTiming, inSection section: SettingsRowT
     }
 }
 
+/// A row's label: a leading glyph in `inkFaint`, the title, and an optional
+/// description line under it. The settings mockup (`cook/refs/R03`, after
+/// `panel-tabs-mockup.html`'s Settings windows) gives every General and Menu
+/// Bar row a glyph, so the eye finds a row by its mark before reading it; the
+/// rows here had none, and a column of bare titles read as one block.
+private struct SettingsRowLabel: View {
+    let systemImage: String
+    let title: String
+    var detail: String?
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: systemImage)
+                .foregroundStyle(Tok.inkFaint)
+                .frame(width: 16)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                if let detail {
+                    Text(detail).font(.caption).foregroundStyle(Tok.inkDim)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+}
+
+/// Where General's "Quit TcrBar…" was last laid out, in window coordinates,
+/// for `--render-settings`' check that the button is on screen. SwiftUI draws
+/// the button without an `NSButton`, so no view walk can find it; the button
+/// reports its own frame instead. Written on every layout, read only by the
+/// render harness.
+@MainActor
+enum SettingsQuitProbe {
+    static var frame: CGRect?
+}
+
+private struct QuitFrameKey: PreferenceKey {
+    static let defaultValue: CGRect? = nil
+    static func reduce(value: inout CGRect?, nextValue: () -> CGRect?) {
+        value = nextValue() ?? value
+    }
+}
+
+extension View {
+    /// Report this view's window frame to ``SettingsQuitProbe``.
+    fileprivate func reportsQuitFrame() -> some View {
+        background(
+            GeometryReader { proxy in
+                Color.clear.preference(key: QuitFrameKey.self, value: proxy.frame(in: .global))
+            }
+        )
+        .onPreferenceChange(QuitFrameKey.self) { SettingsQuitProbe.frame = $0 }
+    }
+}
+
 /// Every read-only row's hint (bridge, § Panes): "a key with no write path
 /// today gets a read-only row and a hint", never a hand-rolled rewrite of the
 /// live config, which holds real credentials (`CLAUDE.md`). Names the file this
@@ -123,24 +179,40 @@ struct GeneralSettingsPane: View {
         self.poller = dependencies.poller
     }
 
+    /// The proxy row's description, R03's first line: the running build
+    /// ("server abc1234", from the last poll, the panel footer's own figure)
+    /// and what TcrBar knows of the process (``ServerController``'s summary,
+    /// which sat beside the Restart button and pushed it under the label once
+    /// the row had a description). The mockup's address and uptime are not on
+    /// the poll, so they are not here.
+    ///
+    /// R03's second line, what a restart costs, is not here either: with it
+    /// General overflowed its window and clipped "Quit TcrBar…", and the cost
+    /// is already stated twice, by the Restart alert and by the Quit row.
+    private var proxyDetail: String {
+        var facts: [String] = []
+        if let fleet = poller.state.loadedFleet, let sha = fleet.serverSha {
+            facts.append("server \(sha)\(fleet.serverDirty ? "-dirty" : "")")
+        }
+        facts.append(server.summary)
+        return facts.joined(separator: " · ")
+    }
+
     /// The route the running proxy reports for Codex. It is the same on every Codex
     /// row, so the first that carries one is read; `nil` until the server says.
     private func codexRoute(in fleet: Fleet) -> CodexRoute? {
         fleet.accounts.lazy.filter { $0.provider == .codex }.compactMap(\.codexRoute).first
     }
 
-    var body: some View {
+    private var form: some View {
         Form {
             Section {
-                LabeledContent("Proxy") {
-                    HStack(spacing: 8) {
-                        Text(server.summary)
-                            .foregroundStyle(Tok.inkDim)
-                            .lineLimit(2)
-                        Spacer(minLength: 8)
-                        Button("Restart…") { confirmRestart() }
-                            .controlSize(.small)
-                    }
+                LabeledContent {
+                    Button("Restart…") { confirmRestart() }
+                        .controlSize(.small)
+                } label: {
+                    SettingsRowLabel(
+                        systemImage: "server.rack", title: "Proxy", detail: proxyDetail)
                 }
                 LabeledContent {
                     HStack(spacing: 6) {
@@ -155,19 +227,23 @@ struct GeneralSettingsPane: View {
                                 ?? .live)
                     }
                 } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(SettingsRowBadge.startServerAtLaunchLabel)
-                        Text("TcrBar supervises a server it starts itself.")
-                            .font(.caption).foregroundStyle(Tok.inkDim)
-                    }
+                    SettingsRowLabel(
+                        systemImage: "arrow.right",
+                        title: SettingsRowBadge.startServerAtLaunchLabel,
+                        detail: "TcrBar supervises a server it starts itself.")
                 }
-                LabeledContent("Read the server every") {
+                LabeledContent {
                     // Both paces: this window is open, so the one it would
                     // otherwise show is the fast one, which is not what the
                     // menu bar runs at the rest of the time.
                     Text("\(Int(poller.interval)) s open · \(Int(poller.closedInterval)) s closed")
                         .foregroundStyle(Tok.inkDim)
                         .monospacedDigit()
+                } label: {
+                    // No description line: the value beside it, "3 s open · 20 s
+                    // closed", already says it, and the line cost General its fit
+                    // (the pane overflowed its window by 27 pt and clipped Quit).
+                    SettingsRowLabel(systemImage: "clock", title: "Read the server every")
                 }
                 // Only on a fleet holding a Codex account: whether the running
                 // proxy pools codex, as it reported. Read-only, because nothing
@@ -184,7 +260,8 @@ struct GeneralSettingsPane: View {
                                     ?? .live)
                         }
                     } label: {
-                        Text(CodexSignInCopy.settingsCodexLabel)
+                        SettingsRowLabel(
+                            systemImage: "network", title: CodexSignInCopy.settingsCodexLabel)
                     }
                 }
             } header: {
@@ -195,20 +272,19 @@ struct GeneralSettingsPane: View {
 
             Section {
                 Toggle(
-                    "Launch TcrBar at login",
                     isOn: Binding(
                         get: { loginItem.status.isOn },
                         set: { loginItem.set(enabled: $0) })
-                )
+                ) {
+                    SettingsRowLabel(systemImage: "sunrise", title: "Launch TcrBar at login")
+                }
                 .toggleStyle(.switch)
                 Toggle(
                     isOn: Binding(get: { awake.isOn }, set: { awake.setOn($0) })
                 ) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Keep this Mac awake")
-                        Text("While any session is busy.")
-                            .font(.caption).foregroundStyle(Tok.inkDim)
-                    }
+                    SettingsRowLabel(
+                        systemImage: "sun.max", title: "Keep this Mac awake",
+                        detail: "While any session is busy.")
                 }
                 .toggleStyle(.switch)
             } header: {
@@ -222,19 +298,6 @@ struct GeneralSettingsPane: View {
             } header: {
                 SectionHeader(title: "The claude command", timing: .live)
             }
-
-            Section {
-                HStack {
-                    Text(
-                        "Quitting stops the proxy this app supervises, so every live "
-                            + "session loses its prompt cache."
-                    )
-                    .font(.caption).foregroundStyle(Tok.inkDim)
-                    Spacer()
-                    Button("Quit TcrBar…") { QuitConfirmation.confirm() }
-                        .controlSize(.small)
-                }
-            }
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
@@ -243,6 +306,46 @@ struct GeneralSettingsPane: View {
             loginItem.refresh()
             Task { await dependencies.claudeRoute.refresh() }
         }
+    }
+
+    /// The form, and Quit pinned under it, as R03's settings windows draw it:
+    /// never a row inside the form. As the form's last section it was the
+    /// first thing a taller pane pushed below the fold, and a fleet holding a
+    /// Codex account (one more Server row) left it half cut off. A stack, not
+    /// `safeAreaInset`: an inset on a `Form` inside the split view shifted
+    /// both columns' scroll views in `--render-settings`.
+    var body: some View {
+        VStack(spacing: 0) {
+            form
+            quitBar
+        }
+    }
+
+    /// R03's footer row: a hairline, the cost sentence, and Quit, pinned to
+    /// the bottom of the pane while the form scrolls above it.
+    private var quitBar: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 12) {
+                Text(
+                    "Quitting stops the proxy this app supervises, so every live "
+                        + "session loses its prompt cache."
+                )
+                .font(.caption).foregroundStyle(Tok.inkDim)
+                // A line limit, not `fixedSize`: a fixed-size sentence gave the bar
+                // an unbounded ideal height, and the window grew to about 1,000 pt.
+                .lineLimit(2)
+                Spacer(minLength: 0)
+                // The panel footer's own Quit (`V4Button`, `.danger`): red label,
+                // red hairline, as R03 draws it. The one control here that ends
+                // every live session's prompt cache should not look like Restart.
+                V4Button(title: "Quit TcrBar…", role: .danger) { QuitConfirmation.confirm() }
+                    .reportsQuitFrame()
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 10)
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private func confirmRestart() {
@@ -312,16 +415,13 @@ struct MenuBarSettingsPane: View {
                 Toggle(
                     isOn: $countsPreference.showCounts
                 ) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Show the ready count beside the icon")
-                        Text(
-                            holdsBothProviders
-                                ? MenuBarCupPool.mixedCountsCaption
-                                : "The icon's lit rays already show capacity; this spells it out "
-                                    + "as \u{201c}9/13\u{201d}, in tabular digits."
-                        )
-                        .font(.caption).foregroundStyle(Tok.inkDim)
-                    }
+                    SettingsRowLabel(
+                        systemImage: "gauge.with.dots.needle.50percent",
+                        title: "Show the ready count beside the icon",
+                        detail: holdsBothProviders
+                            ? MenuBarCupPool.mixedCountsCaption
+                            : "The icon's lit rays already show capacity; this spells it out "
+                                + "as \u{201c}9/13\u{201d}, in tabular digits.")
                 }
                 .toggleStyle(.switch)
                 if holdsBothProviders {
@@ -330,22 +430,18 @@ struct MenuBarSettingsPane: View {
                             Text(pool.title).tag(pool)
                         }
                     } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(MenuBarCupPool.settingsLabel)
-                            Text(MenuBarCupPool.settingsCaption)
-                                .font(.caption).foregroundStyle(Tok.inkDim)
-                        }
+                        SettingsRowLabel(
+                            systemImage: "cup.and.saucer", title: MenuBarCupPool.settingsLabel,
+                            detail: MenuBarCupPool.settingsCaption)
                     }
                     .pickerStyle(.menu)
                 }
                 Toggle(
                     isOn: $runningToolsPreference.showRunningToolCount
                 ) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Show the running-tool count")
-                        Text("Adds a second number beside the glyph.")
-                            .font(.caption).foregroundStyle(Tok.inkDim)
-                    }
+                    SettingsRowLabel(
+                        systemImage: "terminal", title: "Show the running-tool count",
+                        detail: "Adds a second number beside the glyph.")
                 }
                 .toggleStyle(.switch)
             } header: {
@@ -364,22 +460,27 @@ struct MenuBarSettingsPane: View {
                 // is the raw value, which is exactly what
                 // `DefaultTabPreference` stores and `MenuBarShell`
                 // reads back.
-                Picker("Open on", selection: $defaultTabPreference.tab) {
+                Picker(selection: $defaultTabPreference.tab) {
                     ForEach(PanelTab.allCases, id: \.self) { tab in
                         Text(tab.title).tag(tab.rawValue)
                     }
+                } label: {
+                    SettingsRowLabel(systemImage: "list.bullet", title: "Open on")
                 }
                 .pickerStyle(.menu)
-                Picker("Panel density", selection: $panelDensityPreference.density) {
+                Picker(selection: $panelDensityPreference.density) {
                     Text(
                         "Automatic (compact above "
                             + "\(PanelDensityPreference.comfortableCeiling) accounts)"
                     ).tag(PanelDensity.auto)
                     Text("Compact").tag(PanelDensity.compact)
                     Text("Comfortable").tag(PanelDensity.comfortable)
+                } label: {
+                    SettingsRowLabel(
+                        systemImage: "rectangle.compress.vertical", title: "Panel density")
                 }
                 .pickerStyle(.menu)
-                LabeledContent("Text size") {
+                LabeledContent {
                     HStack(spacing: 6) {
                         Text("System").foregroundStyle(Tok.inkDim)
                         rowTag(
@@ -387,6 +488,8 @@ struct MenuBarSettingsPane: View {
                             inSection: SettingsRowBadge.timing(for: SettingsRowBadge.openOnTab)
                                 ?? .live)
                     }
+                } label: {
+                    SettingsRowLabel(systemImage: "textformat.size", title: "Text size")
                 }
             } header: {
                 SectionHeader(
@@ -855,20 +958,17 @@ struct UpdatesSettingsPane: View {
     }
 
     private var versionLine: String {
-        AppBuild.label ?? "TcrBar (development build)"
+        AppBuild.label(version: dependencies.buildFacts.version, sha: dependencies.buildFacts.sha)
+            ?? "TcrBar (development build)"
     }
 
     /// The resolved `tcr` path this app would shell out to, per the same
     /// search `TcrTool.resolve()` uses for every poll and command — never a
     /// guess, and distinct from `TcrTool.overrideRemedy` (that string is the
     /// FIX for when nothing was found, not a path to display when something
-    /// was).
-    private var installedCliPath: String {
-        switch TcrTool.resolve() {
-        case .success(let url): return url.path
-        case .failure: return "Not found. " + TcrTool.overrideRemedy
-        }
-    }
+    /// was). Read through ``SettingsDependencies/buildFacts``, so a
+    /// render names a fixed path rather than this Mac's.
+    private var installedCliPath: String { dependencies.buildFacts.cliPath() }
 
     private var tcrBarSectionTiming: SettingsRowTiming {
         SettingsRowBadge.timing(for: SettingsRowBadge.checkNow) ?? .live
