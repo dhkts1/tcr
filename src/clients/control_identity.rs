@@ -153,18 +153,36 @@ impl Entry {
 
 /// Resolved client identities, keyed by a SHA-256 of the bearer. The bearer
 /// itself is never stored.
-#[derive(Default)]
+///
+/// Holds the client every resolve fetches on. A first sight of a bearer happens
+/// on the request path, so a client built per fetch put a DNS, TCP and TLS
+/// handshake in front of that request; a shared one sends on a pooled
+/// connection, retired after a Mac sleep by
+/// [`SleepAwareClient`](crate::clients::wake::SleepAwareClient).
 pub struct ClientIdentityCache {
     entries: Mutex<HashMap<[u8; 32], Arc<Entry>>>,
+    client: crate::clients::wake::SleepAwareClient<reqwest::Client>,
 }
 
 fn key_of(bearer: &str) -> [u8; 32] {
     Sha256::digest(bearer.as_bytes()).into()
 }
 
+impl Default for ClientIdentityCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ClientIdentityCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            entries: Mutex::default(),
+            client: crate::clients::wake::SleepAwareClient::new(
+                "client identity",
+                crate::clients::oauth::account_read_client,
+            ),
+        }
     }
 
     async fn entry(&self, bearer: &str, now_ms: i64) -> Arc<Entry> {
@@ -202,7 +220,11 @@ impl ClientIdentityCache {
         let resolved = entry
             .resolved
             .get_or_try_init(|| async {
-                match crate::clients::oauth::try_fetch_profile_at(profile_url, bearer).await {
+                // No client is a transport failure: nothing learned, nothing cached.
+                let client = self.client.get().ok_or(())?;
+                match crate::clients::oauth::try_fetch_profile_at(&client, profile_url, bearer)
+                    .await
+                {
                     Ok(profile) => {
                         let identity = ClientIdentity {
                             email: profile.email().map(str::to_string),
@@ -510,6 +532,30 @@ mod tests {
             fake.hits.load(Ordering::SeqCst),
             4,
             "a 500 is not a verdict on the bearer and is never remembered"
+        );
+    }
+
+    /// Two bearers' first sights are two profile fetches, and they go out on one pooled
+    /// connection: the cache holds its client rather than building one per fetch.
+    #[tokio::test]
+    async fn resolving_two_bearers_reuses_one_connection() {
+        let (base, accepted) = crate::test_support::loopback::keep_alive_json(
+            r#"{"account":{"uuid":"11111111-1111-1111-1111-111111111111","email":"alice@example.com"}}"#,
+        )
+        .await;
+        let url = format!("{base}/api/oauth/profile");
+        let cache = ClientIdentityCache::new();
+
+        assert!(cache.resolve(&url, "tok-a").await.is_some());
+        assert!(
+            cache.resolve(&url, "tok-b").await.is_some(),
+            "positive control: the second bearer was fetched, not served from the first's entry"
+        );
+        assert_eq!(cache.len().await, 2);
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "both fetches went out on the one connection the first opened"
         );
     }
 }

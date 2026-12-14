@@ -495,7 +495,7 @@ pub trait PlanProber: Send + Sync {
     fn plan(&self, access_token: String) -> PlanFuture;
 
     /// The account's verification programs and selectable models
-    /// ([`crate::clients::oauth::fetch_access`]), `None` when nothing was learned. Infallible
+    /// ([`crate::clients::oauth::fetch_access_at`]), `None` when nothing was learned. Infallible
     /// for the same reason [`Self::plan`] is. The default learns nothing, so a test prober
     /// that only fakes a plan never reaches the network.
     fn access(&self, _access_token: String) -> AccessFuture {
@@ -507,16 +507,61 @@ pub trait PlanProber: Send + Sync {
 pub type AccessFuture =
     Pin<Box<dyn Future<Output = Option<tcr_status_wire::AccountAccess>> + Send>>;
 
-/// The production plan prober: [`crate::clients::oauth::fetch_profile`], the same HTTP
-/// body login already uses. Deliberately not a second client with a second set
-/// of proxy/timeout settings to keep in step — one call to the profile
-/// endpoint, one implementation of it.
-pub struct LivePlanProber;
+/// The production plan prober: [`crate::clients::oauth::fetch_profile_at`], the same HTTP
+/// body login already uses, and [`crate::clients::oauth::fetch_access_at`]. Deliberately not a
+/// second set of proxy/timeout settings to keep in step: both reads go out on one
+/// [`crate::clients::oauth::account_read_client`], the client login builds too.
+///
+/// This prober holds that client for the life of the manager rather than building one per
+/// read, because it runs every probe cycle for every account: a client per read paid DNS, TCP
+/// and TLS to `api.anthropic.com` each time. The holder is a
+/// [`SleepAwareClient`](crate::clients::wake::SleepAwareClient), because a connection it pooled
+/// before a Mac sleep is likely dead by the next cycle.
+pub struct LivePlanProber {
+    client: crate::clients::wake::SleepAwareClient<reqwest::Client>,
+    profile_url: String,
+    access_url: String,
+}
+
+impl LivePlanProber {
+    pub fn new() -> Self {
+        Self {
+            client: crate::clients::wake::SleepAwareClient::new(
+                "account reads",
+                crate::clients::oauth::account_read_client,
+            ),
+            profile_url: crate::clients::oauth::PROFILE_URL.to_string(),
+            access_url: crate::clients::oauth::ACCESS_URL.to_string(),
+        }
+    }
+
+    /// Read the profile and model selector under `base` instead of `api.anthropic.com`, for a
+    /// test's stub.
+    #[cfg(test)]
+    pub fn with_anthropic_base(mut self, base: &str) -> Self {
+        let base = base.trim_end_matches('/');
+        self.profile_url = format!("{base}/api/oauth/profile");
+        self.access_url = format!("{base}/api/model_selector/cc?programs=1");
+        self
+    }
+}
+
+impl Default for LivePlanProber {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl PlanProber for LivePlanProber {
     fn plan(&self, access_token: String) -> PlanFuture {
+        let client = self.client.get();
+        let url = self.profile_url.clone();
         Box::pin(async move {
-            let profile = crate::clients::oauth::fetch_profile(&access_token).await;
+            let Some(client) = client else {
+                return Plan::default();
+            };
+            let profile =
+                crate::clients::oauth::fetch_profile_at(&client, &url, &access_token).await;
             Plan {
                 organization_type: profile.organization_type,
                 rate_limit_tier: profile.rate_limit_tier,
@@ -527,7 +572,11 @@ impl PlanProber for LivePlanProber {
     }
 
     fn access(&self, access_token: String) -> AccessFuture {
-        Box::pin(async move { crate::clients::oauth::fetch_access(&access_token).await })
+        let client = self.client.get();
+        let url = self.access_url.clone();
+        Box::pin(async move {
+            crate::clients::oauth::fetch_access_at(client.as_deref()?, &url, &access_token).await
+        })
     }
 }
 
@@ -815,5 +864,34 @@ mod tests {
             panic!("an object is a reading: {:?}", read.five_hour);
         };
         assert_eq!(bucket.utilization, Some(0.25));
+    }
+
+    /// The plan and access reads of every probe cycle share one pooled connection, across
+    /// cycles too: the prober holds its client rather than building one per read.
+    #[tokio::test]
+    async fn plan_and_access_reads_reuse_one_connection() {
+        let (base, accepted) = crate::test_support::loopback::keep_alive_json(
+            r#"{"organization":{"organization_type":"claude_max"},"model_selector_state":[{"thinking_by_model":[{"id":"fake-model"}]}]}"#,
+        )
+        .await;
+        let prober = LivePlanProber::new().with_anthropic_base(&base);
+
+        for _ in 0..2 {
+            assert_eq!(
+                prober
+                    .plan("fake-token".into())
+                    .await
+                    .organization_type
+                    .as_deref(),
+                Some("claude_max"),
+                "positive control: the plan read reached the stub"
+            );
+            assert!(prober.access("fake-token".into()).await.is_some());
+        }
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "four reads went out on the one connection the first opened"
+        );
     }
 }

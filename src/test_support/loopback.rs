@@ -63,3 +63,49 @@ pub fn unused_port() -> u16 {
     }
     panic!("could not draw an ephemeral port other than {LIVE_PROXY_PORT} in 64 attempts");
 }
+
+/// A loopback HTTP/1.1 server that answers every bodiless request (a GET) with `200` and `body`
+/// as JSON, keeps each connection open for the next request, and counts the connections it
+/// accepted. Returns its `http://127.0.0.1:<port>` base and that count.
+///
+/// For a test that two reads share one pooled connection: a client built per read opens a
+/// connection per read, and the count says which one the code under test did.
+pub async fn keep_alive_json(
+    body: &'static str,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let (listener, port) = listener().await;
+    let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&accepted);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let mut head = Vec::new();
+                let mut buf = [0u8; 4096];
+                loop {
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    head.extend_from_slice(&buf[..n]);
+                    while let Some(end) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+                        head.drain(..end + 4);
+                        if stream.write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), accepted)
+}

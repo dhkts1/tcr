@@ -238,12 +238,12 @@ impl Manager {
                 })?;
                 (grant.id.clone(), grant.reset.kind)
             };
-            let client = crate::base::http_client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(10))
-                .build()
-                .map_err(|error| ClaimFailure::transport(ClaudeResetError::Failed, error))?;
+            let client = self.reset_client.get().ok_or_else(|| {
+                ClaimFailure::because(
+                    ClaudeResetError::Failed,
+                    "the HTTP client could not be built".into(),
+                )
+            })?;
             let url = format!(
                 "{}/api/organizations/{org}/reset_rate_limits",
                 self.upstream_for(Provider::Anthropic).trim_end_matches('/')
@@ -260,6 +260,7 @@ impl Manager {
                     .ok_or(ClaudeResetError::Unavailable)?;
                 let response = client
                     .post(&url)
+                    .timeout(super::CLAIM_TIMEOUT)
                     .bearer_auth(token)
                     .header("anthropic-beta", oauth::OAUTH_USAGE_BETA)
                     .header(
