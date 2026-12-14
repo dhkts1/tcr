@@ -95,8 +95,14 @@ final class DiskSizerTests: XCTestCase {
         let both = DiskUsage.combined([("half", usage), ("other", otherUsage)])
         XCTAssertGreaterThanOrEqual(both.freed, 256 * mb, "the set holding both names did not free the inode")
         XCTAssertTrue(both.partial.isEmpty)
-        let gained = try freeSpaceGained { try FileManager.default.removeItem(atPath: item) }
-        XCTAssertLessThan(gained, 64 * mb, "deleting one name freed \(gained) bytes on disk")
+        // Other processes move free space too (+77 MB seen here), so the first
+        // delete is judged against the second in the same test, not a bound.
+        let first = try freeSpaceGained(expectingNothing: true) {
+            try FileManager.default.removeItem(atPath: item)
+        }
+        let last = try freeSpaceGained { try FileManager.default.removeItem(atPath: other) }
+        XCTAssertGreaterThan(last, 192 * mb, "statfs did not see the last name's 256 MiB come back")
+        XCTAssertLessThan(first, last / 2, "deleting one name freed \(first) bytes, the last \(last)")
     }
 
     /// Cargo hard-links `deps/<bin>-<hash>` to `<bin>`; cargo 1.100 clones it
@@ -187,7 +193,9 @@ final class DiskSizerTests: XCTestCase {
         XCTAssertEqual(usage.counts.cloned, 1, "cp -c did not produce a full clone")
         XCTAssertGreaterThanOrEqual(usage.allocated, size)
         XCTAssertEqual(usage.freed, 0, "a clone's shared blocks were counted as freed")
-        let cloneFreed = try freeSpaceGained { try FileManager.default.removeItem(atPath: cloned) }
+        let cloneFreed = try freeSpaceGained(expectingNothing: true) {
+            try FileManager.default.removeItem(atPath: cloned)
+        }
         XCTAssertLessThan(cloneFreed, 64 * mb, "deleting the clone freed \(cloneFreed) bytes on disk")
         let last = try measure(original)
         XCTAssertGreaterThanOrEqual(last.freed, size, "the last copy owns its blocks again")
@@ -415,13 +423,16 @@ final class DiskSizerTests: XCTestCase {
     /// Free bytes on the temp volume after `body` minus before. Other
     /// processes write too, so callers compare with a tolerance; APFS settles
     /// a delete within a moment, so this polls briefly toward the larger value.
-    private func freeSpaceGained(_ body: () throws -> Void) throws -> Int64 {
+    /// `expectingNothing` takes one reading after `sync`: the largest of ten
+    /// polls, right for a delete that settles late, picks up other processes'
+    /// frees when the delete itself should free nothing (204 MB seen once).
+    private func freeSpaceGained(expectingNothing: Bool = false, _ body: () throws -> Void) throws -> Int64 {
         sync()
         let before = try freeBytes()
         try body()
         sync()
         var gained = try freeBytes() - before
-        for _ in 0..<10 {
+        for _ in 0..<(expectingNothing ? 0 : 10) {
             usleep(100_000)
             gained = max(gained, try freeBytes() - before)
         }
