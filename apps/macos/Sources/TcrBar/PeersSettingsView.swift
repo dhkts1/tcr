@@ -1253,7 +1253,7 @@ struct PeersSettingsPane: View {
     private func commitName() {
         let trimmed = editedName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed != displayName else { return }
-        controller.run(["peer", "name", trimmed])
+        controller.run(PeerCommand.name(trimmed))
     }
 
     /// `confirmationDialog(presenting:)` needs a `Bool` binding beside the
@@ -1676,7 +1676,7 @@ struct PeersSettingsPane: View {
     private var announceNameBinding: Binding<Bool> {
         Binding(
             get: { snapshot.announceName ?? false },
-            set: { controller.run(["peer", "find", "--announce-name", $0 ? "on" : "off"]) })
+            set: { controller.run(PeerCommand.announceName(on: $0, finding: snapshot.finding)) })
     }
 
     private var shareBinding: Binding<Bool> {
@@ -1688,7 +1688,7 @@ struct PeersSettingsPane: View {
     private var discoveryBinding: Binding<Bool> {
         Binding(
             get: { snapshot.finding },
-            set: { controller.run(["peer", "discovery", $0 ? "on" : "off"]) })
+            set: { controller.run(PeerCommand.find(on: $0)) })
     }
 
     private func grantBinding(_ arguments: [String]) -> Binding<Bool> {
