@@ -92,6 +92,19 @@ final class PeerCommandTests: XCTestCase {
         XCTAssertEqual(PeerCommand.share(on: false), ["peer", "share", "off"])
     }
 
+    /// `find`'s state is a required argument, so the announce-name switch
+    /// carries it, and carries it UNCHANGED: flipping the name must not turn
+    /// discovery on or off. Without the state clap refuses the whole line and
+    /// the switch does nothing.
+    func testTheAnnounceNameSwitchKeepsFindWhereItIs() {
+        XCTAssertEqual(
+            PeerCommand.announceName(on: true, finding: false),
+            ["peer", "find", "off", "--announce-name", "on"])
+        XCTAssertEqual(
+            PeerCommand.announceName(on: false, finding: true),
+            ["peer", "find", "on", "--announce-name", "off"])
+    }
+
     func testTheVerbsThatNameOneMacCarryIt() {
         XCTAssertEqual(PeerCommand.pair(address: "10.0.0.4:7749"), ["peer", "pair", "10.0.0.4:7749"])
         XCTAssertEqual(PeerCommand.forget(peer: "studio-mac"), ["peer", "forget", "studio-mac"])

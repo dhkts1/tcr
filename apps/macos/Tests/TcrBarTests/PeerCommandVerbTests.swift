@@ -25,6 +25,10 @@ import XCTest
 final class PeerCommandVerbTests: XCTestCase {
     /// `src/cmd/peer/peer_cli.rs` (the `PeerAction` enum), read from this repository.
     private func rustMain() throws -> String {
+        try repoFile("src/cmd/peer/peer_cli.rs")
+    }
+
+    private func repoFile(_ path: String) throws -> String {
         let thisFile = URL(fileURLWithPath: #filePath)
         let repoRoot =
             thisFile
@@ -33,8 +37,28 @@ final class PeerCommandVerbTests: XCTestCase {
             .deletingLastPathComponent()  // Tests -> apps/macos
             .deletingLastPathComponent()  // apps/macos -> apps
             .deletingLastPathComponent()  // apps -> repo root
-        return try String(
-            contentsOf: repoRoot.appendingPathComponent("src/cmd/peer/peer_cli.rs"), encoding: .utf8)
+        return try String(contentsOf: repoRoot.appendingPathComponent(path), encoding: .utf8)
+    }
+
+    /// The Settings > Peers pane runs every `tcr peer …` through
+    /// `PeerCommand`, so the list above is the whole of what it runs.
+    ///
+    /// A literal at the call site escapes that list, and two did: the
+    /// "Announce and look for Macs" switch ran `tcr peer discovery on|off`, a
+    /// verb the CLI never had, and the announce-name switch ran `tcr peer find
+    /// --announce-name …` with no state, which clap refuses. Both exited
+    /// non-zero and changed nothing, so an operator could not turn LAN
+    /// discovery off from Settings and the mDNS daemon kept running.
+    func testTheSettingsPaneSpellsNoPeerArgvAsALiteral() throws {
+        let pane = try repoFile("apps/macos/Sources/TcrBar/PeersSettingsView.swift")
+        XCTAssertTrue(
+            pane.contains("controller.run(PeerCommand."),
+            "positive control: the pane no longer runs anything through PeerCommand, so the "
+                + "absence check below proves nothing")
+        XCTAssertFalse(
+            pane.contains("controller.run([\"peer\""),
+            "Settings > Peers spells a `tcr peer …` argv as a literal again; move it onto "
+                + "PeerCommand so testEveryPeerVerbThisAppRunsExistsInTheCli checks it")
     }
 
     /// Every `tcr peer <verb>` this app can run, taken off `PeerCommand`
@@ -53,6 +77,8 @@ final class PeerCommandVerbTests: XCTestCase {
             ("invite", PeerCommand.invite),
             ("regenerate", PeerCommand.regenerate),
             ("find(on:)", PeerCommand.find(on: true)),
+            ("announceName(on:finding:)", PeerCommand.announceName(on: true, finding: true)),
+            ("name(_:)", PeerCommand.name("studio-mac")),
             ("share(on:)", PeerCommand.share(on: true)),
             ("pair(address:)", PeerCommand.pair(address: "127.0.0.1:1")),
             ("forget(peer:)", PeerCommand.forget(peer: "p")),
