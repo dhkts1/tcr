@@ -19,6 +19,23 @@ import Foundation
 public enum PeerCommand {
     public static func find(on: Bool) -> [String] { ["peer", "find", on ? "on" : "off"] }
     public static func share(on: Bool) -> [String] { ["peer", "share", on ? "on" : "off"] }
+
+    /// `tcr peer find <on|off> --announce-name <on|off>`: the announce-name
+    /// switch, with `find` left where it is.
+    ///
+    /// The CLI has no verb that sets the name flag alone: `--announce-name` is
+    /// a flag on `find`, and `find`'s state is a required argument
+    /// (`PeerFindArgs`, `src/cmd/peer/peer_cli.rs`). The pane used to send
+    /// `peer find --announce-name on` with no state, which clap refuses, so
+    /// the switch changed nothing. `finding` is the state `find` is in now,
+    /// passed back unchanged, so flipping the name never turns discovery on
+    /// or off.
+    public static func announceName(on: Bool, finding: Bool) -> [String] {
+        find(on: finding) + ["--announce-name", on ? "on" : "off"]
+    }
+
+    /// `tcr peer name <name>`, the display name another Mac shows for this one.
+    public static func name(_ name: String) -> [String] { ["peer", "name", name] }
     /// `tcr peer pair <host:port>`, Trust. The six digits come from the
     /// handshake itself, so comparing them binds this connection rather than
     /// two pasted fingerprints.

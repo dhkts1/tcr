@@ -275,6 +275,10 @@ struct FleetView: View {
     /// (``RunningCallStats/cpuPercent`` is `nil`) and the row prints memory
     /// alone rather than a 0% nobody measured.
     @State private var runningProcesses: [String: RunningCallStats] = [:]
+    /// A process walk is out (``refreshProcesses()``).
+    @State private var processesReading = false
+    /// A refresh was asked for while a walk was out; one more runs when it returns.
+    @State private var processesStale = false
 
     /// When this app first saw the fleet read live with every account at
     /// zero requests, in a row. `nil` once any account has served a request,
@@ -283,9 +287,9 @@ struct FleetView: View {
     /// ``NoRequestsBanner``.
     @State private var zeroRequestsSince: Date?
 
-    /// The running `claude` process count, refreshed alongside
-    /// ``runningProcesses`` off the same ``ProcessTable/read()`` walk this
-    /// panel already does for the Tools tab. `nil` before the first read.
+    /// The running `claude` process count, from the same off-main walk that
+    /// fills ``runningProcesses`` (``PanelProcesses``). `nil` before the first
+    /// read.
     @State private var claudeCount: Int?
 
     /// Where Claude is routed, read once per poll rather than once per render
@@ -498,9 +502,10 @@ struct FleetView: View {
         .onAppear {
             if !snapshotMode {
                 codexBannerSnapshot.peerSharing = peers.snapshot.sharing
+                // The process walk (claude count, Tools stats) runs when the
+                // session files land, off the main thread: refreshProcesses().
                 refreshSessionFiles()
                 refreshMachine()
-                refreshClaudeCount()
                 claudeRoute = ClaudeRouteRead.current()
             }
             syncPeersProvider()
@@ -512,7 +517,6 @@ struct FleetView: View {
             if !snapshotMode {
                 refreshSessionFiles()
                 refreshMachine()
-                refreshClaudeCount()
                 refreshZeroRequestsSince()
                 claudeRoute = ClaudeRouteRead.current()
                 pruneKeptOpenCards()
@@ -2674,7 +2678,7 @@ struct FleetView: View {
         // The row's stats are now a reading of a process that is ending. One
         // extra table walk here is cheaper than a row that keeps drawing a
         // ✕ for the thing it just killed until the next poll lands.
-        refreshRunningProcesses()
+        refreshProcesses()
     }
 
     /// One poll's session files: Claude Code's, and, when this Mac has a codex
@@ -2722,7 +2726,7 @@ struct FleetView: View {
             }
             codexRolloutJoin = reading.join
             sessionFiles = reading.files
-            refreshRunningProcesses()
+            refreshProcesses()
         }
     }
 
@@ -2733,31 +2737,42 @@ struct FleetView: View {
     /// has nothing to kill". A call whose session file carries no pid, or
     /// which the wire gave no `startedMs`, is skipped here rather than
     /// half-matched later.
-    private func refreshRunningProcesses() {
-        guard case .loaded(let fleet) = poller.state, !fleet.toolsRunning.isEmpty else {
-            runningProcesses = [:]
+    ///
+    /// The same walk also gives ``claudeCount`` (see ``NoRequestsBanner``), so
+    /// a poll walks the process table once, on a background task
+    /// (``PanelProcesses``), and the main thread only assigns the answer. A
+    /// request that lands while a walk is out marks it stale and is served by
+    /// one more walk when that one returns, so a kill's re-read is never lost.
+    private func refreshProcesses() {
+        guard !processesReading else {
+            processesStale = true
             return
         }
-        let calls = fleet.toolsRunning.compactMap { entry -> RunningCallKey? in
+        processesReading = true
+        processesStale = false
+        let calls = runningCallKeys()
+        let previous = runningProcesses
+        Task {
+            let reading = await PanelProcesses.read(
+                calls: calls, previous: previous, now: Date())
+            processesReading = false
+            claudeCount = reading.claudeCount
+            runningProcesses = reading.running
+            if processesStale { refreshProcesses() }
+        }
+    }
+
+    /// Every running Bash call this poll can match to a process; empty when
+    /// the read did not load or nothing is running.
+    private func runningCallKeys() -> [RunningCallKey] {
+        guard case .loaded(let fleet) = poller.state else { return [] }
+        return fleet.toolsRunning.compactMap { entry -> RunningCallKey? in
             guard entry.call.tool == "Bash",
                 let pid = sessionFiles[entry.sessionId]?.pid,
                 let startedMs = entry.call.startedMs
             else { return nil }
             return RunningCallKey(id: entry.id, sessionPid: pid, startedMs: startedMs)
         }
-        guard !calls.isEmpty else {
-            runningProcesses = [:]
-            return
-        }
-        runningProcesses = ProcessStats.poll(
-            calls: calls, table: ProcessTable.read(), previous: runningProcesses, now: Date())
-    }
-
-    /// A second, cheap walk of the same process table ``refreshRunningProcesses()``
-    /// reads, since that function returns early whenever nothing is running and
-    /// this count needs an answer either way. See ``NoRequestsBanner``.
-    private func refreshClaudeCount() {
-        claudeCount = ProcessTable.read().filter { $0.name == "claude" }.count
     }
 
     /// Drops every kept-open account the poll that just landed no longer
@@ -5997,7 +6012,8 @@ struct AccountRow: View {
 
     private func performReset(retrying: Bool, kind: ResetKind? = nil) {
         Task {
-            let attempt = retrying
+            let attempt =
+                retrying
                 ? await resets.retry(account: account.ref)
                 : await resets.redeem(account: account.ref, kind: kind, confirmed: true)
             guard case .finished(let outcome) = attempt else { return }

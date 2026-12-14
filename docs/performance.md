@@ -423,7 +423,8 @@ serves a request a second or two, and between sessions nothing at all. Since `pe
 - **A cache is saved only when its content changed** (`src/stores/save_gate.rs`). The pins and the
   Sessions/Tools table are saved 5 s after a change that adds, removes or moves an entry, and
   within a minute of a change to anything else (a pin's touch time, a session's counters), which
-  moves on every request. The bound-token file, about 8 MB at its cap, is saved ten minutes after
+  moves on every request. The bound-token file, about 8 MB at its cap in format 2 and about a third
+  of that in format 3 (`src/stores/bound_tokens.rs`), is saved ten minutes after
   a change and at shutdown, where it was every minute. A crash or SIGKILL loses at most that
   window of new tokens; a clean shutdown loses none.
 - **No timer runs while nothing changes.** Each cache's saver sleeps until a request changes it,

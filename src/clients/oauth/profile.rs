@@ -9,6 +9,7 @@ pub const PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 /// optional so a partial or failed fetch degrades gracefully: `email` names the
 /// account (falls back to a prompt when absent) and `account_uuid`/`org_uuid`/
 /// `org_name` key the account's identity so multi-org logins stay distinct.
+#[derive(Default)]
 pub struct Profile {
     pub(crate) email: Option<String>,
     pub(crate) account_uuid: Option<String>,
@@ -125,30 +126,45 @@ impl StoredClaudeIdentity {
     }
 }
 
+/// The client an account read sends on: this profile endpoint, and the model selector
+/// ([`super::fetch_access_at`]). `None`, logged, when it cannot be built.
+///
+/// A reader that runs again and again ([`crate::records::probe::LivePlanProber`], the proxy's
+/// client-identity check) keeps one in a [`crate::clients::wake::SleepAwareClient`] and passes it
+/// to every call, so a read after the first goes out on a pooled connection instead of paying
+/// DNS, TCP and TLS again, and the first read after a Mac sleep gets a fresh one. Login reads
+/// once per process and builds one per call ([`fetch_profile`]).
+pub fn account_read_client() -> Option<reqwest::Client> {
+    // no_proxy(): reqwest honors HTTPS_PROXY/HTTP_PROXY by default. We ARE the proxy; an
+    // ambient proxy env var would route this read through another proxy, or back into tcr.
+    crate::base::http_client::builder()
+        .no_proxy()
+        .build()
+        .inspect_err(|e| tracing::warn!(error = %e, "could not build the account-read HTTP client"))
+        .ok()
+}
+
 /// Fetch the account+org identity from the profile endpoint. Returns an
 /// all-`None` [`Profile`] on any failure (network, non-2xx, or malformed body)
 /// so the caller can still prompt for a name and login without org info. Serde
 /// ignores unknown fields, so extra profile keys are harmless.
+///
+/// Builds its own client, because login calls it once per process. A caller that
+/// reads repeatedly holds an [`account_read_client`] and calls [`fetch_profile_at`].
 pub async fn fetch_profile(access_token: &str) -> Profile {
-    fetch_profile_at(PROFILE_URL, access_token).await
+    match account_read_client() {
+        Some(client) => fetch_profile_at(&client, PROFILE_URL, access_token).await,
+        None => Profile::default(),
+    }
 }
 
-/// [`fetch_profile`] against an explicit profile URL — the proxy's client-identity
-/// check resolves a client bearer against its configured upstream, which in tests
-/// is a local fake rather than [`PROFILE_URL`].
-pub async fn fetch_profile_at(url: &str, access_token: &str) -> Profile {
-    try_fetch_profile_at(url, access_token)
+/// [`fetch_profile`] on `client`, against an explicit profile URL — the proxy's
+/// client-identity check resolves a client bearer against its configured upstream,
+/// which in tests is a local fake rather than [`PROFILE_URL`].
+pub async fn fetch_profile_at(client: &reqwest::Client, url: &str, access_token: &str) -> Profile {
+    try_fetch_profile_at(client, url, access_token)
         .await
-        .unwrap_or(Profile {
-            email: None,
-            account_uuid: None,
-            org_uuid: None,
-            org_name: None,
-            organization_type: None,
-            rate_limit_tier: None,
-            seat_tier: None,
-            plan_display_name: None,
-        })
+        .unwrap_or_default()
 }
 
 /// Why a profile fetch produced no [`Profile`]. The proxy's client-identity check
@@ -164,6 +180,7 @@ pub enum ProfileFetchError {
 
 /// [`fetch_profile_at`], keeping the reason for a miss.
 pub async fn try_fetch_profile_at(
+    client: &reqwest::Client,
     url: &str,
     access_token: &str,
 ) -> Result<Profile, ProfileFetchError> {
@@ -187,11 +204,11 @@ pub async fn try_fetch_profile_at(
         plan_display_name: Option<String>,
     }
 
-    async fn inner(url: &str, access_token: &str) -> Result<ProfileResponse, ProfileFetchError> {
-        let client = crate::base::http_client::builder()
-            .no_proxy()
-            .build()
-            .map_err(|_| ProfileFetchError::Transport)?;
+    async fn inner(
+        client: &reqwest::Client,
+        url: &str,
+        access_token: &str,
+    ) -> Result<ProfileResponse, ProfileFetchError> {
         let response = client
             .get(url)
             .header("Authorization", format!("Bearer {access_token}"))
@@ -209,7 +226,7 @@ pub async fn try_fetch_profile_at(
     }
 
     let non_empty = |s: Option<String>| s.filter(|v| !v.is_empty());
-    inner(url, access_token).await.map(|profile| {
+    inner(client, url, access_token).await.map(|profile| {
         let account = profile.account;
         let organization = profile.organization;
         Profile {

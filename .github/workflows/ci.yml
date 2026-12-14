@@ -99,19 +99,230 @@ jobs:
             echo "inert=false" >>"${GITHUB_OUTPUT}"
           fi
 
-  # Unlike macos, tsan and miri, this job carries no job-level `if:`. A
-  # docs-only change still runs it, and every step after the secret scan
-  # carries the inert condition on its own instead. The reason is the scan: a
-  # token pasted into a README is the likeliest leak this repository has, and
-  # a README edit is exactly the change the inert rule skips. A skipped job
-  # reports as passing to branch protection, so a scan inside a skipped `ci`
-  # would let that README merge with every required check green. On an inert
-  # change this job costs a checkout and one scan, a few seconds.
-  ci:
-    name: ci
+  # ── ci ──────────────────────────────────────────────────────────────────
+  # The Linux checks, as four jobs that run side by side, and the `ci` job at
+  # the end that branch protection and ship-release.sh name. As one serial job
+  # `ci` took 8 to 10 minutes and was the slowest required check on every
+  # change: clippy 60s, compiling the tests 117s, running them 237s (one test
+  # binary after another), then the release build 149s (run 45618443179). Split,
+  # the wall time is the slowest of the four.
+  ci-lint:
+    name: ci-lint
     needs: changes
+    if: needs.changes.outputs.inert != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      # The version here and rust-toolchain.toml's channel move together.
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          components: rustfmt, clippy
+
+      - name: Toolchain version
+        run: rustc -V && cargo -V && cargo clippy -V
+
+      # Caches ~/.cargo/{registry,git} + target/. Auto-keys on Cargo.lock +
+      # rustc version + job id, so each ci-* job keeps its own target cache,
+      # isolated from the tsan/miri jobs' sanitizer builds.
+      #
+      # Every rust-cache step in this file saves on `main` only. A pull
+      # request reads `main`'s caches but can save only into its own ref,
+      # which no other branch can read. Saving per PR filled the repository's
+      # 10 GB cache allowance (10.6 GB on 2026-12-14, two thirds of it
+      # dependabot PRs), and GitHub then evicted `main`'s caches, so the next
+      # pull request compiled every dependency again.
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      # An `--org` flag on an account verb narrows nothing now that account
+      # names are unique, so one would be a lie in `--help`. It came back once
+      # already, one verb at a time — see the script's own header.
+      - name: No --org flag
+        run: scripts/check-no-org-flag.sh
+
+      # SwiftUI's `.secondary`/`.tertiary` resolve against the system window
+      # background, not this panel's own surfaces, so the contrast that
+      # `tcrbar-palette.py` measures and gates never applied to them. Thirteen
+      # text runs had drifted onto them, the worst at 1.86:1 — see the script.
+      - name: No hierarchical styles used as panel ink
+        run: scripts/check-panel-ink.sh
+
+      # `PanelV4/` is a transcription of the approved mockup's stylesheet, one
+      # CSS declaration to one `V4` constant. Eleven adaptation rounds before it
+      # drifted through hand-written sizes — a 16 here, an 8 there — so a view
+      # that writes one, or reaches for a pre-v4 geometry token, is refused.
+      - name: PanelV4 writes no sizes of its own
+        run: scripts/check-panel-v4.sh
+
+      # This repository is public and takes pull requests from forks, which
+      # never run `.githooks/pre-commit` — so a fork's branch can carry a
+      # dangling citation of an internal planning path, or internal process
+      # vocabulary, straight past every local gate (see the token list in
+      # .githooks/lib/disclosure-scan.sh). This is the same check the hook
+      # runs on a staged diff, run here over the whole tracked tree instead.
+      - name: No internal-scaffolding citations in the tree
+        run: scripts/check-public-disclosure.sh
+
+      # The same check, over the PR's own title and body: a description that
+      # names internal scaffolding is exactly as public as a comment that
+      # does. Skipped on a plain push to `main`, where there is no PR text to
+      # check.
+      - name: No internal-scaffolding citations in the PR title/body
+        if: github.event_name == 'pull_request'
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          printf '%s\n' "$PR_TITLE" | scripts/check-public-disclosure.sh --stdin "PR title"
+          printf '%s\n' "$PR_BODY" | scripts/check-public-disclosure.sh --stdin "PR body"
+
+      # The disclosure gate's own fixtures. The hooks themselves are local and a
+      # fork may not have them wired, so CI runs the suite that proves the scan
+      # still refuses what it exists to refuse — a name, a home path, a real
+      # email — in a diff AND in a commit message. A gate nobody has watched
+      # fail is a gate that reports safety.
+      - name: Disclosure scan fixtures
+        run: .githooks/test-disclosure-scan.sh
+
+      # --locked: fail if CI would silently rewrite Cargo.lock. Pins the exact
+      # dependency set that was reviewed — important for an auth-handling proxy.
+      # --workspace: the root is a package as well as the workspace, so without
+      # it clippy lints `tcr` alone and none of `crates/*`. The macOS half of
+      # every `#[cfg(target_os = "macos")]` block is compiled out here; the
+      # `macos` job runs the same command to lint it.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      # Tokens.swift says a failing design token is a build error. Until this
+      # step existed that was not true anywhere: build-tcrbar.sh never invokes
+      # the generator, and the only real check was .githooks/pre-commit — which
+      # fires only when a token SOURCE is staged, skips silently without
+      # python3, and yields to --no-verify.
+      #
+      # It lives on Linux and not in `macos` even though the palette is the
+      # app's: the script is stdlib-only Python and reads the geometry scale out
+      # of Tokens.swift as TEXT, so it needs no Swift toolchain. Putting it on
+      # the macOS runner would spend minutes billed at a multiple of Linux to
+      # answer a question Linux can answer — the same rule the `macos` job's own
+      # comment states. `ci` waits on this job, so the gate blocks a merge
+      # either way.
+      #
+      # Emitting to a scratch dir and diffing catches the second half: a palette
+      # edit that passes contrast but was never regenerated leaves the checked-in
+      # stylesheet publishing the old hex under the generator's authority. The
+      # generator writes nothing when it fails, so the diff cannot mask it.
+      - name: Design tokens (contrast + freshness)
+        run: |
+          python3 scripts/tcrbar-palette.py \
+            --emit-css "$RUNNER_TEMP/tokens.css" \
+            --emit-json "$RUNNER_TEMP/tokens.json"
+          diff -u apps/macos/design-tokens/tokens.css "$RUNNER_TEMP/tokens.css"
+          diff -u apps/macos/design-tokens/tokens.json "$RUNNER_TEMP/tokens.json"
+
+  # `cargo test --all` is split across ci-unit and ci-integration by target, so
+  # the two longest test binaries (tcr's unit tests, ~97s, and `it`, ~91s) run
+  # at the same time instead of one after the other. Together the two jobs run
+  # exactly the targets `cargo test --all --locked` runs: every package's lib,
+  # bins, integration tests, test=true examples and doctests. (`cargo test`
+  # also builds, without running it, an example with `test = false`; the
+  # ci-lint clippy's `--all-targets` still checks that one.) A target added
+  # to tcr is covered by the globs below without editing this file; a new
+  # example with `test = true` has to be named in ci-integration.
+  ci-unit:
+    name: ci-unit
+    needs: changes
+    if: needs.changes.outputs.inert != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.100.0
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # tcr's own unit tests, then every other workspace package whole (lib,
+      # bins, integration tests, doctests).
+      - name: Test (tcr lib, other crates)
+        run: |
+          cargo test --locked -p tcr --lib
+          cargo test --locked --workspace --exclude tcr
+
+  ci-integration:
+    name: ci-integration
+    needs: changes
+    if: needs.changes.outputs.inert != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.100.0
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Everything in tcr except its lib unit tests: the bin's tests, every
+      # integration test target (`--test '*'`), the one example with
+      # `test = true`, and the lib's doctests (which `--lib` does not run).
+      - name: Test (tcr bin, integration, example, doc)
+        run: |
+          cargo test --locked -p tcr --bins --test '*' --example load_test
+          cargo test --locked -p tcr --doc
+
+  # The release profile (thin LTO) compiles and links. Nothing else in CI
+  # builds it before a tag does, so a link failure would otherwise first show
+  # up at release time.
+  ci-release:
+    name: ci-release
+    needs: changes
+    if: needs.changes.outputs.inert != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.100.0
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build (release)
+        run: cargo build --release --locked
+
+  # The required check. Unlike macos, tsan and miri, this job carries no inert
+  # condition of its own: a docs-only change still runs it, because of the
+  # scan. A token pasted into a README is the likeliest leak this repository
+  # has, and a README edit is exactly the change the inert rule skips. A
+  # skipped job reports as passing to branch protection, so a scan inside a
+  # skipped `ci` would let that README merge with every required check green.
+  # On an inert change the four ci-* jobs skip and this job costs a checkout
+  # and one scan, a few seconds. Otherwise all four must succeed; anything
+  # else fails it, cancelled included.
+  ci:
+    name: ci
+    needs: [changes, ci-lint, ci-unit, ci-integration, ci-release]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -176,127 +387,24 @@ jobs:
           echo "scanning commits ${range}, merge commits included"
           "${gitleaks}" git --no-banner --redact --verbose --config .gitleaks.toml --log-opts="--remerge-diff ${range}" .
 
-      # The version here and rust-toolchain.toml's channel move together.
-      - name: Install Rust toolchain
-        if: needs.changes.outputs.inert != 'true'
-        uses: dtolnay/rust-toolchain@1.100.0
-        with:
-          components: rustfmt, clippy
-
-      - name: Toolchain version
-        if: needs.changes.outputs.inert != 'true'
-        run: rustc -V && cargo -V && cargo clippy -V
-
-      # Caches ~/.cargo/{registry,git} + target/. Auto-keys on Cargo.lock +
-      # rustc version + job name, so this cache stays isolated from the tsan/
-      # miri jobs' sanitizer builds. Typically 50-80% faster warm builds.
-      - name: Cache cargo
-        if: needs.changes.outputs.inert != 'true'
-        uses: Swatinem/rust-cache@v2
-
-      - name: Format
-        if: needs.changes.outputs.inert != 'true'
-        run: cargo fmt --all --check
-
-      # An `--org` flag on an account verb narrows nothing now that account
-      # names are unique, so one would be a lie in `--help`. It came back once
-      # already, one verb at a time — see the script's own header.
-      - name: No --org flag
-        if: needs.changes.outputs.inert != 'true'
-        run: scripts/check-no-org-flag.sh
-
-      # SwiftUI's `.secondary`/`.tertiary` resolve against the system window
-      # background, not this panel's own surfaces, so the contrast that
-      # `tcrbar-palette.py` measures and gates never applied to them. Thirteen
-      # text runs had drifted onto them, the worst at 1.86:1 — see the script.
-      - name: No hierarchical styles used as panel ink
-        if: needs.changes.outputs.inert != 'true'
-        run: scripts/check-panel-ink.sh
-
-      # `PanelV4/` is a transcription of the approved mockup's stylesheet, one
-      # CSS declaration to one `V4` constant. Eleven adaptation rounds before it
-      # drifted through hand-written sizes — a 16 here, an 8 there — so a view
-      # that writes one, or reaches for a pre-v4 geometry token, is refused.
-      - name: PanelV4 writes no sizes of its own
-        if: needs.changes.outputs.inert != 'true'
-        run: scripts/check-panel-v4.sh
-
-      # This repository is public and takes pull requests from forks, which
-      # never run `.githooks/pre-commit` — so a fork's branch can carry a
-      # dangling citation of an internal planning path, or internal process
-      # vocabulary, straight past every local gate (see the token list in
-      # .githooks/lib/disclosure-scan.sh). This is the same check the hook
-      # runs on a staged diff, run here over the whole tracked tree instead.
-      - name: No internal-scaffolding citations in the tree
-        if: needs.changes.outputs.inert != 'true'
-        run: scripts/check-public-disclosure.sh
-
-      # The same check, over the PR's own title and body: a description that
-      # names internal scaffolding is exactly as public as a comment that
-      # does. Skipped on a plain push to `main`, where there is no PR text to
-      # check.
-      - name: No internal-scaffolding citations in the PR title/body
-        if: github.event_name == 'pull_request' && needs.changes.outputs.inert != 'true'
+      # Inert: the four ci-* jobs skipped by their own gate, which is a pass.
+      # Otherwise each must have succeeded. `changes` must always succeed: when
+      # it fails the four skip, and a skip must not read as a pass then.
+      - name: Every ci job passed
         env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
+          CHANGES: ${{ needs.changes.result }}
+          INERT: ${{ needs.changes.outputs.inert }}
+          LINT: ${{ needs.ci-lint.result }}
+          UNIT: ${{ needs.ci-unit.result }}
+          INTEGRATION: ${{ needs.ci-integration.result }}
+          RELEASE: ${{ needs.ci-release.result }}
         run: |
-          printf '%s\n' "$PR_TITLE" | scripts/check-public-disclosure.sh --stdin "PR title"
-          printf '%s\n' "$PR_BODY" | scripts/check-public-disclosure.sh --stdin "PR body"
-
-      # The disclosure gate's own fixtures. The hooks themselves are local and a
-      # fork may not have them wired, so CI runs the suite that proves the scan
-      # still refuses what it exists to refuse — a name, a home path, a real
-      # email — in a diff AND in a commit message. A gate nobody has watched
-      # fail is a gate that reports safety.
-      - name: Disclosure scan fixtures
-        if: needs.changes.outputs.inert != 'true'
-        run: .githooks/test-disclosure-scan.sh
-
-      # --locked: fail if CI would silently rewrite Cargo.lock. Pins the exact
-      # dependency set that was reviewed — important for an auth-handling proxy.
-      # --workspace: the root is a package as well as the workspace, so without
-      # it clippy lints `tcr` alone and none of `crates/*`. The macOS half of
-      # every `#[cfg(target_os = "macos")]` block is compiled out here; the
-      # `macos` job runs the same command to lint it.
-      - name: Clippy
-        if: needs.changes.outputs.inert != 'true'
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Test
-        if: needs.changes.outputs.inert != 'true'
-        run: cargo test --all --locked
-
-      - name: Build (release)
-        if: needs.changes.outputs.inert != 'true'
-        run: cargo build --release --locked
-
-      # Tokens.swift says a failing design token is a build error. Until this
-      # step existed that was not true anywhere: build-tcrbar.sh never invokes
-      # the generator, and the only real check was .githooks/pre-commit — which
-      # fires only when a token SOURCE is staged, skips silently without
-      # python3, and yields to --no-verify.
-      #
-      # It lives in `ci` and not `macos` even though the palette is the app's:
-      # the script is stdlib-only Python and reads the geometry scale out of
-      # Tokens.swift as TEXT, so it needs no Swift toolchain. Putting it on the
-      # macOS runner would spend minutes billed at a multiple of Linux to answer
-      # a question Linux can answer — the same rule the `macos` job's own
-      # comment states. `ci` is likewise a required check on main, so the gate
-      # blocks a merge either way.
-      #
-      # Emitting to a scratch dir and diffing catches the second half: a palette
-      # edit that passes contrast but was never regenerated leaves the checked-in
-      # stylesheet publishing the old hex under the generator's authority. The
-      # generator writes nothing when it fails, so the diff cannot mask it.
-      - name: Design tokens (contrast + freshness)
-        if: needs.changes.outputs.inert != 'true'
-        run: |
-          python3 scripts/tcrbar-palette.py \
-            --emit-css "$RUNNER_TEMP/tokens.css" \
-            --emit-json "$RUNNER_TEMP/tokens.json"
-          diff -u apps/macos/design-tokens/tokens.css "$RUNNER_TEMP/tokens.css"
-          diff -u apps/macos/design-tokens/tokens.json "$RUNNER_TEMP/tokens.json"
+          echo "changes=$CHANGES inert=$INERT ci-lint=$LINT ci-unit=$UNIT ci-integration=$INTEGRATION ci-release=$RELEASE"
+          [ "$CHANGES" = success ] || exit 1
+          if [ "$INERT" = true ]; then want=skipped; else want=success; fi
+          for r in "$LINT" "$UNIT" "$INTEGRATION" "$RELEASE"; do
+            [ "$r" = "$want" ] || exit 1
+          done
 
   # The only job on a macOS runner, and the only place any Swift is compiled.
   # Before this existed the app's Swift tests had never run in CI at all, so a
@@ -336,6 +444,8 @@ jobs:
       # job keeps its own target cache.
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The modules whose behaviour differs on macOS, and only those: the rest of
       # the suite is platform-neutral and `ci` runs it on Linux. singleton shells
@@ -370,6 +480,8 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The same command as `ci`'s Clippy step, here for the code that step
       # never compiles: everything under `#[cfg(target_os = "macos")]`.
@@ -397,6 +509,8 @@ jobs:
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Clippy (tailnet-node feature)
         run: cargo clippy --workspace --all-targets --locked --features tailnet-node -- -D warnings
@@ -555,6 +669,8 @@ jobs:
         with:
           components: rust-src
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: ThreadSanitizer (stress harness)
         env:
           RUSTFLAGS: "-Zsanitizer=thread"
@@ -584,6 +700,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # cargo test takes ONE filter positional; run each pure module separately.
       # disable-isolation lets miri tolerate time/env access in the pure tests.
       - name: miri (pure tests)
