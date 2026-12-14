@@ -63,6 +63,12 @@ enum V4 {
 
     static let summaryPaddingSide: CGFloat = 4
     static let summaryPaddingBottom: CGFloat = 10
+    /// Under the Accounts tab's spend line, which the strip's headline
+    /// follows: one block of lines, as the site's panel sets "$184 today ·
+    /// cache 96%" over "Claude · 5 of 7 ready". At the full 10 pt the spend
+    /// line floated on its own, 12 pt of empty row above the headline it
+    /// belongs with.
+    static let accountsSummaryPaddingBottom: CGFloat = 4
 
     // MARK: - Segmented control (`.seg` / `.tab` / `.badge`)
 

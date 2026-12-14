@@ -33,6 +33,9 @@ struct SummaryLine: View {
     /// A tooltip per line, by index. A line with no entry, or a `nil` one,
     /// takes no `.help` at all.
     var lineHelp: [String?] = []
+    /// The gap under the last line: ``V4/summaryPaddingBottom`` except on
+    /// the Accounts tab (``V4/accountsSummaryPaddingBottom``).
+    var bottomPadding: CGFloat = V4.summaryPaddingBottom
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -46,7 +49,7 @@ struct SummaryLine: View {
             }
         }
         .padding(.horizontal, V4.summaryPaddingSide)
-        .padding(.bottom, V4.summaryPaddingBottom)
+        .padding(.bottom, bottomPadding)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(
@@ -99,7 +102,8 @@ extension SummaryLine {
             guard let lines = AccountsSummary.lines(fleet) else { return nil }
             return SummaryLine(
                 lines: lines.map { $0.map { Run($0) } },
-                lineHelp: lines.count == 2 ? [nil, AccountsSummary.usageHelp(fleet)] : [])
+                lineHelp: lines.count == 2 ? [nil, AccountsSummary.usageHelp(fleet)] : [],
+                bottomPadding: V4.accountsSummaryPaddingBottom)
         }
         var second: [Run] = []
         if fleet.hasUsage {
@@ -117,7 +121,8 @@ extension SummaryLine {
                 second.append(Run(text: "\(unpriced) unpriced today", tint: Tok.mute))
             }
         }
-        return second.isEmpty ? nil : SummaryLine(lines: [second])
+        return second.isEmpty
+            ? nil : SummaryLine(lines: [second], bottomPadding: V4.accountsSummaryPaddingBottom)
     }
 }
 
