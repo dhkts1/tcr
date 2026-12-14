@@ -73,7 +73,7 @@ struct LendModeControl: View {
             if let status {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Circle()
-                        .fill(status.winding ? Tok.near : Tok.ok)
+                        .fill(status.winding ? Tok.near : Tok.okFill)
                         .frame(width: 6, height: 6)
                     Text(status.text)
                         .font(.caption)

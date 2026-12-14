@@ -141,7 +141,7 @@ struct MustSwitch: View {
     var body: some View {
         Button(action: press) {
             Capsule()
-                .fill(on ? Tok.ok : Tok.track)
+                .fill(on ? Tok.okFill : Tok.track)
                 .frame(width: V4.switchWidth, height: V4.switchHeight)
                 .overlay(alignment: on ? .trailing : .leading) {
                     Circle()

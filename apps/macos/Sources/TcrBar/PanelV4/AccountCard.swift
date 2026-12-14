@@ -588,8 +588,14 @@ struct AccountCard<Actions: View>: View {
     /// which for this window would be a reading of something else entirely.
     /// `nil` when there is no Fable figure — the column is empty, so there is
     /// nothing to tint.
+    ///
+    /// The tail is TEXT, so a healthy window takes ``Tok/ok``, not the
+    /// fill-only ``Tok/okFill`` its bar's `fillColor` answers with.
     private var fableTailTint: Color? {
-        account.sevenDayOi != nil ? account.fableBarTintSource.fillColor : nil
+        guard account.sevenDayOi != nil else { return nil }
+        let source = account.fableBarTintSource
+        if case .state(.ok) = source { return Tok.ok }
+        return source.fillColor
     }
 
     /// The Fable tail's hover text: the full ``Account/fableWeeklyLabel(now:)``,

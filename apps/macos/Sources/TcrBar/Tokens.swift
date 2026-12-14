@@ -184,6 +184,19 @@ public enum Tok {
 
     /// In rotation with headroom.
     public static let ok = dyn(dark: "#66d081", light: "#06652d")
+    /// `ok` for GRAPHICS only: quota bar fills, capacity-strip segments,
+    /// status dots, switches. Never text — a word in green keeps ``ok``.
+    ///
+    /// Light `ok` is solved at 4.5:1 because it is text, and at that
+    /// lightness a bar or a strip segment reads as near-black. A graphic's
+    /// floor is 3:1 (WCAG 1.4.11), so light mode draws fills brighter:
+    /// `oklch(0.600 0.150 150)` measures 3.34:1 on the panel and 3.05:1 on a
+    /// raised row, and is held 1.49:1 / 2.50:1 in luminance from `near` and
+    /// `spent` (`scripts/tcrbar-palette.py`, `LIGHT_FILL`). Dark is `ok`'s
+    /// own value, so dark mode draws exactly what it did. Amber and red have
+    /// no fill twin: an amber bright enough to match would sit within 1.05:1
+    /// of this green.
+    public static let okFill = dyn(dark: "#66d081", light: "#25984d")
     /// Close to a gating limit.
     public static let near = dyn(dark: "#ffd16b", light: "#925d0b")
     /// `near`, as an `NSColor` — same reason ``awakeNSColor`` exists beside
@@ -263,7 +276,7 @@ public enum Tok {
     /// `FleetView.swift:628-630` already maps busy/waiting/idle to these
     /// same three tokens, so the colours were already there — only the halo
     /// alpha below was missing.
-    public static let statusBusy = ok
+    public static let statusBusy = okFill
     public static let statusWaiting = near
     public static let statusIdle = inkFaint
 

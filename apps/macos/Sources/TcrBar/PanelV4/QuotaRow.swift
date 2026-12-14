@@ -40,7 +40,7 @@ extension QuotaBarTintSource {
         case .measuredWithoutState: return Tok.mute
         case .state(.near): return Tok.near
         case .state(.spent): return Tok.spent
-        case .state(.ok): return Tok.ok
+        case .state(.ok): return Tok.okFill
         case .state(.unknown): return Tok.mute
         }
     }

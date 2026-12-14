@@ -2229,7 +2229,7 @@ struct PeersTabV4: View {
                 Task { await controller.refresh() }
             } label: {
                 Circle()
-                    .fill(row.awake ? Tok.ok : Tok.inkFaint)
+                    .fill(row.awake ? Tok.okFill : Tok.inkFaint)
                     // The one element on an ended row that dims. It carries
                     // no word, so nothing legible is spent on saying "past".
                     .opacity(row.meter.isEnded ? V4.endedGlyphOpacity : 1)
@@ -2800,10 +2800,10 @@ struct PeerSwitch: View {
         Button(action: action) {
             ZStack(alignment: isOn ? .trailing : .leading) {
                 Capsule()
-                    .fill(isOn ? Tok.ok.opacity(0.85) : Tok.ink.opacity(V4.barTrackAlpha))
+                    .fill(isOn ? Tok.okFill.opacity(0.85) : Tok.ink.opacity(V4.barTrackAlpha))
                     .overlay(
                         Capsule().strokeBorder(
-                            isOn ? Tok.ok.opacity(0.5) : Tok.cardLine,
+                            isOn ? Tok.okFill.opacity(0.5) : Tok.cardLine,
                             lineWidth: V4.panelBorderWidth))
                 Circle()
                     .fill(Tok.panelTopEdge)
