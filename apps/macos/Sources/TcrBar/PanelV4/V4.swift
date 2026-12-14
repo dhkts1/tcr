@@ -758,6 +758,13 @@ enum V4 {
     /// rgba(148,146,141,.3)}`: the whole segment washed, no fill.
     static let stripSpentAlpha: Double = 0.55
     static let stripOffAlpha: Double = 0.3
+    /// The empty part of a live segment, in the segment's own tone at this
+    /// alpha rather than the neutral bar track. On the neutral track an
+    /// account near its limit (94% used, 6% room) drew as a dark cell with a
+    /// one-point amber line along its foot, which read as a rendering fault;
+    /// tinted, it reads as an amber gauge that is nearly empty. A segment
+    /// with room to spare is mostly fill, so the tint barely shows there.
+    static let stripRoomTrackAlpha: Double = 0.22
     /// `.hseg.on{box-shadow:0 0 0 2px var(--ink)}`: a 2 pt ring OUTSIDE the
     /// segment, drawn as an overlay so pointing at one changes no size.
     static let stripRingWidth: CGFloat = 2

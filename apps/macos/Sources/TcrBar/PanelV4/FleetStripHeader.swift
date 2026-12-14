@@ -138,7 +138,8 @@ struct FleetStripHeader: View {
     }
 }
 
-/// `.hseg`: a track filled from the bottom by the account's 5-hour room, or
+/// `.hseg`: a track in the account's tone (``V4/stripRoomTrackAlpha``) filled
+/// from the bottom by the account's 5-hour room, or
 /// washed whole in red (out of tokens) or grey (parked, never measured).
 private struct StripSegmentView: View {
     let kind: StripSegmentKind
@@ -166,7 +167,7 @@ private struct StripSegmentView: View {
 
     private var background: Color {
         switch kind {
-        case .room: return Tok.ink.opacity(V4.barTrackAlpha)
+        case .room(_, let tone): return Self.color(tone).opacity(V4.stripRoomTrackAlpha)
         case .outOfTokens: return Tok.spent.opacity(V4.stripSpentAlpha)
         case .off: return Tok.mute.opacity(V4.stripOffAlpha)
         }
