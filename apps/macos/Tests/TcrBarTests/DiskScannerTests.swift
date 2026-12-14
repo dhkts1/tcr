@@ -94,10 +94,14 @@ final class DiskScannerTests: XCTestCase {
         first.tick(budget: 60)
         XCTAssertEqual(
             counting.take(),
-            [repo, repo + "/target", repo + "/apps/macos/.build", repo + "/vendor", root + "/caches/Thing"])
+            [
+                repo + "/src", repo + "/apps", repo + "/target", repo + "/.git", repo + "/apps/macos/.build",
+                repo + "/vendor/.git", root + "/caches/Thing",
+            ], "each top-level folder once, the nested build folder, the nested repository as its own row")
         let row = try XCTUnwrap(first.items().first { $0.ref.path == repo })
         XCTAssertEqual(row.method, .dirStats)
-        XCTAssertGreaterThanOrEqual(row.size ?? 0, 4 << 20)
+        XCTAssertGreaterThanOrEqual(row.size ?? 0, 3 << 20)
+        XCTAssertLessThan(row.size ?? 0, 4 << 20, "the nested repository's MiB was counted in its parent too")
         XCTAssertEqual(row.sourceEstimate, 4_374, "the index's tracked sizes (.gitignore is 24 bytes)")
         XCTAssertEqual(row.buildOutputs.map(\.relativePath), ["target", "apps/macos/.build"])
         XCTAssertTrue(
@@ -111,7 +115,9 @@ final class DiskScannerTests: XCTestCase {
         let later = Date().addingTimeInterval(5)
         try FileManager.default.setAttributes([.modificationDate: later], ofItemAtPath: repo + "/target")
         again.tick(budget: 60)
-        XCTAssertEqual(counting.take(), [repo, repo + "/target", repo + "/apps/macos/.build"])
+        XCTAssertEqual(
+            counting.take(),
+            [repo + "/src", repo + "/apps", repo + "/target", repo + "/.git", repo + "/apps/macos/.build"])
     }
 
     /// An edit to a tracked file moves no signal until git sees it; the age

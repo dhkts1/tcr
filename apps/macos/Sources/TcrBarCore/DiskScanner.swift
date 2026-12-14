@@ -362,31 +362,55 @@ public final class DiskScanner: @unchecked Sendable {
         var total: Int64 = 0
         var method = DiskDirStats.Method.dirStats
         var sized = false
-        for path in row.ref.paths {
-            guard let reading = size(path) else { continue }
+        var sizes: [String: Int64] = [:]
+        func add(_ path: String) {
+            guard let reading = size(path) else { return }
             sized = true
             total += reading.bytes
+            sizes[path] = reading.bytes
             out.counter = reading.counter
-            // The weakest method of any member names the row's: capped, then walk.
+            // The weakest method of any part names the row's: capped, then walk.
             if Self.weakness(reading.method) > Self.weakness(method) { method = reading.method }
+        }
+        guard row.ref.kind == .worktrees || row.ref.kind == .checkouts else {
+            for path in row.ref.paths { add(path) }
+            out.size = sized ? total : nil
+            out.method = sized ? method : nil
+            out.touched = Self.signal(for: out)
+            out.signalAtScan = out.touched
+            return out
+        }
+        let index = try? GitIndexReader.read(checkout: row.ref.path)
+        out.sourceEstimate = index?.trackedBytes
+        let plan = Self.buildFolders(checkout: row.ref.path, index: index)
+        out.nested = plan.nested.isEmpty ? nil : plan.nested
+        // One call per top-level folder, so a top-level build folder is sized
+        // once, not again inside the row; a nested repository is its own row and
+        // left out; loose top-level files from one `lstat` each.
+        let skip = Set(plan.nested)
+        for name in ((try? FileManager.default.contentsOfDirectory(atPath: row.ref.path)) ?? [])
+        where !skip.contains(name) {
+            let path = row.ref.path + "/" + name
+            var st = stat()
+            guard lstat(path, &st) == 0 else { continue }
+            if st.st_mode & S_IFMT == S_IFDIR {
+                add(path)
+            } else {
+                total += Int64(st.st_blocks) * 512
+                sized = true
+            }
         }
         out.size = sized ? total : nil
         out.method = sized ? method : nil
-        if row.ref.kind == .worktrees || row.ref.kind == .checkouts {
-            let index = try? GitIndexReader.read(checkout: row.ref.path)
-            out.sourceEstimate = index?.trackedBytes
-            let plan = Self.buildFolders(checkout: row.ref.path, index: index)
-            out.nested = plan.nested.isEmpty ? nil : plan.nested
-            out.buildOutputs = plan.folders.compactMap { path, kind in
-                var output = BuildOutput(
-                    relativePath: String(path.dropFirst(row.ref.path.count + 1)), kind: kind,
-                    allocated: size(path)?.bytes ?? 0, freed: 0)
-                if case .sampleFirst = BuildOutputTable.strategy(for: kind), Self.isFromPackageCache(path) {
-                    output.fromPackageCache = true
-                }
-                return output
-            }.sorted { $0.allocated > $1.allocated }
-        }
+        out.buildOutputs = plan.folders.compactMap { path, kind in
+            var output = BuildOutput(
+                relativePath: String(path.dropFirst(row.ref.path.count + 1)), kind: kind,
+                allocated: sizes[path] ?? size(path)?.bytes ?? 0, freed: 0)
+            if case .sampleFirst = BuildOutputTable.strategy(for: kind), Self.isFromPackageCache(path) {
+                output.fromPackageCache = true
+            }
+            return output
+        }.sorted { $0.allocated > $1.allocated }
         out.touched = Self.signal(for: out)
         out.signalAtScan = out.touched
         return out
