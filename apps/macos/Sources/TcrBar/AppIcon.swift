@@ -11,7 +11,7 @@ import Foundation
 ///
 /// ## What it means
 ///
-/// The site's mark (`docs/site/mark.svg`): a radial quota chart. Eight rays round
+/// The site's mark (`docs/site/mark.svg`, in its own units): a radial quota chart. Eight rays round
 /// a hub, one per account, each as long as that account's quota left, in the
 /// panel's ready green, near amber and spent red, over dim full-length tracks.
 /// The white hub is the proxy. The tracks and the hub are what keep it from
@@ -43,33 +43,121 @@ enum AppIcon {
             srgbRed: CGFloat(r) / 255, green: CGFloat(g) / 255, blue: CGFloat(b) / 255, alpha: 1)
     }
 
+    /// The squircle's material, from the recommended mark's app icon
+    /// (`docs/design/mark-recommendation.html`, 4c): a top-lit vertical
+    /// gradient and a fine inner edge, rather than one flat fill.
+    private static let groundTop = srgb(0x15, 0x19, 0x1e)
+    private static let groundBottom = srgb(0x05, 0x07, 0x0a)
+    private static let edge = NSColor(
+        srgbRed: CGFloat(0x3a) / 255, green: CGFloat(0x3f) / 255, blue: CGFloat(0x45) / 255,
+        alpha: 0.9)
+    /// The light catching the top lip, fading out down the body.
+    private static let highlight = NSColor(white: 1, alpha: 0.13)
+
+    /// One `mark.svg` unit in the 1024 design space. The site mark is drawn on
+    /// a 32-unit square, and that square is the icon's body here (824 wide),
+    /// so the mark keeps the site's proportions: rays from 4.4 to 12.5 units
+    /// out, 2.6 thick, round a hub of 2.3.
+    private static let unit: CGFloat = 824.0 / 32.0
+
     /// Draw the mark at `size` points, square.
     static func image(size: CGFloat) -> NSImage {
         NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
             let s = size / 1024.0  // design space is 1024, the largest icns slot
             let small = size <= 32
+            let u = unit * s
 
             // macOS icons do not fill their square: the grid leaves a margin so
-            // adjacent icons breathe. ~10% inset matches the system look.
+            // adjacent icons breathe, and the drop shadow lives in it.
             let ground = rect.insetBy(dx: 100 * s, dy: 100 * s)
-
-            // The site's near-black rather than pure black, which reads as a
-            // hole next to real macOS icons.
             let squircle = NSBezierPath(
                 roundedRect: ground, xRadius: 185 * s, yRadius: 185 * s)
-            srgb(0x09, 0x0c, 0x10).setFill()
-            squircle.fill()
 
-            // A hairline lip so the mark still has an edge on a dark wallpaper.
-            srgb(0x53, 0x59, 0x60).setStroke()
-            squircle.lineWidth = 6 * s
-            squircle.stroke()
+            // A soft shadow under the body, as on every stock macOS icon. Not
+            // at 32 px and below, where it is a grey smudge round the edge.
+            if !small, let context = NSGraphicsContext.current?.cgContext {
+                context.saveGState()
+                context.setShadow(
+                    offset: CGSize(width: 0, height: -12 * s), blur: 28 * s,
+                    color: NSColor(white: 0, alpha: 0.45).cgColor)
+                groundBottom.setFill()
+                squircle.fill()
+                context.restoreGState()
+            }
 
+            // Lit from above: lighter at the top, the site's near-black at the
+            // foot. Pure black reads as a hole next to real macOS icons.
+            if let light = NSGradient(starting: groundTop, ending: groundBottom) {
+                light.draw(in: squircle, angle: -90)
+            } else {
+                FileHandle.standardError.write(Data("icon: no gradient, flat body\n".utf8))
+                groundBottom.setFill()
+                squircle.fill()
+            }
+
+            // A fine edge so the body still has a rim on a dark wallpaper.
+            // Stroked inside the body (clipped, twice the width), so it never
+            // grows the silhouette. Its true width, with no one-pixel floor:
+            // floored, it became a light ring that dominated the 64 px tile
+            // and framed the 16 px one. At 32 px and below there is none; the
+            // lighter top of the body is edge enough there.
+            if !small {
+                NSGraphicsContext.saveGraphicsState()
+                squircle.addClip()
+                edge.setStroke()
+                squircle.lineWidth = 2 * 6.6 * s
+                squircle.stroke()
+                NSGraphicsContext.restoreGraphicsState()
+            }
+
+            // A thin highlight on the inside of the top lip, fading out within
+            // the top fifth: the light the gradient implies, caught by the
+            // edge. Below 128 px it is under a pixel and only greys the rim.
+            if size >= 128, let context = NSGraphicsContext.current?.cgContext,
+                let sheen = NSGradient(starting: highlight, ending: highlight.withAlphaComponent(0))
+            {
+                context.saveGState()
+                squircle.addClip()
+                // The same rounded rect as `squircle`, as a CGPath:
+                // `NSBezierPath.cgPath` needs macOS 14 and this targets 13.
+                context.addPath(
+                    CGPath(
+                        roundedRect: ground, cornerWidth: 185 * s, cornerHeight: 185 * s,
+                        transform: nil))
+                context.setLineWidth(2 * 5 * s)
+                context.replacePathWithStrokedPath()
+                context.clip()
+                let fade = NSRect(
+                    x: ground.minX, y: ground.maxY - 0.2 * ground.height,
+                    width: ground.width, height: 0.2 * ground.height)
+                sheen.draw(in: fade, angle: -90)
+                context.restoreGState()
+            }
+
+            // At 32 px and below the rays thicken and the hub grows a little,
+            // with the rays' inner ends pushed out to keep them off the hub.
             let centre = NSPoint(x: rect.midX, y: rect.midY)
-            let inner = (small ? 120 : 130) * s
-            let outer = (small ? 330 : 340) * s
-            let width = (small ? 78 : 62) * s
-            let hubRadius = (small ? 70 : 64) * s
+            var inner = (small ? 4.7 : 4.4) * u
+            var outer = (small ? 12.3 : 12.5) * u
+            var width = (small ? 3.3 : 2.6) * u
+            var hubRadius = (small ? 2.6 : 2.3) * u
+            let pixelHinted = size <= 16
+            if pixelHinted {
+                // Hinted to whole pixels. The centre of a 16 px canvas is a
+                // pixel corner, so an upright ray straddles two columns and
+                // is only as bright as its width: 1.6 px gives two columns
+                // at ~80%. The 45° rays run through pixel centres, so they
+                // are drawn as whole pixels (``diagonalPixels``): stroked,
+                // their antialiased edges turned the short red and amber
+                // ends into brown smudges. The rays start close to the hub
+                // so the diagonals reach far enough to read. The hub covers
+                // the 2x2 pixels round the corner nearly whole, so it stays
+                // white.
+                inner = 1.9
+                outer = 5.3
+                width = 1.6
+                hubRadius = 1.3
+            }
 
             func ray(_ index: Int, length: CGFloat) -> NSBezierPath {
                 // 0 is 12 o'clock, counting clockwise; y grows upwards here.
@@ -85,13 +173,65 @@ enum AppIcon {
                 return path
             }
 
+            /// A diagonal ray as the whole pixels it runs through: the k-th
+            /// pixel out has its centre (k + 0.5)·√2 from the canvas centre,
+            /// and is lit when that centre lies within half a pixel of the
+            /// ray (`core`). `flank` is the two pixels beside each step from
+            /// the second out, which a stroke of ~1.4 px would half-cover:
+            /// drawn faint, they give the staircase a stroke's mass. Only for
+            /// ``pixelHinted``, where the centre is a pixel corner and the
+            /// canvas is one point per pixel.
+            func diagonalPixels(_ index: Int, length: CGFloat) -> (
+                core: NSBezierPath, flank: NSBezierPath
+            ) {
+                let angle = 2 * Double.pi * Double(index) / Double(rays.count)
+                let sx: CGFloat = sin(angle) > 0 ? 1 : -1
+                let sy: CGFloat = cos(angle) > 0 ? 1 : -1
+                let end = inner + max(length, 0.02) * (outer - inner)
+                let core = NSBezierPath()
+                let flank = NSBezierPath()
+                for k in 0..<Int(size / 2) {
+                    let distance = (CGFloat(k) + 0.5) * CGFloat(2).squareRoot()
+                    guard distance >= inner - 0.5, distance <= end + 0.5 else { continue }
+                    let x = sx > 0 ? centre.x + CGFloat(k) : centre.x - CGFloat(k) - 1
+                    let y = sy > 0 ? centre.y + CGFloat(k) : centre.y - CGFloat(k) - 1
+                    core.appendRect(NSRect(x: x, y: y, width: 1, height: 1))
+                    if k >= 2 {
+                        flank.appendRect(NSRect(x: x - sx, y: y, width: 1, height: 1))
+                        flank.appendRect(NSRect(x: x, y: y - sy, width: 1, height: 1))
+                    }
+                }
+                return (core, flank)
+            }
+
+            // Without tracks (32 px and below) the diagonals, which carry the
+            // mark's shortest lengths, fall well short of the uprights and
+            // the eight rays read as a plus. So there every length is pulled
+            // toward full, order kept: red stays the shortest and amber the
+            // next. At 16 px the pull is strongest; no length difference is
+            // legible there, and the colours carry near and spent.
+            let reach: CGFloat = pixelHinted ? 0.6 : (small ? 0.4 : 0)
+
             if !small {
                 track.setStroke()
                 for index in rays.indices { ray(index, length: 1).stroke() }
             }
             for (index, value) in rays.enumerated() {
-                value.color.setStroke()
-                ray(index, length: value.length).stroke()
+                let length = reach + (1 - reach) * value.length
+                if pixelHinted, !index.isMultiple(of: 2) {
+                    let pixels = diagonalPixels(index, length: length)
+                    // Only green gets flanks: a faint red or amber pixel on
+                    // the dark body reads brown.
+                    if value.color == ready {
+                        value.color.withAlphaComponent(0.45).setFill()
+                        pixels.flank.fill()
+                    }
+                    value.color.setFill()
+                    pixels.core.fill()
+                } else {
+                    value.color.setStroke()
+                    ray(index, length: length).stroke()
+                }
             }
 
             hub.setFill()

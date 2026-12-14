@@ -143,11 +143,23 @@ enum RenderMark {
         exit(written == total ? 0 : 1)
     }
 
-    /// The width `NSFont.menuBarFont(ofSize: 0)`'s tallest glyph plus the label
-    /// text needs, at 2x — wide enough that a two-digit `"12/13"` plus the
-    /// running-tools segment is never clipped, generous rather than measured,
+    /// The canvas in points (written out at 2x): wide enough for
+    /// `NSFont.menuBarFont(ofSize: 0)`'s tallest glyph plus a two-digit
+    /// `"12/13"` and the running-tools segment, generous rather than measured,
     /// since this is a review artifact and not a layout contract.
     private static let canvasSize = NSSize(width: 220, height: 44)
+
+    /// `image` the way the menu bar draws a template: its alpha, in the bar's
+    /// ink. The handler is lazy, so `labelColor` resolves when the canvas is
+    /// drawn, inside the scene's appearance.
+    private static func templateInked(_ image: NSImage) -> NSImage {
+        NSImage(size: image.size, flipped: false) { rect in
+            image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1)
+            NSColor.labelColor.setFill()
+            rect.fill(using: .sourceIn)
+            return true
+        }
+    }
 
     @MainActor
     private static func render(
@@ -181,7 +193,12 @@ enum RenderMark {
             let markRect = NSRect(
                 x: 8, y: (rect.height - mark.size.height) / 2,
                 width: mark.size.width, height: mark.size.height)
-            mark.draw(in: markRect, from: .zero, operation: .sourceOver, fraction: 1)
+            // A template image is never drawn as authored: the menu bar
+            // replaces its colour and keeps its alpha. Drawn raw, scene 06 is
+            // a black glyph on a dark bar, which no Mac shows. `labelColor` is
+            // the nearest public stand-in for the bar's own template ink.
+            (mark.isTemplate ? templateInked(mark) : mark).draw(
+                in: markRect, from: .zero, operation: .sourceOver, fraction: 1)
             if title.length > 0 {
                 let titleOrigin = NSPoint(
                     x: markRect.maxX + 4, y: (rect.height - title.size().height) / 2)
@@ -190,34 +207,45 @@ enum RenderMark {
             return true
         }
 
-        // Rasterised (`tiffRepresentation`, which is what actually invokes
-        // `draw`) INSIDE `performAsCurrentDrawingAppearance` where an
-        // appearance override applies, same as `MenuBarMarkTests.rasterise`.
-        // `NSImage(size:flipped:drawingHandler:)`'s handler is lazy — it does
-        // not run at construction, so building the image inside the block and
-        // rasterising it outside would resolve every dynamic colour
-        // (`NSColor.labelColor`, `Tok.nearNSColor`, `.windowBackgroundColor`)
-        // against whatever appearance is current by the time something
-        // outside this function first asks for pixels, not the one this scene
-        // asked for.
-        func rasterise() -> Data? {
-            NSImage(size: canvasSize, flipped: false, drawingHandler: draw).tiffRepresentation
+        // Rasterised INSIDE `performAsCurrentDrawingAppearance` where an
+        // appearance override applies, same as `MenuBarMarkTests.rasterise`:
+        // the dynamic colours (`NSColor.labelColor`, `Tok.nearNSColor`,
+        // `.windowBackgroundColor`) resolve against the appearance current
+        // when `draw` runs, so it has to run inside the block.
+        //
+        // At 2x, into an sRGB bitmap: every menu bar a Retina Mac shows is
+        // drawn at 2x, and a 1x render of an 18 pt glyph exaggerates every
+        // half-pixel blur the real bar never shows.
+        func rasterise() -> NSBitmapImageRep? {
+            let scale: CGFloat = 2
+            guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+                let context = CGContext(
+                    data: nil, width: Int(canvasSize.width * scale),
+                    height: Int(canvasSize.height * scale), bitsPerComponent: 8,
+                    bytesPerRow: 0, space: space,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return nil }
+            context.scaleBy(x: scale, y: scale)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+            let drew = draw(NSRect(origin: .zero, size: canvasSize))
+            NSGraphicsContext.restoreGraphicsState()
+            guard drew, let image = context.makeImage() else { return nil }
+            return NSBitmapImageRep(cgImage: image)
         }
-        let tiffData: Data?
-        if let appearanceName = scene.appearance, let appearance = NSAppearance(named: appearanceName)
-        {
-            var result: Data?
+        let bitmap: NSBitmapImageRep?
+        if let appearanceName = scene.appearance, let appearance = NSAppearance(named: appearanceName) {
+            var result: NSBitmapImageRep?
             appearance.performAsCurrentDrawingAppearance {
                 result = rasterise()
             }
-            tiffData = result
+            bitmap = result
         } else {
-            tiffData = rasterise()
+            bitmap = rasterise()
         }
 
         let name = "\(scene.name).png"
-        guard let tiff = tiffData,
-            let rep = NSBitmapImageRep(data: tiff),
+        guard let rep = bitmap,
             let png = rep.representation(using: .png, properties: [:])
         else {
             FileHandle.standardError.write(Data("render failed: \(name)\n".utf8))
@@ -464,21 +492,24 @@ enum RenderMark {
                 sessionId: "aaaaaaaa-0001", account: "alice@example.com",
                 firstSeenMs: msAgo(3600), lastSeenMs: msAgo(30),
                 tools: SessionTools(
-                    calls: 12, running: [
+                    calls: 12,
+                    running: [
                         ToolCall(tool: "Bash", commandHead: "cargo test", startedMs: msAgo(20))
                     ])),
             Session(
                 sessionId: "bbbbbbbb-0002", account: "bob@example.com",
                 firstSeenMs: msAgo(1800), lastSeenMs: msAgo(15),
                 tools: SessionTools(
-                    calls: 4, running: [
+                    calls: 4,
+                    running: [
                         ToolCall(tool: "Bash", commandHead: "swift build", startedMs: msAgo(10))
                     ])),
             Session(
                 sessionId: "cccccccc-0003", account: "bob@example.com",
                 firstSeenMs: msAgo(900), lastSeenMs: msAgo(5),
                 tools: SessionTools(
-                    calls: 2, running: [
+                    calls: 2,
+                    running: [
                         ToolCall(tool: "Read", commandHead: nil, startedMs: msAgo(3))
                     ])),
         ]
@@ -609,7 +640,8 @@ enum RenderMark {
             Session(
                 sessionId: id, account: account, firstSeenMs: msAgo(1800), lastSeenMs: msAgo(10),
                 tools: SessionTools(
-                    calls: 3, running: [
+                    calls: 3,
+                    running: [
                         ToolCall(tool: "Bash", commandHead: command, startedMs: msAgo(5))
                     ]))
         }
