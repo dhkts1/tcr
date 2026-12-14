@@ -11,7 +11,7 @@ import Foundation
 ///
 /// ## What it means
 ///
-/// The site's mark (`docs/site/mark.svg`): a radial quota chart. Eight rays round
+/// The site's mark (`docs/site/mark.svg`, in its own units): a radial quota chart. Eight rays round
 /// a hub, one per account, each as long as that account's quota left, in the
 /// panel's ready green, near amber and spent red, over dim full-length tracks.
 /// The white hub is the proxy. The tracks and the hub are what keep it from
@@ -43,33 +43,85 @@ enum AppIcon {
             srgbRed: CGFloat(r) / 255, green: CGFloat(g) / 255, blue: CGFloat(b) / 255, alpha: 1)
     }
 
+    /// The squircle's material, from the recommended mark's app icon
+    /// (`docs/design/mark-recommendation.html`, 4c): a top-lit vertical
+    /// gradient and a fine inner edge, rather than one flat fill.
+    private static let groundTop = srgb(0x1a, 0x1f, 0x25)
+    private static let groundBottom = srgb(0x07, 0x09, 0x0c)
+    private static let edge = NSColor(
+        srgbRed: CGFloat(0x3a) / 255, green: CGFloat(0x3f) / 255, blue: CGFloat(0x45) / 255,
+        alpha: 0.9)
+
+    /// One `mark.svg` unit in the 1024 design space. The site mark is drawn on
+    /// a 32-unit square, and that square is the icon's body here (824 wide),
+    /// so the mark keeps the site's proportions: rays from 4.4 to 12.5 units
+    /// out, 2.6 thick, round a hub of 2.3.
+    private static let unit: CGFloat = 824.0 / 32.0
+
     /// Draw the mark at `size` points, square.
     static func image(size: CGFloat) -> NSImage {
         NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
             let s = size / 1024.0  // design space is 1024, the largest icns slot
             let small = size <= 32
+            let u = unit * s
 
             // macOS icons do not fill their square: the grid leaves a margin so
-            // adjacent icons breathe. ~10% inset matches the system look.
+            // adjacent icons breathe, and the drop shadow lives in it.
             let ground = rect.insetBy(dx: 100 * s, dy: 100 * s)
-
-            // The site's near-black rather than pure black, which reads as a
-            // hole next to real macOS icons.
             let squircle = NSBezierPath(
                 roundedRect: ground, xRadius: 185 * s, yRadius: 185 * s)
-            srgb(0x09, 0x0c, 0x10).setFill()
-            squircle.fill()
 
-            // A hairline lip so the mark still has an edge on a dark wallpaper.
-            srgb(0x53, 0x59, 0x60).setStroke()
-            squircle.lineWidth = 6 * s
+            // A soft shadow under the body, as on every stock macOS icon. Not
+            // at 32 px and below, where it is a grey smudge round the edge.
+            if !small, let context = NSGraphicsContext.current?.cgContext {
+                context.saveGState()
+                context.setShadow(
+                    offset: CGSize(width: 0, height: -12 * s), blur: 28 * s,
+                    color: NSColor(white: 0, alpha: 0.45).cgColor)
+                groundBottom.setFill()
+                squircle.fill()
+                context.restoreGState()
+            }
+
+            // Lit from above: lighter at the top, the site's near-black at the
+            // foot. Pure black reads as a hole next to real macOS icons.
+            if let light = NSGradient(starting: groundTop, ending: groundBottom) {
+                light.draw(in: squircle, angle: -90)
+            } else {
+                FileHandle.standardError.write(Data("icon: no gradient, flat body\n".utf8))
+                groundBottom.setFill()
+                squircle.fill()
+            }
+
+            // A fine edge so the body still has a rim on a dark wallpaper.
+            // Stroked inside the body (clipped, twice the width), so it never
+            // grows the silhouette. Never under one pixel, or it vanishes at
+            // the small slots where a rim matters most.
+            NSGraphicsContext.saveGraphicsState()
+            squircle.addClip()
+            edge.setStroke()
+            squircle.lineWidth = 2 * max(6.6 * s, 1)
             squircle.stroke()
+            NSGraphicsContext.restoreGraphicsState()
 
+            // At 32 px and below the rays thicken and the hub grows a little,
+            // with the rays' inner ends pushed out to keep them off the hub.
             let centre = NSPoint(x: rect.midX, y: rect.midY)
-            let inner = (small ? 120 : 130) * s
-            let outer = (small ? 330 : 340) * s
-            let width = (small ? 78 : 62) * s
-            let hubRadius = (small ? 70 : 64) * s
+            var inner = (small ? 4.7 : 4.4) * u
+            var outer = (small ? 12.3 : 12.5) * u
+            var width = (small ? 3.3 : 2.6) * u
+            var hubRadius = (small ? 2.6 : 2.3) * u
+            if size <= 16 {
+                // Hinted to whole pixels. The centre of a 16 px canvas is a
+                // pixel corner, so a 2 px ray covers two columns exactly; the
+                // scaled 1.3 px ray split each across two at 60% and read as
+                // a dim grey-green smudge. The rays start clear of the hub,
+                // or the 2 px ends fuse with it into one blob.
+                inner = 2.6
+                outer = 5.0
+                width = 2
+                hubRadius = 1.3
+            }
 
             func ray(_ index: Int, length: CGFloat) -> NSBezierPath {
                 // 0 is 12 o'clock, counting clockwise; y grows upwards here.
