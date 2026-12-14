@@ -14,6 +14,13 @@ public struct DiskOwner: Equatable, Sendable {
     public var name: String
     public var hold: Hold
     public var path: String
+
+    public init(pid: Int32, name: String, hold: Hold, path: String) {
+        self.pid = pid
+        self.name = name
+        self.hold = hold
+        self.path = path
+    }
 }
 
 /// The processes of this user that hold something inside some folders: their
@@ -242,6 +249,8 @@ public struct DiskRemoveCheck: Equatable, Sendable {
     public var owners: [DiskOwner] = []
     public var refusals: [DiskRefusal] = []
 
+    public init(path: String) { self.path = path }
+
     /// Nothing refuses: removable by hand (ignored files are listed, not refused).
     public var removable: Bool { refusals.isEmpty }
     /// Removable with nobody looking: also no ignored files outside build output.
@@ -431,7 +440,7 @@ public final class DiskActions: @unchecked Sendable {
         {
             for oid in heads
             where git.run(check.path, ["merge-base", "--is-ancestor", "HEAD", oid]).status == 0 {
-                answer = "as merged pull request head \(oid.prefix(9))"
+                answer = "by pull request (head \(oid.prefix(9)))"
                 break
             }
         }

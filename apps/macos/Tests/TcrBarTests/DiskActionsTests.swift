@@ -93,7 +93,7 @@ final class DiskActionsTests: XCTestCase {
         XCTAssertEqual(actions(pulls: { _, _ in [] }).checkRemove(worktree).refusals, [.notMerged])
         let merged = actions(pulls: { _, branch in branch == "feat" ? [head] : nil }).checkRemove(worktree)
         XCTAssertEqual(merged.refusals, [])
-        XCTAssertEqual(merged.merged, "as merged pull request head \(head.prefix(9))")
+        XCTAssertEqual(merged.merged, "by pull request (head \(head.prefix(9)))")
     }
 
     /// Untracked files outside build output are dirty; build output and a
