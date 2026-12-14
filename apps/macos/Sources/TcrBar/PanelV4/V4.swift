@@ -63,6 +63,12 @@ enum V4 {
 
     static let summaryPaddingSide: CGFloat = 4
     static let summaryPaddingBottom: CGFloat = 10
+    /// Under the Accounts tab's spend line, which the strip's headline
+    /// follows: one block of lines, as the site's panel sets "$184 today ·
+    /// cache 96%" over "Claude · 5 of 7 ready". At the full 10 pt the spend
+    /// line floated on its own, 12 pt of empty row above the headline it
+    /// belongs with.
+    static let accountsSummaryPaddingBottom: CGFloat = 4
 
     // MARK: - Segmented control (`.seg` / `.tab` / `.badge`)
 
@@ -758,6 +764,28 @@ enum V4 {
     /// rgba(148,146,141,.3)}`: the whole segment washed, no fill.
     static let stripSpentAlpha: Double = 0.55
     static let stripOffAlpha: Double = 0.3
+    /// A live segment's outline, in its own tone: the empty part stays the
+    /// neutral bar track (``barTrack(_:)``) and the cell is ringed in amber,
+    /// green or red, so an account near its limit (94% used, 6% room) reads
+    /// as an amber cell that is nearly empty.
+    ///
+    /// Not a tinted track, which this replaced: amber washed over the dark
+    /// panel mixes to olive at any alpha (0.22, then 0.32, both judged on
+    /// scene 02 at full size), and the cell read as a dim khaki block beside
+    /// its green neighbours. The outline is drawn under the fill, so it rings
+    /// only the empty part and a full segment shows none of it.
+    static let stripRoomEdgeAlpha: Double = 0.75
+    static let stripRoomEdgeWidth: CGFloat = 1
+    /// The least fill a live segment with any room left draws: 3 pt of 14.
+    /// Exact to the pixel, 6% room is 0.8 pt, a line along the cell's foot
+    /// that reads as a stray border rather than a level. A segment with no
+    /// room at all still draws none.
+    static let stripMinFill: CGFloat = 3
+    /// A live segment's fill height for `room` (0 to 1).
+    static func stripFillHeight(room: Double) -> CGFloat {
+        guard room > 0 else { return 0 }
+        return max(stripMinFill, stripHeight * room)
+    }
     /// `.hseg.on{box-shadow:0 0 0 2px var(--ink)}`: a 2 pt ring OUTSIDE the
     /// segment, drawn as an overlay so pointing at one changes no size.
     static let stripRingWidth: CGFloat = 2

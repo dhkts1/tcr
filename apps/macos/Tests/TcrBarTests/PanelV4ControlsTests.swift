@@ -151,8 +151,21 @@ final class PanelV4ControlsTests: XCTestCase {
     /// lo…" while 35.5 pt of the row sat empty.
     func testTheFooterOffersItsFullLeadingRun() throws {
         let source = try panelSource("PanelV4/PanelFooter.swift")
-        XCTAssertTrue(source.contains(".help(leading)"))
-        XCTAssertTrue(source.contains(".accessibilityValue(leading)"))
+        // `leadingHelp` is the Accounts tab's build sha; every other tab
+        // passes none and gets its full sentence back.
+        XCTAssertTrue(source.contains(".help(leadingHelp ?? leading)"))
+        XCTAssertTrue(source.contains(".accessibilityValue(leadingHelp ?? leading)"))
+    }
+
+    /// The footer mockup's option B: "Check for updates" is a link beside the
+    /// version on the Accounts tab's footer line, in the palette's `info`
+    /// rather than the system accent, and runs the one `Updater` check.
+    func testTheFooterLineLinksTheUpdateCheckBesideTheVersion() throws {
+        let fleet = try panelSource("FleetView.swift")
+        XCTAssertTrue(fleet.contains("link: tab == .accounts ? updateCheckLink : nil"))
+        XCTAssertTrue(fleet.contains(") { updater.checkForUpdates() }"))
+        let footer = try panelSource("PanelV4/PanelFooter.swift")
+        XCTAssertTrue(footer.contains("Text(link.title).foregroundStyle(Tok.info)"))
     }
 
     // MARK: - Review #10: whitespace collapses before a character does
@@ -205,9 +218,7 @@ final class PanelV4ControlsTests: XCTestCase {
         let squashed = source.components(separatedBy: .whitespacesAndNewlines).joined()
         XCTAssertTrue(
             squashed.contains(
-                "if!server.state.isOurChild{Text(server.summary)"
-                    + ".font(V4.font(V4.footerSize)).foregroundStyle(Tok.mute)"
-                    + ".fixedSize(horizontal:false,vertical:true)}v4FooterAwakeQuit"),
+                "if!server.state.isOurChild,tab!=.accounts{serverSummaryText}v4FooterAwakeQuit"),
             "v4FooterAwakeQuit is no longer the last, unconditional row in v4Footer")
         XCTAssertTrue(
             source.contains(".accessibilityLabel(\"Keep this Mac awake\")"),
