@@ -64,7 +64,7 @@ impl SharedUpstream {
     /// Count one send on the shared client and claim its recycle when the budget
     /// is spent. Resetting the counter IS the claim, the same exclusivity rule as
     /// the per-account counter in [`Manager::enter_in_flight_at`].
-    pub(in crate::manager) fn count_serve(&mut self) -> bool {
+    pub(in crate::manager) const fn count_serve(&mut self) -> bool {
         self.serves_since_build = self.serves_since_build.saturating_add(1);
         if self.serves_since_build >= MAX_SERVES_PER_CONNECTION {
             self.serves_since_build = 0;
@@ -205,7 +205,7 @@ impl Manager {
     /// accounts instead of one. A connection-LEVEL death (GOAWAY with an error,
     /// a TCP reset, a keep-alive timeout) still fails every stream on it, which
     /// with this on means every account's, the trade a trial of this measures.
-    pub fn shared_upstream_pool(&self) -> bool {
+    pub const fn shared_upstream_pool(&self) -> bool {
         self.shared_upstream.is_some()
     }
 
