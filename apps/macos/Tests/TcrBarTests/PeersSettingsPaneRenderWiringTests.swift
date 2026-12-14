@@ -184,9 +184,12 @@ final class PeersSettingsPaneRenderWiringTests: XCTestCase {
                 + "writes it")
         let commit = try slice(
             pane, from: "    private func commitName() {", to: "    /// `confirmationDialog(")
+        // The argv lives in `PeerCommand` since #668, where the test target can
+        // build it; the view must run that verb and the verb must be the one.
         XCTAssertTrue(
-            commit.contains("controller.run([\"peer\", \"name\", trimmed])"),
+            commit.contains("controller.run(PeerCommand.name(trimmed))"),
             "committing the name runs something other than tcr peer name")
+        XCTAssertEqual(PeerCommand.name("studio-mac"), ["peer", "name", "studio-mac"])
         XCTAssertTrue(
             commit.contains("trimmed != displayName"),
             "an unchanged name is written again, a write per visit, for nothing")
