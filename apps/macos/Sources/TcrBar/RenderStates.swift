@@ -3814,7 +3814,7 @@ enum RenderStates {
     /// the line read "TcrBar" alone, narrower than any shipped build draws it.
     /// A release-shaped number, so the line and its link are reviewed at the
     /// width a user sees.
-    private static let fixtureAppVersion = "1.2.32"
+    private static let fixtureAppVersion = SettingsBuildFacts.fixtureVersion
 
     // MARK: - Fixtures
     //

@@ -306,6 +306,11 @@ enum RenderSettings {
     /// the claim (``windowSize(for:)``).
     private static let windowSize = NSSize(width: 660, height: 581)
 
+    /// The panes drawn to fit their window with no scroller. Peers scrolls by
+    /// design (``windowSize(for:sheet:)``), and Groups & Rotation runs to
+    /// twice the window (its editable rows, captured top and bottom).
+    private static let panesThatMustFit: Set<SettingsTab> = [.general, .menuBar, .updates]
+
     /// The window this pane is captured in.
     ///
     /// # Peers is captured in the window an operator actually has
@@ -409,6 +414,22 @@ enum RenderSettings {
         return found.max { $0.bounds.width < $1.bounds.width }
     }
 
+    /// Whether General's "Quit TcrBar…" is wholly on screen, or `nil` when the
+    /// pane never reported where it is (a failure of its own, never a pass).
+    ///
+    /// Read off ``SettingsQuitProbe``, the button's own frame in window
+    /// coordinates as SwiftUI laid it out, because the button is no `NSButton`
+    /// a view walk can find. On screen means inside the window's content: a
+    /// Quit row inside the scrolling form, below the fold, lies past the
+    /// window's bottom edge. A document height against a viewport cannot say
+    /// this; the clipped Quit in b5b552c9's renders was a question of where one
+    /// button sat, not of how tall the form was.
+    @MainActor
+    private static func quitIsVisible(in window: NSWindow) -> Bool? {
+        guard let root = window.contentView, let frame = SettingsQuitProbe.frame else { return nil }
+        return CGRect(origin: .zero, size: root.bounds.size).contains(frame)
+    }
+
     /// `fleet` is what the pinned poller reads, `config` what the pinned
     /// `tcr config show` reading holds, and `nameSuffix` follows the pane's
     /// name in the file's: `-mixed` for the mixed pass, empty otherwise.
@@ -451,6 +472,8 @@ enum RenderSettings {
         config: ConfigSettingsCommand.Reading, nameSuffix: String, scrollToBottom: Bool,
         into directory: URL
     ) -> Bool {
+        // Every capture reports its own Quit frame, never the last pane's.
+        SettingsQuitProbe.frame = nil
         let dependencies = SettingsDependencies(
             poller: StatusPoller(pinnedState: .loaded(fleet), lastPollAt: Date()),
             server: ServerController(),
@@ -473,7 +496,12 @@ enum RenderSettings {
             onWhatsNew: {},
             // A fixed answer, never this Mac's tcr: a command-line tcr that predates
             // Codex accounts. Read only over a fleet holding a Codex account.
-            pathTcr: { TcrTool.PathTcr(path: "/usr/local/bin/tcr", version: "0.2.44", predatesCodex: true) })
+            pathTcr: { TcrTool.PathTcr(path: "/usr/local/bin/tcr", version: "0.2.44", predatesCodex: true) },
+            // ``SettingsBuildFacts/renderFixture``, never the live reads: the bare
+            // binary has no bundle, so the live readers drew "TcrBar
+            // (development build)", and `TcrTool.resolve()` drew this Mac's own
+            // home folder in every Updates render.
+            buildFacts: .renderFixture)
 
         // A fresh navigation object per capture, not `.shared` — so setting
         // `selectedTab` here can never race or persist against a later call
@@ -517,6 +545,49 @@ enum RenderSettings {
         // frame before capture.
         for _ in 0..<5 {
             RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        }
+
+        // Every plain pane capture states whether its document fits the
+        // window it was captured in. General, Menu Bar and Updates are drawn
+        // to fit; one that overflows draws a scroller and clips its last row,
+        // which is how b5b552c9 cut "Quit TcrBar…" in half unnoticed: the PNG
+        // was the only witness.
+        // The PNG is still written when one overflows, so the failure comes
+        // with its picture; the run then exits 1.
+        var overflowed = false
+        if sheet == nil, !nameSuffix.hasPrefix("-settings-"), scrollTargetHeight(for: tab) == nil,
+            let contentView = window.contentView, let scroll = paneScrollView(in: contentView)
+        {
+            let documentHeight = scroll.documentView?.frame.height ?? 0
+            let viewportHeight = scroll.contentView.frame.height + scroll.contentView.bounds.origin.y
+            let over = documentHeight - viewportHeight
+            print(
+                "  \(tab.rawValue)\(nameSuffix)-\(appearance.rawValue): document "
+                    + "\(String(format: "%.1f", documentHeight)) pt, viewport \(Int(viewportHeight)) pt, "
+                    + (over > 0.5 ? "OVERFLOWS by \(String(format: "%.1f", over)) pt" : "fits"))
+            // The ordinary fleet only. A fleet holding a Codex account adds the
+            // Codex route row to General, and that pane overflowed before this
+            // check existed (its 6072d02a render already drew a scroller and a
+            // clipped Quit); it is printed above and
+            // left for a structural fix rather than gated red on every run.
+            if over > 0.5, nameSuffix.isEmpty, Self.panesThatMustFit.contains(tab) {
+                FileHandle.standardError.write(
+                    Data("\(tab.rawValue)\(nameSuffix)-\(appearance.rawValue) overflows its window\n".utf8))
+                overflowed = true
+            }
+        }
+        // General's Quit, on every fleet, Codex or not: the one control in
+        // the window that must never be scrolled to or cut in half.
+        if sheet == nil, tab == .general, !nameSuffix.hasPrefix("-settings-") {
+            let visible = quitIsVisible(in: window)
+            print(
+                "  \(tab.rawValue)\(nameSuffix)-\(appearance.rawValue): Quit TcrBar… "
+                    + (visible == true ? "visible" : visible == false ? "NOT visible" : "NOT FOUND"))
+            if visible != true {
+                FileHandle.standardError.write(
+                    Data("\(tab.rawValue)\(nameSuffix)-\(appearance.rawValue): Quit is not visible\n".utf8))
+                overflowed = true
+            }
         }
 
         // Then scroll, for the one pane that does not fit in any window this
@@ -650,7 +721,7 @@ enum RenderSettings {
         do {
             try png.write(to: url)
             print("  \(name)  \(cgImage.width)x\(cgImage.height)px")
-            return true
+            return !overflowed
         } catch {
             FileHandle.standardError.write(Data("write failed \(name): \(error)\n".utf8))
             return false
