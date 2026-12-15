@@ -118,6 +118,24 @@ public final class DiskScanner: @unchecked Sendable {
     /// The rows as last read from or written to the cache file.
     private var savedFile = DiskSizesFile()
     private var progress = DiskScanProgress()
+    /// Live events between drains, as row ids: the stream's queue inserts,
+    /// the drain takes them every ``drainInterval``. An event for a row
+    /// already waiting is a set insert that changes nothing.
+    private let pendingLock = NSLock()
+    private var pendingRows: Set<String> = []
+    private var pendingRescan: Set<String> = []
+    /// Changed folders the stream has named since this scanner was made
+    /// (the measurement harness reads it).
+    private var notedPaths = 0
+    var eventsNoted: Int {
+        pendingLock.lock()
+        defer { pendingLock.unlock() }
+        return notedPaths
+    }
+    private var drainTimer: DispatchSourceTimer?
+    /// This pass sizes only rows with no size yet (``tick(budget:unsizedOnly:)``).
+    private var unsizedOnly = false
+    public static let drainInterval: TimeInterval = 2
 
     public init(
         roots: DiskRoots, cache: DiskScanCache, size: @escaping Sizer = { DiskDirStats.size(of: $0) },
@@ -145,11 +163,22 @@ public final class DiskScanner: @unchecked Sendable {
         let token = bump()
         state.async { [self] in
             loadIfNeeded()
+            unsizedOnly = false
             publish()
             refresh()
+            // One stream per scanner: a second open replaces, never adds.
+            live?.stop()
             live = DiskLiveStream(roots: roots.roots.map(\.path)) { [weak self] batch in
-                self?.state.async { self?.apply(batch) }
+                self?.note(batch)
             }
+            drainTimer?.cancel()
+            let timer = DispatchSource.makeTimerSource(queue: state)
+            timer.schedule(
+                deadline: .now() + Self.drainInterval, repeating: Self.drainInterval,
+                leeway: .milliseconds(500))
+            timer.setEventHandler { [weak self] in self?.drain() }
+            timer.resume()
+            drainTimer = timer
             let started = Date()
             progress.live = live != nil
             progress.sizedThisPass = 0
@@ -171,6 +200,8 @@ public final class DiskScanner: @unchecked Sendable {
         state.async { [self] in
             live?.stop()
             live = nil
+            drainTimer?.cancel()
+            drainTimer = nil
             progress.live = false
             save(force: true)
         }
@@ -204,13 +235,15 @@ public final class DiskScanner: @unchecked Sendable {
 
     /// One pass with the tab hidden: re-check signals, size stale rows two at
     /// a time until `budget` runs out, save. Blocks the caller; run it at
-    /// background QoS.
+    /// background QoS. `unsizedOnly`: size only rows that have never had a
+    /// size (the first population), leaving stale ones for an opening.
     @discardableResult
-    public func tick(budget: TimeInterval) -> DiskScanProgress {
+    public func tick(budget: TimeInterval, unsizedOnly: Bool = false) -> DiskScanProgress {
         let token = bump()
         state.sync {
             loadIfNeeded()
             refresh()
+            self.unsizedOnly = unsizedOnly
         }
         let deadline = Date().addingTimeInterval(budget)
         let group = DispatchGroup()
@@ -225,6 +258,12 @@ public final class DiskScanner: @unchecked Sendable {
     /// Rows on screen, sized first.
     public func prioritize(_ paths: [String]) {
         state.async { [self] in visible = Set(paths) }
+    }
+
+    /// Every row has had a size once (a link stands for another row and has
+    /// none of its own): the first population is done.
+    public static func populated(_ rows: [DiskItem]) -> Bool {
+        rows.allSatisfy { $0.size != nil || $0.ref.linkTarget != nil }
     }
 
     public func items() -> [DiskItem] {
@@ -254,11 +293,44 @@ public final class DiskScanner: @unchecked Sendable {
         return DiskUsage.combined(parts)
     }
 
-    /// Applies changes as if the live stream had delivered them (tests).
+    /// The stream's side, on its own queue: each changed folder becomes the
+    /// id of the row it falls in (byte compares, no sort) and goes into a
+    /// set. Nothing here touches the rows, so no event waits on sizing and
+    /// no sizing waits on events.
+    func note(_ changes: DiskChanges) {
+        // Slices first: a batch names the same few rows many times over, and
+        // only each distinct row becomes a string.
+        var slices: Set<Substring> = []
+        for path in changes.paths {
+            if let hit = roots.rowSlice(for: path) { slices.insert(hit.row) }
+        }
+        let rows = slices.map(String.init)
+        pendingLock.lock()
+        pendingRows.formUnion(rows)
+        notedPaths += changes.paths.count
+        pendingRescan.formUnion(changes.rescanRoots)
+        pendingLock.unlock()
+    }
+
+    /// Takes what the stream noted since the last drain and marks those rows.
+    private func drain() {
+        pendingLock.lock()
+        let rows = pendingRows
+        let rescan = pendingRescan
+        pendingRows = []
+        pendingRescan = []
+        pendingLock.unlock()
+        guard !rows.isEmpty || !rescan.isEmpty else { return }
+        apply(rows: rows, rescanRoots: rescan)
+    }
+
+    /// Applies changes as if the live stream had delivered them, drained at
+    /// once (tests).
     func ingest(_ changes: DiskChanges) {
+        note(changes)
         state.sync {
             loadIfNeeded()
-            apply(changes)
+            drain()
         }
     }
 
@@ -331,34 +403,49 @@ public final class DiskScanner: @unchecked Sendable {
         publish()
     }
 
-    /// A live batch: the rows it names are stale and changed now.
-    private func apply(_ changes: DiskChanges) {
+    /// Drained live events: each row id the stream noted is stale and
+    /// changed now. An id no row stands for (a loose entry of a root) is its
+    /// root's "other" row; a row with nested repositories marks them too. A
+    /// root whose events cannot be trusted marks every row in it. One pass
+    /// over the rows, whatever the event count.
+    private func apply(rows changed: Set<String>, rescanRoots: Set<String>) {
         let now = Date()
-        // The root entries some other row stands for; a change under any
-        // other entry of a root is its "other" row's.
-        let owned = Set(
-            file.rows.filter { !roots.isRest($0.ref) }.flatMap(\.ref.paths).compactMap {
-                roots.rowPath(for: $0)?.row
-            })
+        var owner: [String: Int] = [:]
+        var rest: [String: Int] = [:]
+        var nestedUnder: [String: [Int]] = [:]
         for index in file.rows.indices {
             let ref = file.rows[index].ref
-            let paths = ref.paths
-            let root = roots.rowPath(for: ref.path)?.root.path
-            let rest = roots.isRest(ref)
-            let named =
-                root.map { changes.rescanRoots.contains($0) } == true
-                || changes.paths.contains { changed in
-                    guard rest else { return paths.contains { changed == $0 || changed.hasPrefix($0 + "/") } }
-                    guard let hit = roots.rowPath(for: changed), hit.root.path == ref.path else {
-                        return false
-                    }
-                    return hit.row == ref.path || !owned.contains(hit.row)
-                }
-            guard named, file.rows[index].ref.linkTarget == nil else { continue }
+            if roots.isRest(ref) {
+                rest[ref.path] = index
+                continue
+            }
+            for path in ref.paths { owner[path] = index }
+            if let parent = roots.rowPath(for: ref.path)?.row, parent != ref.path {
+                nestedUnder[parent, default: []].append(index)
+            }
+        }
+        var marked: Set<Int> = []
+        for id in changed {
+            if let index = owner[id] {
+                marked.insert(index)
+                marked.formUnion(nestedUnder[id] ?? [])
+            } else if let root = roots.rowPath(for: id)?.root.path, let index = rest[root] {
+                marked.insert(index)
+            }
+        }
+        if !rescanRoots.isEmpty {
+            for index in file.rows.indices
+            where roots.rowPath(for: file.rows[index].ref.path).map({ rescanRoots.contains($0.root.path) })
+                == true
+            {
+                marked.insert(index)
+            }
+        }
+        for index in marked where file.rows[index].ref.linkTarget == nil {
             file.rows[index].stale = true
             file.rows[index].changedAt = now
         }
-        publish()
+        if !marked.isEmpty { publish() }
     }
 
     /// The newest mtime among a row's signals: its folders (a group's first
@@ -398,9 +485,14 @@ public final class DiskScanner: @unchecked Sendable {
     private func claimNext(now: Date = Date()) -> DiskItem? {
         // "other" subtracts the sizes of its root's other rows, so it waits
         // until none of them is stale or being sized.
-        let pending = file.rows.filter { ($0.stale && $0.ref.linkTarget == nil) || claimed.contains($0.id) }
+        // (In a first population only rows with no size yet are waited on: a
+        // stale size is still one to subtract.)
+        let pending = file.rows.filter {
+            ($0.stale && $0.ref.linkTarget == nil && !(unsizedOnly && $0.size != nil))
+                || claimed.contains($0.id)
+        }
         let candidates = file.rows.filter { row in
-            row.stale && !claimed.contains(row.id)
+            row.stale && !claimed.contains(row.id) && !(unsizedOnly && row.size != nil)
                 && !(row.size != nil && row.changedAt.map { now.timeIntervalSince($0) < settle } == true)
                 && !(roots.isRest(row.ref)
                     && pending.contains { $0.id != row.id && $0.ref.path.hasPrefix(row.ref.path + "/") })

@@ -58,6 +58,21 @@ public final class DiskLiveStream {
     private var stream: FSEventStreamRef?
     private let queue = DispatchQueue(label: "tcr.disk.live", qos: .utility)
 
+    /// Streams running in this process: one while a Disk tab is looked at,
+    /// none otherwise.
+    public static var active: Int {
+        activeLock.lock()
+        defer { activeLock.unlock() }
+        return activeCount
+    }
+    private static let activeLock = NSLock()
+    nonisolated(unsafe) private static var activeCount = 0
+    private static func count(_ delta: Int) {
+        activeLock.lock()
+        activeCount += delta
+        activeLock.unlock()
+    }
+
     /// `onBatch` runs on a private utility queue.
     public init?(roots: [String], latency: TimeInterval = 2, onBatch: @escaping (DiskChanges) -> Void) {
         collector = Collector(roots: roots, onBatch: onBatch)
@@ -81,6 +96,7 @@ public final class DiskLiveStream {
         self.stream = stream
         FSEventStreamSetDispatchQueue(stream, queue)
         FSEventStreamStart(stream)
+        Self.count(+1)
     }
 
     /// Stops and releases the stream; no thread or stream is left behind.
@@ -91,6 +107,7 @@ public final class DiskLiveStream {
         FSEventStreamStop(stream)
         FSEventStreamInvalidate(stream)
         FSEventStreamRelease(stream)
+        Self.count(-1)
         self.stream = nil
         return true
     }

@@ -28,7 +28,9 @@ final class DiskController: ObservableObject {
     /// opening, so a change applies from the next one. `nil` in the harness.
     let settings: DiskSettings?
     /// The tab's scanner is open: the cleaning engine leaves the rows to it.
-    static private(set) var isOpen = false
+    /// (Whoever holds the scanner: a controller dropped with it open no
+    /// longer counts, since the reference is weak.)
+    static var isOpen: Bool { holder?.scanner != nil }
     /// The activity log is drawn over the tab.
     @Published var showingActivity = false
     /// The activity log, newest first, read when it is opened.
@@ -102,6 +104,9 @@ final class DiskController: ObservableObject {
 
     deinit {
         if let observer { NotificationCenter.default.removeObserver(observer) }
+        // A controller dropped with its scanner open (its panel rebuilt)
+        // takes its stream and workers with it.
+        scanner?.close()
     }
 
     func setSelected(_ selected: Bool) {
@@ -126,7 +131,11 @@ final class DiskController: ObservableObject {
             readWeekFreed()
             if let settings { roots = DiskRoots(roots: settings.roots) }
             let rules = settings?.rules ?? DiskCleaningRules()
-            Self.isOpen = true
+            // One scanner, and so one event stream, in the process: a panel
+            // built again (a notification asking for a tab) makes a second
+            // controller, and the older one'"'"'s scanner closes here.
+            if let other = Self.holder, other !== self { other.closeScanner() }
+            Self.holder = self
             let scanner = DiskScanner(
                 roots: roots, cache: .standard(home: NSHomeDirectory()), floor: Int64(rules.rowFloorGB * 1e9),
                 maxAge: Double(rules.maxAgeDays) * 86_400
@@ -136,11 +145,19 @@ final class DiskController: ObservableObject {
             }
             self.scanner = scanner
             scanner.open()
-        } else if !wanted, let scanner {
-            scanner.close()
-            Self.isOpen = false
-            self.scanner = nil
+        } else if !wanted, scanner != nil {
+            closeScanner()
         }
+    }
+
+    /// The process's one controller with a scanner open.
+    private static weak var holder: DiskController?
+
+    private func closeScanner() {
+        guard let scanner else { return }
+        scanner.close()
+        if Self.holder === self { Self.holder = nil }
+        self.scanner = nil
     }
 
     private func apply(_ items: [DiskItem], _ progress: DiskScanProgress) {

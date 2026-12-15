@@ -100,6 +100,66 @@ final class DiskScanMeasurementTests: XCTestCase {
         }
     }
 
+    /// The first population with the tab closed, the way the app runs it:
+    /// slices of `DiskFirstFill.slice` (20 s) of unsized-only sizing, no
+    /// event stream, until every row has a size. Runs only with
+    /// `TCR_DISK_FIRSTFILL=1`; resumable through `TCR_DISK_CACHE`, spending
+    /// at most `TCR_DISK_BUDGET` seconds (default 480) per run.
+    func testFirstPopulationOfTheRealRoots() throws {
+        let environment = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(environment["TCR_DISK_FIRSTFILL"] == "1", "set TCR_DISK_FIRSTFILL=1")
+        let budget = TimeInterval(environment["TCR_DISK_BUDGET"] ?? "") ?? 480
+        let cache = DiskScanCache(
+            url: URL(fileURLWithPath: environment["TCR_DISK_CACHE"] ?? "/tmp/disk-firstfill-sizes.json"))
+        let roots = DiskRoots.standard(home: NSHomeDirectory(), environment: environment)
+        let start = Date()
+        var slices = 0
+        var done = false
+        let run = Self.cost {
+            while !done, Date().timeIntervalSince(start) < budget {
+                let scanner = DiskScanner(roots: roots, cache: cache) { _, _ in }
+                scanner.tick(budget: 20, unsizedOnly: true)
+                slices += 1
+                done = DiskScanner.populated(scanner.items())
+            }
+        }
+        let items = DiskScanner(roots: roots, cache: cache) { _, _ in }.items()
+        print(
+            "DISK-MEASURE firstfill slices=\(slices) wall=\(run.wall)s cpu=\(run.cpu)s user=\(run.user)s"
+                + " sys=\(run.sys)s rows=\(items.count) sized=\(items.filter { $0.size != nil }.count)"
+                + " populated=\(done)")
+    }
+
+    /// The tab held open on the real roots after the first population: the
+    /// event stream, the 2 s drains and whatever the rows' settle lets
+    /// through, as this process's CPU over `TCR_DISK_OPEN_SECONDS` (300).
+    /// Runs only with `TCR_DISK_OPEN=1`, on a cache the first population
+    /// filled.
+    func testTheTabHeldOpenOnTheRealRoots() throws {
+        let environment = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(environment["TCR_DISK_OPEN"] == "1", "set TCR_DISK_OPEN=1")
+        let seconds = UInt32(environment["TCR_DISK_OPEN_SECONDS"] ?? "") ?? 300
+        let cache = DiskScanCache(
+            url: URL(fileURLWithPath: environment["TCR_DISK_CACHE"] ?? "/tmp/disk-firstfill-sizes.json"))
+        let roots = DiskRoots.standard(home: NSHomeDirectory(), environment: environment)
+        let scanner = DiskScanner(roots: roots, cache: cache) { _, _ in }
+        let before = DiskLiveStream.active
+        scanner.open()
+        // The opening's own pass: whatever went stale since the population.
+        let opening = Self.cost { sleep(20) }
+        let held = Self.cost { sleep(seconds) }
+        let streams = DiskLiveStream.active - before
+        scanner.close()
+        scanner.waitUntilStopped()
+        _ = scanner.items()
+        print(
+            "DISK-MEASURE open first20s_cpu=\(opening.cpu)s held_seconds=\(seconds) held_cpu=\(held.cpu)s"
+                + " core_share=\(String(format: "%.3f", held.cpu / Double(seconds) * 100))%"
+                + " events=\(scanner.eventsNoted) streams_while_open=\(streams)"
+                + " streams_after_close=\(DiskLiveStream.active - before)")
+        XCTAssertLessThan(held.cpu / Double(seconds), 0.01, "the open tab took over 1% of a core")
+    }
+
     /// CPU this process spends idle before the tab ever opens (the baseline),
     /// then after one open and close, each over `TCR_DISK_IDLE_SECONDS`.
     func testIdleCostWithTheTabClosed() throws {
