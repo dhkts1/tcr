@@ -115,6 +115,51 @@ final class DiskActionsTests: XCTestCase {
         XCTAssertTrue(list.contains(root + "/worktrees/other"), "another worktree's record was pruned")
     }
 
+    /// A copy (`cp -R`) points at the original's record; removing the copy
+    /// must not delete that record, or the original stops being a worktree.
+    func testACopyOfAWorktreeIsNeverRemovedAndTheOriginalKeepsItsRecord() throws {
+        let (main, worktree) = try makeWorktree()
+        try merge(main)
+        let copy = root + "/worktrees/feat-copy"
+        let cp = Process()
+        cp.executableURL = URL(fileURLWithPath: "/bin/cp")
+        cp.arguments = ["-R", worktree, copy]
+        try cp.run()
+        cp.waitUntilExit()
+        XCTAssertEqual(cp.terminationStatus, 0)
+        try write(worktree + "/feature.txt", "an edit in the original\n")
+        let act = actions()
+        let check = act.checkRemove(copy)
+        guard case .copyOfAnotherWorktree? = check.refusals.first else {
+            return XCTFail("a copy was removable: \(check.refusals)")
+        }
+        act.remove(copy, shown: check, automatic: false)
+        act.waitForDeletes()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: copy))
+        XCTAssertEqual(
+            Self.gitRun(worktree, ["status", "--porcelain"]).output.trimmingCharacters(
+                in: .whitespacesAndNewlines),
+            "M feature.txt", "the original lost its record or index")
+    }
+
+    /// A tombstone kept after its second look is content: it makes its
+    /// worktree dirty. Only one listed for deletion (ours, mid-delete) is not.
+    func testAKeptTombstoneInsideIsDirtyAndAListedOneIsNot() throws {
+        let (main, worktree) = try makeWorktree()
+        try merge(main)
+        let kept = worktree + "/" + DiskActions.tombstonePrefix + "target-0A1B2C3D"
+        try write(kept + "/debug/app", "binary")
+        let act = actions()
+        guard case .dirty(let paths)? = act.checkRemove(worktree).refusals.first else {
+            return XCTFail("a kept tombstone was invisible")
+        }
+        XCTAssertEqual(paths, [DiskActions.tombstonePrefix + "target-0A1B2C3D/"])
+        try FileManager.default.createDirectory(atPath: root + "/state", withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: [["path": kept, "pid": Int(getpid())]]).write(
+            to: URL(fileURLWithPath: root + "/state/disk-tombstones.json"))
+        XCTAssertEqual(act.checkRemove(worktree).refusals, [])
+    }
+
     /// This repository squash-merges: the branch's commits are on no default
     /// branch, so a merged pull request whose head contains HEAD is merged.
     func testASquashMergedBranchIsMergedByItsPullRequestHead() throws {
@@ -348,6 +393,44 @@ final class DiskActionsTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: worktree))
     }
 
+    /// `sudo cargo build` in a terminal runs as root under this user's
+    /// shell: it cannot be read, so it refuses. `login`, between every
+    /// terminal and its shell, does not.
+    func testAnotherUsersProcessStartedFromThisSessionRefuses() throws {
+        // pid 1 is alive and runs as root; the table says this process started it.
+        let table = {
+            [
+                DiskProcessEntry(pid: 1, parent: getpid(), uid: 0, name: "cargo"),
+                DiskProcessEntry(pid: getpid(), parent: 1, uid: getuid(), name: "xctest"),
+            ]
+        }
+        XCTAssertThrowsError(
+            try DiskProcesses.owners(
+                inside: [root], arguments: false, table: table, program: { _ in "/opt/homebrew/bin/cargo" }))
+        XCTAssertEqual(
+            try DiskProcesses.owners(
+                inside: [root], arguments: false, table: table, program: { _ in "/usr/bin/login" }), [])
+        // A daemon of another user that no process of this user started.
+        let daemon = { [DiskProcessEntry(pid: 1, parent: 0, uid: 0, name: "launchd")] }
+        XCTAssertEqual(
+            try DiskProcesses.owners(
+                inside: [root], arguments: false, table: daemon, program: { _ in "/sbin/launchd" }), [])
+        // The live table carries other users' processes (libproc's
+        // PROC_PIDTBSDINFO answers EPERM for them).
+        XCTAssertTrue(try DiskProcesses.processTable().contains { $0.pid == 1 && $0.uid == 0 })
+    }
+
+    /// EPERM is skipped only in a system program.
+    func testAnUnreadableDescriptorIsSkippedOnlyWhereItNamesNoFileOfOurs() {
+        XCTAssertTrue(DiskProcesses.skippable(ENOENT, program: "/opt/homebrew/bin/codex"))
+        XCTAssertTrue(DiskProcesses.skippable(EBADF, program: nil))
+        XCTAssertTrue(DiskProcesses.skippable(EPERM, program: "/System/Library/Frameworks/QuickLook"))
+        XCTAssertTrue(DiskProcesses.skippable(EPERM, program: "/usr/libexec/UserEventAgent"))
+        XCTAssertFalse(DiskProcesses.skippable(EPERM, program: "/opt/homebrew/bin/cargo"))
+        XCTAssertFalse(DiskProcesses.skippable(EPERM, program: nil))
+        XCTAssertFalse(DiskProcesses.skippable(EACCES, program: "/usr/bin/git"))
+    }
+
     /// The live read sees this Mac whole: if any process could not be read,
     /// every action would refuse, so this is the gate that the tab can act.
     func testTheLiveProcessReadSucceedsOnThisMac() throws {
@@ -438,6 +521,26 @@ final class DiskActionsTests: XCTestCase {
                 shell: getpwuid(getuid()).map { String(cString: $0.pointee.pw_shell) }),
             "the login shell did not answer")
         XCTAssertFalse(Set(real).isSubset(of: ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]), "\(real)")
+    }
+
+    /// A login shell that did not answer leaves PATH unknown: Clean refuses,
+    /// and the failure is not kept, so the next Clean asks again.
+    func testAnUnknownPathRefusesCleanAndIsAskedAgain() throws {
+        let target = root + "/repo/target"
+        try write(target + "/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n")
+        let shell = root + "/flaky-shell"
+        let answered = root + "/answered-once"
+        try write(
+            shell,
+            "#!/bin/sh\nif [ ! -e \(answered) ]; then : > \(answered); exit 1; fi\nPATH=/usr/bin\nexport PATH\neval \"$4\"\n"
+        )
+        XCTAssertEqual(chmod(shell, 0o755), 0)
+        let act = DiskActions(
+            home: root + "/home", git: DiskGit(run: Self.gitRun), mergedPulls: { _, _ in nil },
+            owners: { _, _ in [] }, pathDirectories: nil, loginShell: shell, targetRoots: [],
+            log: DiskActivityLog(url: URL(fileURLWithPath: root + "/state/activity.jsonl")))
+        XCTAssertEqual(act.checkClean(target), [.pathUnknown])
+        XCTAssertEqual(act.checkClean(target), [], "a failed probe was kept")
     }
 
     func testCleanRefusesWhatIsNotBuildOutputOrAHomeLevelFolder() throws {
@@ -564,11 +667,38 @@ final class DiskActionsTests: XCTestCase {
         try JSONSerialization.data(withJSONObject: list).write(
             to: URL(fileURLWithPath: root + "/state/disk-tombstones.json"))
         let act = actions()
-        try act.finishTombstones()
+        XCTAssertEqual(try act.finishTombstones(roots: [root + "/worktrees"]), [])
         act.waitForDeletes()
         XCTAssertFalse(FileManager.default.fileExists(atPath: orphan))
         XCTAssertTrue(FileManager.default.fileExists(atPath: busy), "another live TcrBar's delete was taken")
         XCTAssertTrue(FileManager.default.fileExists(atPath: unlisted), "an unlisted folder was deleted")
+    }
+
+    /// The list is a file anyone can write: an entry is deleted only with a
+    /// tombstone's name, inside a watched folder, as a real directory.
+    func testTheSweepDeletesOnlyEntriesThatAreOursByEverySign() throws {
+        let worktrees = root + "/worktrees"
+        let good = worktrees + "/" + DiskActions.tombstonePrefix + "a-0A1B2C3D"
+        let named = worktrees + "/precious"
+        let outside = root + "/elsewhere/" + DiskActions.tombstonePrefix + "b-0A1B2C3D"
+        let link = worktrees + "/" + DiskActions.tombstonePrefix + "c-0A1B2C3D"
+        let target = root + "/kept-by-link"
+        for folder in [good, named, outside, target] { try write(folder + "/x", "x") }
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: target)
+        let list = [good, named, outside, link].map { ["path": $0, "pid": 2_000_000_000] as [String: Any] }
+        try FileManager.default.createDirectory(atPath: root + "/state", withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: list).write(
+            to: URL(fileURLWithPath: root + "/state/disk-tombstones.json"))
+        let act = actions()
+        let refused = try act.finishTombstones(roots: [worktrees])
+        act.waitForDeletes()
+        XCTAssertEqual(refused.count, 3, "\(refused)")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: good))
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: named + "/x"), "a folder without a tombstone's name")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outside + "/x"), "a tombstone outside the roots")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target + "/x"), "a link's target")
+        XCTAssertEqual(try act.finishTombstones(roots: [worktrees]), [], "a refused entry stayed listed")
     }
 
     // MARK: Helpers

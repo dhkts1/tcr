@@ -25,16 +25,37 @@ public struct DiskOwner: Equatable, Sendable {
     }
 }
 
+/// One row of the process table: what `sysctl(KERN_PROC_ALL)` gives for
+/// every process, another user's included (libproc's `PROC_PIDTBSDINFO`
+/// answers `EPERM` for those).
+public struct DiskProcessEntry: Equatable, Sendable {
+    public var pid: pid_t
+    public var parent: pid_t
+    public var uid: uid_t
+    public var name: String
+    public var zombie: Bool
+
+    public init(pid: pid_t, parent: pid_t, uid: uid_t, name: String, zombie: Bool = false) {
+        self.pid = pid
+        self.parent = parent
+        self.uid = uid
+        self.name = name
+        self.zombie = zombie
+    }
+}
+
 /// The processes that hold something inside some folders: their working
 /// directory, their executable, an open file, a mapped file, a unix socket
 /// bound or connected inside, and (when asked) a path in their arguments.
 ///
 /// A read that sees nothing cannot tell "no owner" from "could not look", so
 /// every read that fails for a process still alive is ``Blind`` and every
-/// caller refuses (Gil, 2026-12-15): the process list, a working directory,
-/// the executable, the file list, one file, the memory map, the arguments,
-/// and a process of another user started from this user's session (`sudo`),
-/// whose files this user cannot read.
+/// caller refuses (Gil, 2026-12-15): the process table, a working directory,
+/// the executable, the file list, one file (but see ``skippable(_:program:)``),
+/// the memory map and the arguments. A process of another user is not read
+/// (this user cannot); one whose parents reach a process of this user, such
+/// as `sudo cargo build` started from a terminal, is blindness too, except
+/// `/usr/bin/login`, which sits between every terminal and its shell.
 public enum DiskProcesses {
     public struct Blind: Error, Equatable, CustomStringConvertible {
         public let reason: String
@@ -46,49 +67,88 @@ public enum DiskProcesses {
     public static let live: Reader = { folders, arguments in try owners(inside: folders, arguments: arguments)
     }
 
-    public static func owners(inside folders: [String], arguments: Bool) throws -> [DiskOwner] {
+    /// The programs that run as another user between this user's processes
+    /// and hold nothing of theirs.
+    static let sessionPrograms: Set<String> = ["/usr/bin/login"]
+
+    public static func owners(
+        inside folders: [String], arguments: Bool,
+        table: () throws -> [DiskProcessEntry] = { try processTable() },
+        program: (pid_t) -> String? = { programPath($0) }
+    ) throws -> [DiskOwner] {
         let forms = spellings(of: folders)
         func inside(_ path: String) -> Bool {
             forms.contains { path == $0 || path.hasPrefix($0 + "/") }
         }
-        let pids = try listPids()
-        let infoSize = Int32(MemoryLayout<proc_bsdinfo>.size)
-        var infos: [pid_t: proc_bsdinfo] = [:]
-        for pid in pids where pid > 0 {
-            var info = proc_bsdinfo()
-            if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, infoSize) == infoSize { infos[pid] = info }
-        }
+        let rows = try table()
+        let byPid = Dictionary(rows.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
         let uid = getuid()
         let me = getpid()
-        /// Started from this user's session: an ancestor runs as this user.
-        func fromSession(_ info: proc_bsdinfo) -> Bool {
-            var parent = pid_t(info.pbi_ppid)
+        /// Started from this user's session: a parent runs as this user.
+        func fromSession(_ row: DiskProcessEntry) -> Bool {
+            var parent = row.parent
             for _ in 0..<64 where parent > 1 {
-                guard let up = infos[parent] else { return false }
-                if up.pbi_uid == uid { return true }
-                parent = pid_t(up.pbi_ppid)
+                guard let up = byPid[parent] else { return false }
+                if up.uid == uid { return true }
+                parent = up.parent
             }
             return false
         }
         var out: [DiskOwner] = []
-        for (pid, info) in infos where pid != me {
-            let name = withUnsafeBytes(of: info.pbi_comm) { cString($0) }
-            if info.pbi_uid != uid {
-                // A daemon of another user cannot hold this user's work; one
-                // this user started with sudo can, and cannot be read.
-                if fromSession(info), !gone(pid) {
-                    throw Blind(reason: "pid \(pid) (\(name)) runs as another user from this session")
-                }
-                continue
+        for row in rows where row.pid > 0 && row.pid != me && !row.zombie {
+            if row.uid != uid {
+                guard fromSession(row), !sessionPrograms.contains(program(row.pid) ?? "") else { continue }
+                // Alive (kill answers EPERM for another user's live process).
+                guard kill(row.pid, 0) == 0 || errno == EPERM else { continue }
+                throw Blind(
+                    reason:
+                        "pid \(row.pid) (\(row.name)) runs as another user from this session and cannot be read"
+                )
             }
             do {
-                try read(pid, name: name, arguments: arguments, inside: inside, forms: forms, into: &out)
+                try read(
+                    row.pid, name: row.name, arguments: arguments, inside: inside, forms: forms, into: &out)
             } catch let blind as Blind {
-                if gone(pid) { continue }
+                if gone(row.pid) { continue }
                 throw blind
             }
         }
         return out
+    }
+
+    /// Every process, from `sysctl(KERN_PROC_ALL)`, read again larger while
+    /// the table grows between the size call and the read.
+    public static func processTable() throws -> [DiskProcessEntry] {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
+        for _ in 0..<4 {
+            var size = 0
+            guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0 else { break }
+            size += 64 * MemoryLayout<kinfo_proc>.stride
+            var rows = [kinfo_proc](repeating: kinfo_proc(), count: size / MemoryLayout<kinfo_proc>.stride)
+            let status = rows.withUnsafeMutableBytes { buffer -> Int32 in
+                var length = buffer.count
+                let result = sysctl(&mib, u_int(mib.count), buffer.baseAddress, &length, nil, 0)
+                size = length
+                return result
+            }
+            if status != 0 {
+                if errno == ENOMEM { continue }
+                break
+            }
+            return rows.prefix(size / MemoryLayout<kinfo_proc>.stride).map { row in
+                DiskProcessEntry(
+                    pid: row.kp_proc.p_pid, parent: row.kp_eproc.e_ppid, uid: row.kp_eproc.e_ucred.cr_uid,
+                    name: withUnsafeBytes(of: row.kp_proc.p_comm) { cString($0) },
+                    zombie: row.kp_proc.p_stat == CChar(SZOMB))
+            }
+        }
+        throw Blind(reason: "the process table could not be read whole")
+    }
+
+    /// The program a process runs, which libproc answers for any user's.
+    public static func programPath(_ pid: pid_t) -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        return proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : nil
     }
 
     /// Every spelling a path to `folders` can take: `/var`, `/tmp` and `/etc`
@@ -106,23 +166,6 @@ public enum DiskProcesses {
             }
         }
         return out
-    }
-
-    /// The process list, whole: a list that filled its buffer may have been
-    /// cut, so it is read again larger.
-    static func listPids() throws -> [pid_t] {
-        var capacity = Int(proc_listallpids(nil, 0)) + 256
-        for _ in 0..<4 {
-            guard capacity > 256 else { break }
-            var pids = [pid_t](repeating: 0, count: capacity)
-            let written = pids.withUnsafeMutableBufferPointer {
-                proc_listallpids($0.baseAddress, Int32($0.count * MemoryLayout<pid_t>.size))
-            }
-            guard written > 0 else { break }
-            if Int(written) < capacity { return Array(pids.prefix(Int(written))) }
-            capacity *= 2
-        }
-        throw Blind(reason: "the process list could not be read whole")
     }
 
     /// Gone, a zombie, or exiting: it holds nothing for long.
@@ -157,7 +200,9 @@ public enum DiskProcesses {
         } else {
             throw Blind(reason: "the program of pid \(pid) (\(name)) could not be read")
         }
-        try files(pid, name: name) { kind, path in hold(kind, path) }
+        try files(pid, name: name, program: executableKnown ? String(cString: exe) : nil) { kind, path in
+            hold(kind, path)
+        }
         try regions(pid, name: name) { path in hold(.mapped, path) }
         if arguments || !executableKnown {
             guard let argv = ProcessTable.arguments(pid: pid) else {
@@ -188,16 +233,27 @@ public enum DiskProcesses {
         String(decoding: raw.prefix { $0 != 0 }, as: UTF8.self)
     }
 
+    /// A descriptor read that failed and names no file of ours, so it is
+    /// skipped rather than refusing every action (56 such on this Mac,
+    /// 2026-12-15). `ENOENT`: the file has no name left (deleted, or a revoked
+    /// tty: lsof shows "(revoked)"). `EBADF`: closed between the list and its
+    /// read. `EPERM`, only in a system program (under /System, /usr/libexec,
+    /// /usr/sbin or /usr/bin): a path in a protected data vault
+    /// (`.../0/com.apple.lockoutagent`), or a sandboxed Apple agent
+    /// (QuickLook, ScreenTimeAgent), which at most reads a file. `EPERM` in any
+    /// other program is blindness.
+    static func skippable(_ error: Int32, program: String?) -> Bool {
+        if error == ENOENT || error == EBADF { return true }
+        guard error == EPERM, let program else { return false }
+        return ["/System/", "/usr/libexec/", "/usr/sbin/", "/usr/bin/"].contains { program.hasPrefix($0) }
+    }
+
     /// Each open file's path, and each unix socket's bound and peer paths.
-    /// Three failures are skipped, or every action would refuse (56 such
-    /// descriptors on this Mac, 2026-12-15): `ENOENT`, a file with no name
-    /// left (deleted, or a revoked tty: lsof shows "(revoked)"), so in no
-    /// folder; `EBADF`, closed between the list and its read; and `EPERM`,
-    /// a path in a protected data vault (`.../0/com.apple.lockoutagent`) or
-    /// any descriptor of some sandboxed Apple agents (QuickLook,
-    /// ScreenTimeAgent), which at most read a file. Any other failure is
-    /// blindness.
-    static func files(_ pid: pid_t, name: String, _ found: (DiskOwner.Hold, String) -> Void) throws {
+    /// A descriptor whose read fails is blindness unless
+    /// ``skippable(_:program:)`` says it names no file of ours.
+    static func files(
+        _ pid: pid_t, name: String, program: String?, _ found: (DiskOwner.Hold, String) -> Void
+    ) throws {
         let bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
         guard bytes > 0 else {
             throw Blind(reason: "the open files of pid \(pid) (\(name)) could not be listed")
@@ -216,7 +272,7 @@ public enum DiskProcesses {
                 var info = vnode_fdinfowithpath()
                 let size = Int32(MemoryLayout<vnode_fdinfowithpath>.size)
                 guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, size) == size else {
-                    if [EBADF, EPERM, ENOENT].contains(errno) { continue }
+                    if skippable(errno, program: program) { continue }
                     throw Blind(
                         reason:
                             "open file \(fd.proc_fd) of pid \(pid) (\(name)) could not be read (\(String(cString: strerror(errno))))"
@@ -227,7 +283,7 @@ public enum DiskProcesses {
                 var info = socket_fdinfo()
                 let size = Int32(MemoryLayout<socket_fdinfo>.size)
                 guard proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &info, size) == size else {
-                    if [EBADF, EPERM, ENOENT].contains(errno) { continue }
+                    if skippable(errno, program: program) { continue }
                     throw Blind(reason: "socket \(fd.proc_fd) of pid \(pid) (\(name)) could not be read")
                 }
                 guard info.psi.soi_family == AF_UNIX, info.psi.soi_kind == Int32(SOCKINFO_UN) else {
@@ -388,6 +444,9 @@ public enum DiskRefusal: Equatable, Sendable, CustomStringConvertible {
     case notALeftover
     case tooRecent(TimeInterval)
     case moveFailed(String)
+    case pathUnknown
+    case copyOfAnotherWorktree(String)
+    case badTombstone(String)
 
     public var description: String {
         switch self {
@@ -416,6 +475,12 @@ public enum DiskRefusal: Equatable, Sendable, CustomStringConvertible {
         case .notALeftover: return "Not a known leftover in a leftovers folder."
         case .tooRecent(let age): return "Touched \(Self.hours(age)) ago, under the age to delete."
         case .moveFailed(let reason): return "Could not move it aside: \(reason)"
+        case .pathUnknown:
+            return
+                "Your login shell did not say its PATH, so a program run by name from inside cannot be ruled out."
+        case .copyOfAnotherWorktree(let other):
+            return "This folder is a copy of another worktree (\(other)); git's record belongs to that one."
+        case .badTombstone(let why): return "A listed tombstone was not deleted: \(why)."
         }
     }
 
@@ -445,6 +510,8 @@ public struct DiskRemoveCheck: Equatable, Sendable {
     public var mainRepository: String?
     /// This worktree's own administrative folder, `<common>/worktrees/<id>`.
     public var gitDirectory: String?
+    /// What that folder's `gitdir` file says: the `.git` of the worktree it belongs to.
+    public var record: String?
     public var branch: String?
     public var head: String?
     /// How it is merged: "into origin/main" or "by pull request (head <sha>)".
@@ -570,6 +637,12 @@ struct DiskTombstones: Sendable {
         try update { $0.removeAll { $0.path == path } }
     }
 
+    /// Every listed tombstone's path: ours, mid-delete.
+    func listed() throws -> Set<String> {
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        return Set(try JSONDecoder().decode([Entry].self, from: Data(contentsOf: url)).map(\.path))
+    }
+
     /// The listed tombstones no live process is deleting, claimed by this one.
     func claimOrphans() throws -> [String] {
         var claimed: [String] = []
@@ -619,6 +692,7 @@ public final class DiskActions: @unchecked Sendable {
     private let mergedPulls: DiskMergedPulls
     private let owners: DiskProcesses.Reader
     private let pathOverride: [String]?
+    private let loginShell: String?
     /// Read once, on first use and off the main thread: see ``userPath(home:)``.
     private var pathRead: [String]?
     private let targetRoots: [String]
@@ -641,7 +715,9 @@ public final class DiskActions: @unchecked Sendable {
     public init(
         home: String, git: DiskGit = .live, mergedPulls: @escaping DiskMergedPulls = DiskGitHub.live,
         owners: @escaping DiskProcesses.Reader = DiskProcesses.live,
-        pathDirectories: [String]? = nil, targetRoots: [String]? = nil, removeQuietAge: TimeInterval = 86_400,
+        pathDirectories: [String]? = nil,
+        loginShell: String? = getpwuid(getuid()).map { String(cString: $0.pointee.pw_shell) },
+        targetRoots: [String]? = nil, removeQuietAge: TimeInterval = 86_400,
         log: DiskActivityLog? = nil, now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.home = DiskRoots.canonical(home) ?? home
@@ -650,6 +726,7 @@ public final class DiskActions: @unchecked Sendable {
         self.mergedPulls = mergedPulls
         self.owners = owners
         pathOverride = pathDirectories
+        self.loginShell = loginShell
         self.targetRoots = (targetRoots ?? [ProcessInfo.processInfo.environment["CARGO_TARGET_DIR"] ?? ""])
             .filter { !$0.isEmpty }.compactMap { DiskRoots.canonical($0) }
         self.removeQuietAge = removeQuietAge
@@ -660,19 +737,22 @@ public final class DiskActions: @unchecked Sendable {
         self.now = now
     }
 
-    /// Where a program a person runs by name lives. An app's own PATH is
-    /// `/usr/bin:/bin:/usr/sbin:/sbin`, and macOS gives no other process's
-    /// environment to read (`KERN_PROCARGS2` stops after argv), so the user's
-    /// login shell is asked once, the way editors resolve a shell's PATH,
-    /// plus this process's PATH and the folders tools install into.
-    func pathDirectories() -> [String] {
+    /// Where a program a person runs by name lives, or `nil` when that is not
+    /// known. An app's own PATH is `/usr/bin:/bin:/usr/sbin:/sbin`, and macOS
+    /// gives no other process's environment to read (`KERN_PROCARGS2` stops
+    /// after argv), so the user's login shell is asked, the way editors
+    /// resolve a shell's PATH, plus this process's PATH and the folders tools
+    /// install into. An answer is kept; a failed probe is not (the next Clean
+    /// asks again), and the probe runs outside the lock.
+    func pathDirectories() -> [String]? {
         if let pathOverride { return pathOverride }
         lock.lock()
-        defer { lock.unlock() }
-        if let pathRead { return pathRead }
+        let known = pathRead
+        lock.unlock()
+        if let known { return known }
+        guard let shellPath = Self.loginShellPath(shell: loginShell) else { return nil }
         var out = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
-        out +=
-            Self.loginShellPath(shell: getpwuid(getuid()).map { String(cString: $0.pointee.pw_shell) }) ?? []
+        out += shellPath
         out += [
             home + "/.local/bin", home + "/bin", home + "/.cargo/bin", home + "/.bun/bin",
             "/opt/homebrew/bin",
@@ -680,7 +760,9 @@ public final class DiskActions: @unchecked Sendable {
         ]
         var seen = Set<String>()
         let unique = out.filter { !$0.isEmpty && seen.insert($0).inserted }
+        lock.lock()
         pathRead = unique
+        lock.unlock()
         return unique
     }
 
@@ -750,7 +832,9 @@ public final class DiskActions: @unchecked Sendable {
     /// Git's view of a linked worktree at `directory` (the worktree, or its
     /// tombstone): its administrative folder, lock, HEAD, branch, status,
     /// hidden changes and when git last wrote. False when it is not one.
-    func readGit(_ check: inout DiskRemoveCheck, in directory: String) -> Bool {
+    /// `ownRecord`: the record must point back at `directory` (false on the
+    /// tombstone, which the caller compares with the first read instead).
+    func readGit(_ check: inout DiskRemoveCheck, in directory: String, ownRecord: Bool = true) -> Bool {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: directory + "/.git", isDirectory: &isDirectory),
             !isDirectory.boolValue
@@ -774,6 +858,19 @@ public final class DiskActions: @unchecked Sendable {
             check.refusals.append(.notALinkedWorktree)
             return false
         }
+        // A copy of a worktree (`cp -R`) points at the original's record:
+        // deleting that record would turn the original, edits and all, into
+        // a folder git no longer knows. The record names its own worktree.
+        check.record = Self.recordBacklink(gitDir)
+        if ownRecord {
+            guard let record = check.record,
+                (DiskRoots.canonical(record) ?? record) == DiskRoots.canonical(directory + "/.git")
+            else {
+                let other = check.record.map { ($0 as NSString).deletingLastPathComponent } ?? gitDir
+                check.refusals.append(.copyOfAnotherWorktree(other))
+                return false
+            }
+        }
         check.gitDirectory = gitDir
         check.mainRepository =
             (common as NSString).lastPathComponent == ".git"
@@ -795,6 +892,12 @@ public final class DiskActions: @unchecked Sendable {
         }.max()
         check.quietFor = written.map { now().timeIntervalSince($0) }
         return true
+    }
+
+    /// The `gitdir` file of a worktree's administrative folder.
+    static func recordBacklink(_ gitDir: String) -> String? {
+        (try? String(contentsOfFile: gitDir + "/gitdir", encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// HEAD reachable from the default branch, or the head commit of a merged
@@ -856,12 +959,22 @@ public final class DiskActions: @unchecked Sendable {
         }
         var fields = status.output.split(separator: "\0", omittingEmptySubsequences: true).map(String.init)[
             ...]
+        // Only a tombstone listed for deletion (ours, mid-delete) is build
+        // output; one kept after its second look is content like any other.
+        let listed: Set<String>
+        do {
+            listed = try tombstones.listed()
+        } catch {
+            check.refusals.append(
+                .badTombstone("the list of deletes in progress could not be read: \(error)"))
+            listed = []
+        }
         while let field = fields.popFirst() {
             guard field.count > 3 else { continue }
             let code = field.prefix(2)
             let relative = String(field.dropFirst(3))
             if code.first == "R" || code.first == "C" { _ = fields.popFirst() }
-            let buildOutput = Self.isBuildOutput(directory, relative)
+            let buildOutput = Self.isBuildOutput(directory, relative, listed: listed)
             switch code {
             case "??": if !buildOutput { check.dirty.append(relative) }
             case "!!": if !buildOutput { check.ignored.append(relative) }
@@ -891,11 +1004,11 @@ public final class DiskActions: @unchecked Sendable {
     }
 
     /// A path inside a folder the build-output table names (with its marker),
-    /// or a tombstone this class left.
-    static func isBuildOutput(_ root: String, _ relative: String) -> Bool {
+    /// or inside a tombstone in `listed`.
+    static func isBuildOutput(_ root: String, _ relative: String, listed: Set<String>) -> Bool {
         var prefix = root
         for component in relative.split(separator: "/") {
-            if component.hasPrefix(tombstonePrefix) { return true }
+            if component.hasPrefix(tombstonePrefix), listed.contains(prefix + "/" + component) { return true }
             prefix += "/" + component
             let fd = open(prefix, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             guard fd >= 0 else { return false }
@@ -932,7 +1045,10 @@ public final class DiskActions: @unchecked Sendable {
             return check
         }
         var after = DiskRemoveCheck(path: tomb)
-        if readGit(&after, in: tomb) {
+        if readGit(&after, in: tomb, ownRecord: false) {
+            if after.gitDirectory != check.gitDirectory || after.record != check.record {
+                after.refusals.append(.changedSinceShown("git's record of it changed"))
+            }
             if after.head != check.head { after.refusals.append(.changedSinceShown("HEAD moved")) }
             let unlisted = Set(after.ignored).subtracting(check.ignored)
             if !unlisted.isEmpty { after.refusals.append(.changedSinceShown("ignored files appeared")) }
@@ -948,7 +1064,7 @@ public final class DiskActions: @unchecked Sendable {
         }
         commit(
             tomb, path: path, action: .removeWorktree, automatic: automatic, restore: check.restore,
-            alsoDelete: gitDirectory, &check.refusals, onLogged: onLogged)
+            alsoDelete: (gitDirectory, check.record), &check.refusals, onLogged: onLogged)
         return check
     }
 
@@ -962,7 +1078,11 @@ public final class DiskActions: @unchecked Sendable {
     public func checkClean(_ folder: String, holder: String? = nil) -> [DiskRefusal] {
         guard isBuildFolder(folder) else { return [.notBuildOutput] }
         var refusals = gitInside(folder)
-        if let link = linkFromPath(into: folder) { refusals.append(.linkedFromPath(link)) }
+        if let directories = pathDirectories() {
+            if let link = linkFromPath(into: folder, directories) { refusals.append(.linkedFromPath(link)) }
+        } else {
+            refusals.append(.pathUnknown)
+        }
         do {
             let found = try owners([holder ?? folder], true)
             if !found.isEmpty { refusals.append(.inUse(found)) }
@@ -1007,9 +1127,9 @@ public final class DiskActions: @unchecked Sendable {
         return inside.isEmpty ? [] : [.trackedInside(inside)]
     }
 
-    func linkFromPath(into folder: String) -> String? {
+    func linkFromPath(into folder: String, _ directories: [String]) -> String? {
         func within(_ path: String) -> Bool { path == folder || path.hasPrefix(folder + "/") }
-        for directory in pathDirectories() {
+        for directory in directories {
             if let resolved = DiskRoots.canonical(directory), within(resolved) { return directory }
             for name in (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? [] {
                 let link = directory + "/" + name
@@ -1193,12 +1313,18 @@ public final class DiskActions: @unchecked Sendable {
     }
 
     /// Lists the tombstone for deletion, then deletes it (and `alsoDelete`,
-    /// a worktree's own administrative folder) in the background.
+    /// a worktree's own administrative folder, only while its `gitdir` file
+    /// still says `record`) in the background.
     private func commit(
         _ tomb: String, path: String, action: DiskActivity.Action, automatic: Bool, restore: String?,
-        alsoDelete: String?, _ refusals: inout [DiskRefusal],
+        alsoDelete: (folder: String, record: String?)?, _ refusals: inout [DiskRefusal],
         onLogged: @escaping @Sendable (DiskActivity) -> Void
     ) {
+        if let alsoDelete, Self.recordBacklink(alsoDelete.folder) != alsoDelete.record {
+            refusals.append(.changedSinceShown("git's record of it changed"))
+            unbury(tomb, to: path, &refusals)
+            return
+        }
         do {
             try tombstones.add(tomb)
         } catch {
@@ -1209,9 +1335,9 @@ public final class DiskActions: @unchecked Sendable {
         var adminError: String?
         if let alsoDelete {
             do {
-                try FileManager.default.removeItem(atPath: alsoDelete)
+                try FileManager.default.removeItem(atPath: alsoDelete.folder)
             } catch {
-                adminError = "git's record of it stays at \(alsoDelete): \(error)"
+                adminError = "git's record of it stays at \(alsoDelete.folder): \(error)"
             }
         }
         finish(
@@ -1256,16 +1382,47 @@ public final class DiskActions: @unchecked Sendable {
     }
 
     /// Tombstones listed for deletion that no live process is deleting (a
-    /// quit or a crash mid-delete): deleted now, at background QoS, and logged.
-    /// One no longer there is unlisted.
-    public func finishTombstones() throws {
-        let claimed = try tombstones.claimOrphans()
-        for tomb in claimed {
-            guard FileManager.default.fileExists(atPath: tomb) else {
+    /// quit or a crash mid-delete): deleted now, at background QoS, and
+    /// logged. One no longer there is unlisted. The list is a file anyone can
+    /// write, so an entry is deleted only when it is one of ours by every
+    /// sign: the name ``bury(_:)`` gives (`.tcr-tombstone-<name>-<8 hex>`), a
+    /// parent inside one of `roots`, a real directory (not a link) on the
+    /// parent's volume. Any other entry is unlisted, left on disk, and
+    /// returned as a refusal.
+    public func finishTombstones(roots: [String]) throws -> [DiskRefusal] {
+        var refusals: [DiskRefusal] = []
+        for tomb in try tombstones.claimOrphans() {
+            var info = stat()
+            guard lstat(tomb, &info) == 0 else {
                 try tombstones.remove(tomb)
+                continue
+            }
+            if let why = Self.notOurTombstone(tomb, info, roots: roots) {
+                try tombstones.remove(tomb)
+                refusals.append(.badTombstone("\(tomb): \(why)"))
                 continue
             }
             finish(tomb, path: tomb, action: .deleteLeftover, automatic: true, restore: nil) { _ in }
         }
+        return refusals
+    }
+
+    static func notOurTombstone(_ tomb: String, _ info: stat, roots: [String]) -> String? {
+        let name = (tomb as NSString).lastPathComponent
+        let parent = (tomb as NSString).deletingLastPathComponent
+        let suffix = name.suffix(9)
+        let hex = Set("0123456789ABCDEFabcdef")
+        guard name.hasPrefix(tombstonePrefix), name.count > tombstonePrefix.count + 9, suffix.first == "-",
+            suffix.dropFirst().allSatisfy({ hex.contains($0) })
+        else { return "not a tombstone's name" }
+        guard (info.st_mode & S_IFMT) == S_IFDIR else { return "not a directory (a link or a file)" }
+        guard let resolved = DiskRoots.canonical(parent), resolved == parent,
+            roots.contains(where: { parent == $0 || parent.hasPrefix($0 + "/") })
+        else { return "not inside a watched folder" }
+        var up = stat()
+        guard lstat(parent, &up) == 0, up.st_dev == info.st_dev else {
+            return "on another volume than its folder"
+        }
+        return nil
     }
 }

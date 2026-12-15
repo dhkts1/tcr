@@ -164,12 +164,14 @@ final class DiskController: ObservableObject {
         let shown = order.ids.prefix(V4.diskRowsShown).compactMap { byID[$0] }
         let paths = shown.filter { Self.isWorktree($0, roots: roots) }.map(\.id)
         let actions = liveActions
+        let folders = roots.roots.map(\.path)
         Task {
             let (checks, sweep) = await Task.detached(priority: .utility) {
                 () -> ([String: DiskRemoveCheck], String?) in
                 var sweep: String?
                 do {
-                    try actions.finishTombstones()
+                    let kept = try actions.finishTombstones(roots: folders)
+                    if let first = kept.first { sweep = first.description }
                 } catch {
                     sweep = "could not finish earlier deletes: \(error)"
                 }
