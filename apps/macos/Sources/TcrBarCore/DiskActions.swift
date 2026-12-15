@@ -55,7 +55,7 @@ public struct DiskProcessEntry: Equatable, Sendable {
 /// the memory map and the arguments. A process of another user is not read
 /// (this user cannot); one whose parents reach a process of this user, such
 /// as `sudo cargo build` started from a terminal, is blindness too, unless
-/// its program is a system one (``isSystemProgram(_:)``: `login`, `ps`, `sudo`).
+/// its program is one of the named session tools (``sessionTools``: `login`, `ps`, `top`, `sudo`, `su`).
 public enum DiskProcesses {
     public struct Blind: Error, Equatable, CustomStringConvertible {
         public let reason: String
@@ -80,17 +80,18 @@ public enum DiskProcesses {
         }
     }
 
-    /// Where the programs live that SIP protects and Apple ships. One running
-    /// as another user under this user's session (`login`, `ps`, `top`,
-    /// `sudo` itself) is a system tool, not this user's work.
-    static let systemPrefixes = [
-        "/System/", "/usr/libexec/", "/usr/sbin/", "/usr/bin/", "/bin/", "/sbin/", "/Library/Apple/",
+    /// The setuid tools that run as root between this user and what they
+    /// start, and hold nothing of this user's: the wrapper, never what it
+    /// runs. A root `/bin/zsh` from `sudo -s` with its cwd in a worktree, or
+    /// `sudo make install`, is not on this list and is blindness.
+    static let sessionTools: Set<String> = [
+        "/usr/bin/login", "/bin/ps", "/usr/bin/top", "/usr/bin/sudo", "/usr/bin/su",
     ]
 
-    /// A program path that cannot be read is not known to be a system one.
-    static func isSystemProgram(_ path: String?) -> Bool {
+    /// A program path that cannot be read is not known to be one of them.
+    static func isSessionTool(_ path: String?) -> Bool {
         guard let path else { return false }
-        return systemPrefixes.contains { path.hasPrefix($0) }
+        return sessionTools.contains(path)
     }
 
     public static func owners(
@@ -121,7 +122,7 @@ public enum DiskProcesses {
             if row.uid != uid {
                 guard fromSession(row) else { continue }
                 let path = program(row.pid)
-                if isSystemProgram(path) { continue }
+                if isSessionTool(path) { continue }
                 // Alive (kill answers EPERM for another user's live process).
                 guard kill(row.pid, 0) == 0 || errno == EPERM else { continue }
                 throw Blind(

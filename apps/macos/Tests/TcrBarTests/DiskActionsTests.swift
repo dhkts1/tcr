@@ -434,11 +434,14 @@ final class DiskActionsTests: XCTestCase {
                 "\(error)".contains("/opt/homebrew/bin/cargo"), "the refusal does not name the program")
         }
         XCTAssertThrowsError(try read(nil), "a program that cannot be read passed as a system one")
-        // System tools between this user and root: login, ps, top, sudo itself.
-        for system in [
-            "/usr/bin/login", "/bin/ps", "/usr/bin/top", "/usr/bin/sudo", "/usr/libexec/x", "/sbin/y",
-        ] {
-            XCTAssertEqual(try read(system), [], system)
+        // The setuid wrappers between this user and root pass...
+        for tool in ["/usr/bin/login", "/bin/ps", "/usr/bin/top", "/usr/bin/sudo", "/usr/bin/su"] {
+            XCTAssertEqual(try read(tool), [], tool)
+        }
+        // ...what they run does not, system program or not: `sudo -s` gives a
+        // root /bin/zsh that may work in a worktree; `sudo make install`.
+        for started in ["/bin/zsh", "/usr/bin/make", "/usr/libexec/x", "/sbin/y"] {
+            XCTAssertThrowsError(try read(started), "\(started) as root from this session was not seen")
         }
         // A daemon of another user that no process of this user started.
         let daemon = { [DiskProcessEntry(pid: 1, parent: 0, uid: 0, name: "launchd")] }
