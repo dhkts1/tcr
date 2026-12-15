@@ -63,6 +63,12 @@ public final class DiskSettings: ObservableObject {
 
     public func resetRoots() { roots = standardRoots }
 
+    /// The pause switch, remembering since when (the panel's status line says it).
+    public func setPaused(_ paused: Bool, now: Date = Date()) {
+        rules.paused = paused
+        rules.pausedAt = paused ? now : nil
+    }
+
     /// A folder picked in Settings: worktrees, checkouts, or leftovers (the
     /// temp folders' pattern table).
     public func addRoot(_ path: String, kind: DiskRootKind) {
@@ -226,24 +232,33 @@ public enum DiskCleaningRun {
             done.lock.unlock()
         }
         let floor = Int64(rules.lowDiskFloorGB) * 1_000_000_000
+        // Leftovers go together, one batch per root: one read of the
+        // processes before the moves and one after, not one per member.
+        var leftovers: [String: (root: DiskRoot, members: [String])] = [:]
         for step in steps {
             if step.lowDisk, let free = volume()?.free, free >= floor { continue }
             let refusals: [DiskRefusal]
             switch step.kind {
             case .cleanBuildOutput(let folder):
-                refusals = actions.clean(folder, automatic: true, onLogged: logged)
+                // A worktree's or checkout's build folder is kept by any
+                // process in the worktree; a target root is its own row.
+                let holder = folder == step.row ? nil : step.row
+                refusals = actions.clean(folder, holder: holder, automatic: true, onLogged: logged)
             case .removeWorktree:
-                refusals = actions.remove(step.row, automatic: true, onLogged: logged).refusals
+                refusals = actions.remove(step.row, shown: nil, automatic: true, onLogged: logged).refusals
             case .deleteLeftover(let member):
                 guard let root = roots.rowPath(for: member)?.root else { continue }
-                refusals = actions.deleteLeftover(
-                    member, root: root, minimumAge: Double(rules.leftoverHours) * 3_600, automatic: true,
-                    onLogged: logged)
+                leftovers[root.path, default: (root, [])].members.append(member)
+                continue
             }
-
             if !refusals.isEmpty { result.refused += 1 }
-
             if step.lowDisk { actions.waitForDeletes() }
+        }
+        for (root, members) in leftovers.values {
+            let outcome = actions.deleteLeftovers(
+                members, root: root, minimumAge: Double(rules.leftoverHours) * 3_600, automatic: true,
+                onLogged: logged)
+            result.refused += outcome.values.filter { !$0.isEmpty }.count
         }
         actions.waitForDeletes()
         done.lock.lock()

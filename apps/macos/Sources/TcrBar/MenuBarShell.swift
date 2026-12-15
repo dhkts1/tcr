@@ -109,6 +109,16 @@ final class MenuBarShell {
     /// One instance, read by the panel and written by Settings, so a switch
     /// applies at once.
     let panelTabsPreference: PanelTabsPreference
+    /// Settings › Disk: the watched folders, thresholds and cleaning rules.
+    /// One instance, read by the Disk tab and the cleaning engine at each use.
+    let diskSettings = DiskSettings(
+        standardRoots: DiskRoots.standard(
+            home: NSHomeDirectory(), environment: ProcessInfo.processInfo.environment
+        )
+        .roots)
+    /// Automatic cleaning's hourly background activity (started by the app
+    /// delegate, never by a harness).
+    private(set) lazy var diskCleaning = DiskCleaningEngine(settings: diskSettings)
     /// The Settings window itself. Lazy and reused, same shape as
     /// `whatsNewWindow` — a window rebuilt per open loses its sidebar
     /// selection and its size.
@@ -121,6 +131,7 @@ final class MenuBarShell {
             defaultTabPreference: defaultTabPreference,
             panelDensityPreference: panelDensityPreference,
             panelTabsPreference: panelTabsPreference,
+            diskCleaning: diskCleaning,
             groupController: groupController, updater: updater,
             claudeRoute: claudeRoute,
             // Built with the window and kept with it, so a re-open shows the
@@ -245,7 +256,7 @@ final class MenuBarShell {
                     self?.knockNotifier?.requestAuthorizationOnce()
                 },
                 initialTab: Self.initialTab(from: self.defaultTabPreference),
-                panelTabs: self.panelTabsPreference))
+                panelTabs: self.panelTabsPreference, diskSettings: self.diskSettings))
         popover.contentViewController = hosting
         // What restores click-outside dismissal, which a menu had by nature.
         popover.behavior = .transient
@@ -1004,6 +1015,7 @@ struct FleetPanel: View {
     var onFindingTurnedOn: () -> Void = {}
     var initialTab: PanelTab = .accounts
     var panelTabs: PanelTabsPreference?
+    var diskSettings: DiskSettings?
 
     var body: some View {
         FleetView(
@@ -1032,6 +1044,7 @@ struct FleetPanel: View {
             onFindingTurnedOn: onFindingTurnedOn,
             initialTab: initialTab,
             panelTabs: panelTabs,
+            diskSettings: diskSettings,
             fans: fans
         )
     }

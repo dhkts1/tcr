@@ -23,15 +23,51 @@ final class DiskController: ObservableObject {
     @Published private(set) var freed: [String: Int64] = [:]
     @Published private(set) var measuring: Set<String> = []
 
-    let roots: DiskRoots
+    private(set) var roots: DiskRoots
+    /// Settings › Disk: the folders, the thresholds and the rules, read at each
+    /// opening, so a change applies from the next one. `nil` in the harness.
+    let settings: DiskSettings?
+    /// The tab's scanner is open: the cleaning engine leaves the rows to it.
+    static private(set) var isOpen = false
+    /// The activity log is drawn over the tab.
+    @Published var showingActivity = false
+    /// The activity log, newest first, read when it is opened.
+    @Published private(set) var activity: [DiskActivity] = []
+    /// What automatic cleaning freed in the last seven days, measured, read from
+    /// the log at each opening and after each delete.
+    @Published private(set) var weekFreed: Int64 = 0
+
+    private func readWeekFreed() {
+        guard !isPinned else { return }
+        weekFreed = DiskTab.weekFreed(
+            DiskActivityLog.standard(home: NSHomeDirectory()).entries(), now: Date())
+    }
+
+    func showActivity() {
+        if !isPinned { activity = DiskActivityLog.standard(home: NSHomeDirectory()).entries().reversed() }
+        showingActivity = true
+    }
+
+    /// The harness's activity log and week figure, drawn as given; `open`
+    /// draws the log over the tab.
+    func pin(activity: [DiskActivity], weekFreed: Int64, open: Bool) {
+        guard isPinned else { return }
+        self.activity = activity
+        self.weekFreed = weekFreed
+        showingActivity = open
+    }
+
     private let isPinned: Bool
     private var scanner: DiskScanner?
     private var tabSelected = false
     private var panelShown = PeerPollGate.shouldRead()
     private var observer: NSObjectProtocol?
 
-    init() {
-        roots = DiskRoots.standard(home: NSHomeDirectory(), environment: ProcessInfo.processInfo.environment)
+    init(settings: DiskSettings? = nil) {
+        self.settings = settings
+        roots =
+            settings.map { DiskRoots(roots: $0.roots) }
+            ?? DiskRoots.standard(home: NSHomeDirectory(), environment: ProcessInfo.processInfo.environment)
         isPinned = false
         observer = NotificationCenter.default.addObserver(
             forName: .tcrPanelShown, object: nil, queue: .main
@@ -43,9 +79,10 @@ final class DiskController: ObservableObject {
 
     private init(
         pinned items: [DiskItem], progress: DiskScanProgress, volume: DiskVolume?, roots: DiskRoots,
-        freed: [String: Int64]
+        freed: [String: Int64], settings: DiskSettings?
     ) {
         self.roots = roots
+        self.settings = settings
         isPinned = true
         self.items = items
         self.progress = progress
@@ -57,9 +94,10 @@ final class DiskController: ObservableObject {
     /// A controller for `--render-states`: fixed rows, no scanner, no stream.
     static func pinned(
         _ items: [DiskItem], progress: DiskScanProgress, volume: DiskVolume?, roots: DiskRoots,
-        freed: [String: Int64] = [:]
+        freed: [String: Int64] = [:], settings: DiskSettings? = nil
     ) -> DiskController {
-        DiskController(pinned: items, progress: progress, volume: volume, roots: roots, freed: freed)
+        DiskController(
+            pinned: items, progress: progress, volume: volume, roots: roots, freed: freed, settings: settings)
     }
 
     deinit {
@@ -85,7 +123,14 @@ final class DiskController: ObservableObject {
             volume = DiskVolume.read(NSHomeDirectory())
             order = DiskTabOrder()
             checkedThisOpening = false
-            let scanner = DiskScanner(roots: roots, cache: .standard(home: NSHomeDirectory())) {
+            readWeekFreed()
+            if let settings { roots = DiskRoots(roots: settings.roots) }
+            let rules = settings?.rules ?? DiskCleaningRules()
+            Self.isOpen = true
+            let scanner = DiskScanner(
+                roots: roots, cache: .standard(home: NSHomeDirectory()), floor: Int64(rules.rowFloorGB * 1e9),
+                maxAge: Double(rules.maxAgeDays) * 86_400
+            ) {
                 [weak self] items, progress in
                 Task { @MainActor in self?.apply(items, progress) }
             }
@@ -93,6 +138,7 @@ final class DiskController: ObservableObject {
             scanner.open()
         } else if !wanted, let scanner {
             scanner.close()
+            Self.isOpen = false
             self.scanner = nil
         }
     }
@@ -138,7 +184,8 @@ final class DiskController: ObservableObject {
     private var actions: DiskActions?
     private var checkedThisOpening = false
     /// A leftover counts as orphaned after a day untouched (Gil, 2026-12-15).
-    static let leftoverAge: TimeInterval = 86_400
+    /// A leftover counts as orphaned after this long untouched (Settings › Disk, 24 h).
+    var leftoverAge: TimeInterval { Double((settings?.rules ?? DiskCleaningRules()).leftoverHours) * 3_600 }
 
     private var liveActions: DiskActions {
         if let actions { return actions }
@@ -222,7 +269,7 @@ final class DiskController: ObservableObject {
         let folders = Self.cleanFolders(item)
         let holder = Self.cleanHolder(item)
         let leftovers = leftoversRoot(item)
-        let age = Self.leftoverAge
+        let age = leftoverAge
         Task {
             let sheet: DiskSheet = await Task.detached(priority: .userInitiated) {
                 if let root = leftovers {
@@ -273,7 +320,7 @@ final class DiskController: ObservableObject {
             holder = nil
             root = nil
         }
-        let age = Self.leftoverAge
+        let age = leftoverAge
         let done: @Sendable (DiskActivity) -> Void = { entry in
             Task { @MainActor [weak self] in self?.finished(entry) }
         }
@@ -307,6 +354,7 @@ final class DiskController: ObservableObject {
 
     private func finished(_ entry: DiskActivity) {
         lastActivity = entry
+        readWeekFreed()
         removeChecks[entry.path] = nil
         let row = roots.rowPath(for: entry.path)?.row ?? entry.path
         scanner?.rescan([row])
@@ -375,6 +423,7 @@ struct DiskTabV4: View {
         .onDisappear { if !snapshotMode { controller.setSelected(false) } }
         // Over the list, never in it: opening a confirm moves no row.
         .overlay { if let sheet = controller.sheet { DiskSheetView(controller: controller, sheet: sheet) } }
+        .overlay { if controller.showingActivity { DiskActivityView(controller: controller, now: now) } }
     }
 
     // MARK: Values
@@ -734,7 +783,9 @@ struct DiskTabV4: View {
         if item.ref.linkTarget != nil { return [Chip(text: "link", role: .neutral)] }
         switch item.ref.kind {
         case .worktrees:
-            if let check = controller.removeChecks[item.id] { return gitChips(check) }
+            if let check = controller.removeChecks[item.id] {
+                return Array((gitChips(check) + forecast(item)).prefix(3))
+            }
             out.append(Chip(text: "worktree", role: .neutral))
         case .checkouts: out.append(Chip(text: "checkout", role: .neutral))
         case .targets: out.append(Chip(text: "build output", role: .neutral))
@@ -747,6 +798,7 @@ struct DiskTabV4: View {
         }
         if item.sourceEstimate != nil { out.append(Chip(text: "estimate", pending: true)) }
         if item.method == .walkCapped { out.append(Chip(text: "at least", role: .warn)) }
+        out += forecast(item)
         return out
     }
 
@@ -879,5 +931,17 @@ extension DiskTabV4 {
         .buttonStyle(.plain)
         .disabled(controller.busy)
         .help(style == .held ? "Why it stays" : "\(title) \(item.ref.name)")
+    }
+}
+
+extension DiskTabV4 {
+    /// What automatic cleaning will do to this row: "auto-clean in 2d",
+    /// "due", "due · paused", in a dashed chip, from the rules and the row's
+    /// own idle signal.
+    fileprivate func forecast(_ item: DiskItem) -> [Chip] {
+        guard let rules = controller.settings?.rules,
+            let note = DiskCleaningPlan.forecast(item, rules: rules, now: now)
+        else { return [] }
+        return [Chip(text: note, pending: true)]
     }
 }

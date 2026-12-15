@@ -61,6 +61,31 @@ public enum DiskTab {
         return progress.stale > 0 ? "\(progress.stale) to size" : nil
     }
 
+    /// The automatic-cleaning status line that takes the footer's left side
+    /// (the auto-clean mockup's B, D and E): paused and since when, under the
+    /// floor and how far, or on and what it freed this week, measured.
+    public static func autoCleanLine(
+        rules: DiskCleaningRules, weekFreed: Int64, volume: DiskVolume?, now: Date
+    ) -> String {
+        if rules.paused {
+            guard let since = rules.pausedAt else { return "Auto-clean paused" }
+            let format = DateFormatter()
+            format.dateFormat = Calendar.current.isDate(since, inSameDayAs: now) ? "HH:mm" : "d MMM"
+            return "Auto-clean paused · since \(format.string(from: since))"
+        }
+        let floor = Int64(rules.lowDiskFloorGB) * 1_000_000_000
+        if rules.lowDiskFloor, let volume, volume.free < floor {
+            return "Low disk · \(shortSizeText(floor - volume.free)) to go"
+        }
+        return weekFreed > 0 ? "Auto-clean on · \(shortSizeText(weekFreed)) freed this week" : "Auto-clean on"
+    }
+
+    /// What automatic cleaning freed in the seven days before `now`, measured.
+    public static func weekFreed(_ entries: [DiskActivity], now: Date) -> Int64 {
+        entries.filter { $0.automatic && now.timeIntervalSince($0.at) < 7 * 86_400 }
+            .reduce(0) { $0 + max($1.freedMeasured ?? 0, 0) }
+    }
+
     /// The rows that carry a size: a link row stands for a row listed elsewhere.
     public static func counted(_ items: [DiskItem]) -> [DiskItem] {
         items.filter { $0.ref.linkTarget == nil }

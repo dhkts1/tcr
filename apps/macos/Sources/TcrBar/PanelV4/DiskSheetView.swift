@@ -156,3 +156,153 @@ struct DiskSheetView: View {
         }
     }
 }
+
+/// The activity log drawn over the Disk tab (the auto-clean mockup's C): what
+/// each delete freed, measured, and for a removed worktree the command that
+/// brings it back.
+struct DiskActivityView: View {
+    @ObservedObject var controller: DiskController
+    let now: Date
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Color.black.opacity(V4.diskScrimAlpha)
+                .onTapGesture { controller.showingActivity = false }
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Automatic cleaning").font(V4.font(V4.diskSheetTitleSize, .bold)).foregroundStyle(
+                        Tok.ink)
+                    Spacer(minLength: 0)
+                    Text(
+                        "\(DiskTab.shortSizeText(DiskTab.weekFreed(controller.activity, now: now))) this week"
+                    )
+                    .font(V4.font(V4.diskSheetSubSize))
+                    .foregroundStyle(Tok.mute)
+                }
+                .padding(.bottom, V4.diskSheetBlockGap)
+                if controller.activity.isEmpty {
+                    Text("Nothing deleted yet.").font(V4.font(V4.diskCheckSize)).foregroundStyle(Tok.mute)
+                }
+                ForEach(Array(controller.activity.prefix(V4.diskActivityShown).enumerated()), id: \.offset) {
+                    _, entry in
+                    line(entry)
+                }
+                HStack {
+                    Spacer(minLength: 0)
+                    V4Button(title: "Done") { controller.showingActivity = false }
+                }
+                .padding(.top, V4.diskSheetBlockGap)
+            }
+            .padding(.top, V4.diskSheetPaddingTop)
+            .padding(.horizontal, V4.diskSheetPaddingSide)
+            .padding(.bottom, V4.diskSheetPaddingBottom)
+            .background(RoundedRectangle(cornerRadius: V4.diskSheetRadius).fill(Tok.raised))
+            .overlay(
+                RoundedRectangle(cornerRadius: V4.diskSheetRadius)
+                    .strokeBorder(Tok.ink.opacity(V4.diskSheetBorderAlpha))
+            )
+            .padding(V4.diskSheetInset)
+        }
+    }
+
+    private func line(_ entry: DiskActivity) -> some View {
+        let name = (entry.path as NSString).lastPathComponent
+        let title: String
+        let symbol: String
+        switch entry.action {
+        case .cleanBuildOutput:
+            title =
+                (entry.error == nil ? "Cleaned " : "Could not clean ")
+                + "\(name)/ of \(((entry.path as NSString).deletingLastPathComponent as NSString).lastPathComponent)"
+            symbol = "checkmark"
+        case .removeWorktree:
+            title = (entry.error == nil ? "Removed" : "Could not remove") + " worktree \(name)"
+            symbol = "trash"
+        case .deleteLeftover:
+            title = (entry.error == nil ? "Deleted " : "Could not delete ") + name
+            symbol = "sparkles"
+        }
+        let failed = entry.error != nil
+        return VStack(alignment: .leading, spacing: V4.diskHeadLineGap) {
+            HStack(alignment: .top, spacing: V4.diskCheckGap) {
+                Image(systemName: failed ? "exclamationmark.triangle" : symbol)
+                    .font(.system(size: V4.diskCheckGlyph, weight: .semibold))
+                    .foregroundStyle(failed ? Tok.near : Tok.ok)
+                    .frame(width: V4.diskCheckGlyphBox)
+                Text(title).font(V4.font(V4.diskCheckSize, .semibold)).foregroundStyle(Tok.ink).lineLimit(1)
+                Spacer(minLength: 0)
+                Text(entry.freedMeasured.map { DiskTab.sizeText(max($0, 0)) } ?? "")
+                    .font(V4.font(V4.diskCheckSize))
+                    .foregroundStyle(Tok.ink)
+            }
+            Text(
+                "\(DiskTab.ageText(since: entry.at, now: now)) ago · "
+                    + (entry.automatic ? "automatic" : "by hand") + (entry.error.map { " · \($0)" } ?? "")
+            )
+            .font(V4.font(V4.diskWhySize))
+            .foregroundStyle(Tok.mute)
+            .lineLimit(1)
+            .padding(.leading, V4.diskCheckGlyphBox + V4.diskCheckGap)
+            if let restore = entry.restore {
+                Text(restore)
+                    .font(V4.mono(V4.diskRunsSize))
+                    .foregroundStyle(Tok.dim)
+                    .lineLimit(2)
+                    .textSelection(.enabled)
+                    .padding(.vertical, V4.diskRunsPaddingV)
+                    .padding(.horizontal, V4.diskRunsPaddingH)
+                    .background(
+                        RoundedRectangle(cornerRadius: V4.diskRunsRadius).fill(
+                            Color.black.opacity(V4.diskRunsFillAlpha))
+                    )
+                    .padding(.leading, V4.diskCheckGlyphBox + V4.diskCheckGap)
+            }
+        }
+        .padding(.vertical, V4.diskCheckPaddingV + V4.diskCheckPaddingV)
+    }
+}
+
+/// Automatic cleaning's one status line in the Disk tab's footer box (the
+/// auto-clean mockup's B, D and E): its left side names the state and opens
+/// the activity log, its right side pauses or resumes. Always drawn while the
+/// rules exist, so the tab is the same height in every state.
+struct DiskAutoCleanLine: View {
+    @ObservedObject var controller: DiskController
+    @ObservedObject var settings: DiskSettings
+    let now: Date
+
+    var body: some View {
+        let rules = settings.rules
+        let low =
+            rules.lowDiskFloor && !rules.paused
+            && (controller.volume.map { $0.free < Int64(rules.lowDiskFloorGB) * 1_000_000_000 } ?? false)
+        HStack(spacing: V4.sectionHeadGap) {
+            Button {
+                controller.showActivity()
+            } label: {
+                HStack(spacing: V4.sectionHeadGap) {
+                    Image(
+                        systemName: rules.paused
+                            ? "pause" : low ? "exclamationmark.triangle" : "arrow.triangle.2.circlepath"
+                    )
+                    .font(.system(size: V4.footerGlyph))
+                    Text(
+                        DiskTab.autoCleanLine(
+                            rules: rules, weekFreed: controller.weekFreed, volume: controller.volume, now: now
+                        )
+                    )
+                    .lineLimit(1)
+                }
+                .foregroundStyle(low ? Tok.near : Tok.mute)
+            }
+            .buttonStyle(.plain)
+            .help("Show what automatic cleaning did")
+            Spacer(minLength: 0)
+            Button(rules.paused ? "Resume" : "Pause") { settings.setPaused(!rules.paused) }
+                .buttonStyle(.plain)
+                .foregroundStyle(Tok.info)
+                .frame(width: V4.diskAutoCleanSlot, alignment: .trailing)
+        }
+        .font(V4.font(V4.footerSize))
+    }
+}

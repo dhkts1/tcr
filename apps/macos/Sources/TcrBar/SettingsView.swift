@@ -13,6 +13,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     case groupsRotation
     case updates
     case peers
+    case disk
 
     var id: Self { self }
 
@@ -23,6 +24,7 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         case .groupsRotation: return "Groups & Rotation"
         case .updates: return "Updates"
         case .peers: return "Peers"
+        case .disk: return "Disk"
         }
     }
 
@@ -35,6 +37,8 @@ enum SettingsTab: String, CaseIterable, Identifiable {
         // The same SF Symbol `PanelTab.peers` uses, so the sidebar row and
         // the panel tab it explains read as one thing.
         case .peers: return "network"
+        // The Disk tab's own symbol.
+        case .disk: return "internaldrive"
         }
     }
 }
@@ -226,6 +230,8 @@ private struct SettingsDetailView: View {
                 UpdatesSettingsPane(dependencies: dependencies)
             case .peers:
                 PeersSettingsPane(dependencies: dependencies)
+            case .disk:
+                DiskSettingsPane(dependencies: dependencies)
             }
         }
         .navigationTitle(tab.title)

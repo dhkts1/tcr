@@ -1023,3 +1023,13 @@ extension V4 {
     // `.sheet .btns{gap:8px}`
     static let diskSheetButtonGap: CGFloat = 8
 }
+
+extension V4 {
+    // The activity log over the tab: its newest lines, the rest a scroll away in the log file.
+    static let diskActivityShown = 8
+}
+
+extension V4 {
+    // `.autoline .slot{width:74px;text-align:right}`: sized from the widest thing it holds ("next 59 min").
+    static let diskAutoCleanSlot: CGFloat = 74
+}
