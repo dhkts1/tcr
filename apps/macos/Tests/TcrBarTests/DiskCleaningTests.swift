@@ -283,21 +283,23 @@ final class DiskCleaningTests: XCTestCase {
     }
 
     /// A kept or mid-delete tombstone looks like a worktree (it has a .git)
-    /// but is never a row any rule cleans or removes.
-    func testNoRuleTouchesATombstone() {
-        var tomb = DiskItem(
-            ref: .init(
-                path: root + "/worktrees/" + DiskActions.tombstonePrefix + "feat-0A1B2C3D", kind: .worktrees,
-                name: DiskActions.tombstonePrefix + "feat-0A1B2C3D"),
-            touched: Date().addingTimeInterval(-30 * day))
-        tomb.buildOutputs = [BuildOutput(relativePath: "target", kind: .cargo, allocated: 10, freed: 10)]
-        var rules = DiskCleaningRules()
-        rules.removeMerged = true
-        let steps = DiskCleaningPlan.plan(
-            [tomb], roots: roots, rules: rules, volume: DiskVolume(free: 1, total: 100_000_000_000),
-            now: Date(),
-            lastChange: { $0.touched })
-        XCTAssertEqual(steps, [])
+    /// but is never a row any rule cleans or removes, nor is a row inside one.
+    func testNoRuleTouchesATombstoneOrARowInsideOne() {
+        for path in [
+            root + "/worktrees/" + DiskActions.tombstonePrefix + "feat-0A1B2C3D",
+            root + "/worktrees/" + DiskActions.tombstonePrefix + "group-0A1B2C3D/feat",
+        ] {
+            var tomb = DiskItem(
+                ref: .init(path: path, kind: .worktrees, name: (path as NSString).lastPathComponent),
+                touched: Date().addingTimeInterval(-30 * day))
+            tomb.buildOutputs = [BuildOutput(relativePath: "target", kind: .cargo, allocated: 10, freed: 10)]
+            var rules = DiskCleaningRules()
+            rules.removeMerged = true
+            let steps = DiskCleaningPlan.plan(
+                [tomb], roots: roots, rules: rules, volume: DiskVolume(free: 1, total: 100_000_000_000),
+                now: Date(), lastChange: { $0.touched })
+            XCTAssertEqual(steps, [], path)
+        }
     }
 
     // MARK: Stored settings across releases

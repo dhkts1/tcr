@@ -133,6 +133,25 @@ final class DiskTabTests: XCTestCase {
         XCTAssertLessThan(skip.lowerBound, try XCTUnwrap(engine.range(of: "DiskScanner(")).lowerBound)
     }
 
+    /// A leftover group read from the cache has its count but no member list
+    /// until the opening's listing: its button does nothing until then.
+    func testALeftoverGroupFromTheCacheActsOnlyOnceItsMembersAreListed() throws {
+        let listed = DiskItemRef(
+            path: "/tmp/x/a.code_sign_clone", kind: .caches, name: "launch copies",
+            members: ["/tmp/x/a.code_sign_clone", "/tmp/x/b.code_sign_clone"])
+        XCTAssertTrue(listed.membersLoaded)
+        let cached = try JSONDecoder().decode(DiskItemRef.self, from: JSONEncoder().encode(listed))
+        XCTAssertEqual(cached.memberCount, 2)
+        XCTAssertFalse(cached.membersLoaded)
+        XCTAssertTrue(DiskItemRef(path: "/tmp/x/y", kind: .worktrees, name: "y").membersLoaded)
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/TcrBar").standardized
+        let tab = try String(
+            contentsOf: root.appendingPathComponent("PanelV4/DiskTabV4.swift"), encoding: .utf8)
+        XCTAssertTrue(tab.contains(".disabled(controller.busy || !item.ref.membersLoaded)"))
+        XCTAssertTrue(tab.contains("guard item.ref.membersLoaded else { return }"))
+    }
+
     // MARK: Automatic cleaning's status line
 
     func testTheAutoCleanLineSaysPausedLowOrWhatTheWeekFreed() {

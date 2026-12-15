@@ -85,7 +85,8 @@ final class DiskScannerTests: XCTestCase {
         XCTAssertEqual(plan.nested, ["vendor"])
     }
 
-    /// First tick sizes what the index does not list and the cache root's
+    /// First tick reads each row whole (less a nested repository, its own
+    /// row), each build folder for the breakdown, and the cache root's
     /// "other" once; a fresh scanner from the cache sizes nothing; a moved
     /// signal re-sizes that row only.
     func testOnlyARowWhoseSignalMovedIsSizedAgain() throws {
@@ -97,12 +98,9 @@ final class DiskScannerTests: XCTestCase {
         first.tick(budget: 60)
         XCTAssertEqual(
             counting.take(),
-            [
-                repo + "/target", repo + "/.git", repo + "/apps/macos/.build", repo + "/vendor/.git",
-                root + "/caches",
-            ],
-            "tracked source (src, apps) is the index's estimate, never sized; the nested repository is its own"
-                + " row; the cache root's other row is one call on the root")
+            [repo, repo + "/vendor", repo + "/target", repo + "/apps/macos/.build", root + "/caches"],
+            "the row is one whole-folder call, its nested repository comes off it, each build folder is one"
+                + " call for the breakdown; the cache root's other row is one call on the root")
         let row = try XCTUnwrap(first.items().first { $0.ref.path == repo })
         XCTAssertEqual(row.method, .dirStats)
         XCTAssertGreaterThanOrEqual(row.size ?? 0, 3 << 20)
@@ -120,7 +118,33 @@ final class DiskScannerTests: XCTestCase {
         let later = Date().addingTimeInterval(5)
         try FileManager.default.setAttributes([.modificationDate: later], ofItemAtPath: repo + "/target")
         again.tick(budget: 60)
-        XCTAssertEqual(counting.take(), [repo + "/target", repo + "/.git", repo + "/apps/macos/.build"])
+        XCTAssertEqual(
+            counting.take(), [repo, repo + "/vendor", repo + "/target", repo + "/apps/macos/.build"])
+    }
+
+    /// A dependency folder two levels inside tracked folders is found and
+    /// counted: the row is the whole folder's reading, so a `.venv` in
+    /// `tools/py/` is in it, and in the breakdown.
+    func testARowCountsADependencyFolderDeepInsideTrackedFolders() throws {
+        let repo = root + "/worktrees/repo"
+        try makeCheckout(repo)
+        try write(repo + "/tools/py/main.py", bytes: 100)
+        try git(repo, "add", "tools/py/main.py")
+        try git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "py")
+        try write(repo + "/tools/py/.venv/pyvenv.cfg", bytes: 0, text: "home = /usr/bin\n")
+        try write(repo + "/tools/py/.venv/lib/big.so", bytes: 4 << 20)
+        let scan = scanner(CountingSize())
+        scan.tick(budget: 60)
+        let row = try XCTUnwrap(scan.items().first { $0.ref.path == repo })
+        let venv = try XCTUnwrap(row.buildOutputs.first { $0.relativePath == "tools/py/.venv" })
+        XCTAssertEqual(venv.kind, .venv)
+        XCTAssertGreaterThanOrEqual(
+            row.size ?? 0, (3 << 20) + (4 << 20), "the .venv is not in the row's size")
+        XCTAssertLessThan(row.size ?? 0, 8 << 20, "the nested repository's MiB was counted in its parent too")
+        let plan = DiskScanner.buildFolders(
+            checkout: repo, index: try GitIndexReader.read(checkout: repo), budget: 1)
+        XCTAssertFalse(
+            plan.folders.contains { $0.0.hasSuffix("/.venv") }, "the folder budget did not bound the search")
     }
 
     /// A cache root's "other": the root in one call, then its entries in

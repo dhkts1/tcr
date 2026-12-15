@@ -64,20 +64,10 @@ public enum DiskProcesses {
 
     public typealias Reader = @Sendable (_ folders: [String], _ arguments: Bool) throws -> [DiskOwner]
 
-    /// The live read, tried once more after a short pause before it is
-    /// blindness: a process that was exiting, or a `ps` that ran for a
-    /// moment, is gone by then.
+    /// The live read. Each process that cannot be read is read again (see
+    /// ``rereadPauses``) before it makes the read blind.
     public static let live: Reader = { folders, arguments in
-        try retrying { try owners(inside: folders, arguments: arguments) }
-    }
-
-    static func retrying<T>(pause: useconds_t = 150_000, _ read: () throws -> T) throws -> T {
-        do {
-            return try read()
-        } catch is Blind {
-            usleep(pause)
-            return try read()
-        }
+        try owners(inside: folders, arguments: arguments)
     }
 
     /// The setuid tools that run as root between this user and what they
@@ -94,15 +84,28 @@ public enum DiskProcesses {
         return sessionTools.contains(path)
     }
 
+    /// The pauses before each re-read of one process that could not be read:
+    /// a short-lived `bash` or `sed` exits, a `ps` finishes, within them.
+    public static let rereadPauses: [useconds_t] = [10_000, 40_000, 120_000]
+
     public static func owners(
         inside folders: [String], arguments: Bool,
         table: () throws -> [DiskProcessEntry] = { try processTable() },
-        program: (pid_t) -> String? = { programPath($0) }
+        program: (pid_t) -> String? = { programPath($0) },
+        alive: (pid_t) -> Bool = { running($0) },
+        pauses: [useconds_t] = rereadPauses,
+        read readOne: ((pid_t, String, [String], (String) -> Bool) throws -> [DiskOwner])? = nil
     ) throws -> [DiskOwner] {
         let forms = spellings(of: folders)
         func inside(_ path: String) -> Bool {
             forms.contains { path == $0 || path.hasPrefix($0 + "/") }
         }
+        let readOne =
+            readOne ?? { pid, name, forms, inside in
+                var found: [DiskOwner] = []
+                try read(pid, name: name, arguments: arguments, inside: inside, forms: forms, into: &found)
+                return found
+            }
         let rows = try table()
         let byPid = Dictionary(rows.map { ($0.pid, $0) }, uniquingKeysWith: { a, _ in a })
         let uid = getuid()
@@ -117,29 +120,53 @@ public enum DiskProcesses {
             }
             return false
         }
-        var out: [DiskOwner] = []
-        for row in rows where row.pid > 0 && row.pid != me && !row.zombie {
-            if row.uid != uid {
-                guard fromSession(row) else { continue }
-                let path = program(row.pid)
-                if isSessionTool(path) { continue }
-                // Alive (kill answers EPERM for another user's live process).
-                guard kill(row.pid, 0) == 0 || errno == EPERM else { continue }
-                throw Blind(
-                    reason:
-                        "pid \(row.pid) (\(row.name), \(path ?? "program unreadable")) runs as another user"
-                        + " from this session and cannot be read")
-            }
-            do {
-                try read(
-                    row.pid, name: row.name, arguments: arguments, inside: inside, forms: forms, into: &out)
-            } catch let blind as Blind {
-                if gone(row.pid) { continue }
-                // The program named, so a refusal says what to look at.
-                throw Blind(reason: blind.reason + " [\(program(row.pid) ?? "program unreadable")]")
+        /// One process, read again after each pause while it cannot be read:
+        /// one that has exited by then held nothing (it is gone, not
+        /// blindness); one still alive and still unreadable is blindness.
+        func once(_ row: DiskProcessEntry) throws -> [DiskOwner] {
+            var attempt = 0
+            while true {
+                do {
+                    if row.uid != uid {
+                        let path = program(row.pid)
+                        if isSessionTool(path) { return [] }
+                        throw Blind(
+                            reason:
+                                "pid \(row.pid) (\(row.name), \(path ?? "program unreadable")) runs as another user"
+                                + " from this session and cannot be read")
+                    }
+                    return try readOne(row.pid, row.name, forms, inside)
+                } catch let blind as Blind {
+                    if !alive(row.pid) { return [] }
+                    guard attempt < pauses.count else {
+                        if row.uid != uid { throw blind }
+                        // The program named, so a refusal says what to look at.
+                        throw Blind(reason: blind.reason + " [\(program(row.pid) ?? "program unreadable")]")
+                    }
+                    usleep(pauses[attempt])
+                    attempt += 1
+                }
             }
         }
+        var out: [DiskOwner] = []
+        for row in rows where row.pid > 0 && row.pid != me && !row.zombie {
+            if row.uid != uid, !fromSession(row) { continue }
+            out += try once(row)
+        }
         return out
+    }
+
+    /// Still running: in the table, not a zombie, not exiting. Read from
+    /// `sysctl(KERN_PROC_PID)`, which answers for any user's process
+    /// (libproc's `PROC_PIDTBSDINFO` answers EPERM for another user's, and
+    /// `kill(pid, 0)` answers 0 for a zombie, which is how a `ps` that had
+    /// just finished read as a live root process).
+    public static func running(_ pid: pid_t) -> Bool {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var row = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        guard sysctl(&mib, u_int(mib.count), &row, &size, nil, 0) == 0, size > 0 else { return false }
+        return row.kp_proc.p_stat != CChar(SZOMB) && row.kp_proc.p_flag & P_WEXIT == 0
     }
 
     /// Every process, from `sysctl(KERN_PROC_ALL)`, read again larger while
@@ -192,14 +219,6 @@ public enum DiskProcesses {
             }
         }
         return out
-    }
-
-    /// Gone, a zombie, or exiting: it holds nothing for long.
-    static func gone(_ pid: pid_t) -> Bool {
-        var info = proc_bsdinfo()
-        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-        return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) != size || info.pbi_status == UInt32(SZOMB)
-            || info.pbi_flags & UInt32(PROC_FLAG_INEXIT) != 0
     }
 
     private static func read(
@@ -474,6 +493,11 @@ public enum DiskRefusal: Equatable, Sendable, CustomStringConvertible {
     case copyOfAnotherWorktree(String)
     case badTombstone(String)
     case recordInUse(String)
+    /// An automatic removal would make commits unreachable that exist only
+    /// in the worktree's own history.
+    case historyOnly(Int)
+    /// More than one folder's `.git` names this git record (a `cp -R` copy).
+    case recordShared([String])
 
     public var description: String {
         switch self {
@@ -483,7 +507,7 @@ public enum DiskRefusal: Equatable, Sendable, CustomStringConvertible {
             return "Locked with git worktree lock" + (reason.isEmpty ? "." : ": \(reason)")
         case .notMerged: return "Not merged: HEAD is on no merged branch or merged pull request."
         case .dirty(let paths): return "\(paths.count) uncommitted or untracked files."
-        case .ignoredFiles(let paths): return "\(paths.count) ignored files outside build output."
+        case .ignoredFiles(let paths): return "\(DiskRemoveCheck.ignoredText(paths)) outside build output."
         case .hiddenChanges(let paths):
             return
                 "\(paths.count) tracked files git is told not to check (skip-worktree or assume-unchanged)."
@@ -508,6 +532,11 @@ public enum DiskRefusal: Equatable, Sendable, CustomStringConvertible {
         case .copyOfAnotherWorktree(let other):
             return "This folder is a copy of another worktree (\(other)); git's record belongs to that one."
         case .badTombstone(let why): return "A listed tombstone was not deleted: \(why)."
+        case .recordShared(let paths):
+            return "Two folders use one git record (\(paths.joined(separator: ", "))): deleting it, or"
+                + " repairing it for one of them, leaves the other with no git."
+        case .historyOnly(let count):
+            return DiskRemoveCheck.historyOnlyText(count) + "; an automatic removal leaves it."
         case .recordInUse(let path):
             return "A worktree at \(path) uses this git record, so it stays; Move back is offered instead."
         }
@@ -550,6 +579,10 @@ public struct DiskRemoveCheck: Equatable, Sendable {
     public var owners: [DiskOwner] = []
     /// Since git last wrote in it (index, HEAD, its administrative folder).
     public var quietFor: TimeInterval?
+    /// Commits reachable only through this worktree's own reflog (amended,
+    /// rebased or reset away), which removing it makes unreachable; nil when
+    /// that could not be read.
+    public var historyOnly: Int?
     public var refusals: [DiskRefusal] = []
 
     public init(path: String) { self.path = path }
@@ -557,7 +590,26 @@ public struct DiskRemoveCheck: Equatable, Sendable {
     /// Nothing refuses: removable by hand (ignored files are listed, not refused).
     public var removable: Bool { refusals.isEmpty }
     /// Removable with nobody looking: also no ignored files outside build output.
-    public var removableAutomatically: Bool { removable && ignored.isEmpty }
+    public var removableAutomatically: Bool { removable && ignored.isEmpty && historyOnly == 0 }
+
+    /// The commits only the worktree's reflog reaches, in words.
+    public static func historyOnlyText(_ count: Int) -> String {
+        "\(count) earlier \(count == 1 ? "commit exists" : "commits exist") only in this worktree's history"
+            + " and will become unreachable"
+    }
+
+    /// The ignored paths in words: an entry ending in `/` is a whole folder
+    /// git matched, with whatever is inside it.
+    public static func ignoredText(_ paths: [String]) -> String {
+        let folders = paths.filter { $0.hasSuffix("/") }.count
+        let files = paths.count - folders
+        var parts: [String] = []
+        if files > 0 { parts.append("\(files) ignored \(files == 1 ? "file" : "files")") }
+        if folders > 0 {
+            parts.append("\(folders) ignored \(folders == 1 ? "folder" : "folders") with everything inside")
+        }
+        return parts.joined(separator: " and ")
+    }
 
     /// The command that brings it back.
     public var restore: String? {
@@ -572,6 +624,7 @@ public struct DiskRemoveCheck: Equatable, Sendable {
         if identity != shown.identity { return "another folder is at that path" }
         if head != shown.head { return "HEAD moved" }
         if branch != shown.branch { return "the branch changed" }
+        if (historyOnly ?? 0) > (shown.historyOnly ?? 0) { return "more commits exist only in its history" }
         let unlisted = Set(ignored).subtracting(shown.ignored)
         if !unlisted.isEmpty { return "\(unlisted.count) ignored files appeared (\(unlisted.sorted()[0]))" }
         return nil
@@ -750,6 +803,7 @@ public final class DiskActions: @unchecked Sendable {
     /// Read once, on first use and off the main thread: see ``userPath(home:)``.
     private var pathRead: [String]?
     private let targetRoots: [String]
+    private let checkoutRoots: [String]
     private let removeQuietAge: TimeInterval
     private let log: DiskActivityLog
     private let tombstones: DiskTombstones
@@ -764,6 +818,8 @@ public final class DiskActions: @unchecked Sendable {
     ///   default the login shell's PATH and the usual install folders, since
     ///   an app's own PATH is `/usr/bin:/bin:/usr/sbin:/sbin`.
     /// - `targetRoots`: `CARGO_TARGET_DIR` and the like, cleaned whole.
+    /// - `checkoutRoots`: the watched worktree and checkout folders, whose
+    ///   rows are searched for another folder using the same git record.
     /// - `removeQuietAge`: how long git must have been quiet in a worktree
     ///   before Remove (an agent works by absolute path, not with its cwd
     ///   inside, so its processes are not seen).
@@ -772,7 +828,7 @@ public final class DiskActions: @unchecked Sendable {
         owners: @escaping DiskProcesses.Reader = DiskProcesses.live,
         pathDirectories: [String]? = nil,
         loginShell: String? = getpwuid(getuid()).map { String(cString: $0.pointee.pw_shell) },
-        targetRoots: [String]? = nil, removeQuietAge: TimeInterval = 86_400,
+        targetRoots: [String]? = nil, checkoutRoots: [String] = [], removeQuietAge: TimeInterval = 86_400,
         log: DiskActivityLog? = nil, now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.home = DiskRoots.canonical(home) ?? home
@@ -785,6 +841,7 @@ public final class DiskActions: @unchecked Sendable {
         self.targetRoots = (targetRoots ?? [ProcessInfo.processInfo.environment["CARGO_TARGET_DIR"] ?? ""])
             .filter { !$0.isEmpty }.compactMap { DiskRoots.canonical($0) }
         self.removeQuietAge = removeQuietAge
+        self.checkoutRoots = checkoutRoots.compactMap { DiskRoots.canonical($0) }
         let log = log ?? .standard(home: home)
         self.log = log
         tombstones = DiskTombstones(
@@ -871,6 +928,16 @@ public final class DiskActions: @unchecked Sendable {
         check.identity = DiskIdentity(path)
         guard readGit(&check, in: path) else { return check }
         check.merged = merged(check, fresh: fresh)
+        if let gitDirectory = check.gitDirectory {
+            let sharing = foldersUsing(gitDirectory, besides: path)
+            if !sharing.isEmpty { check.refusals.append(.recordShared([path] + sharing)) }
+        }
+        if let gitDirectory = check.gitDirectory {
+            check.historyOnly = historyOnly(path, reflog: gitDirectory + "/logs/HEAD")
+            if check.historyOnly == nil {
+                check.refusals.append(.git("this worktree's history could not be read"))
+            }
+        }
         if check.merged == nil { check.refusals.append(.notMerged) }
         if let quiet = check.quietFor, quiet < removeQuietAge {
             check.refusals.append(.recentlyActive(quiet))
@@ -940,14 +1007,69 @@ public final class DiskActions: @unchecked Sendable {
         let branch = git.run(directory, ["symbolic-ref", "--quiet", "--short", "HEAD"])
         if branch.status == 0 { check.branch = branch.output.trimmingCharacters(in: .whitespacesAndNewlines) }
         readStatus(&check, in: directory)
-        let written = [gitDir + "/index", gitDir + "/HEAD", gitDir + "/logs/HEAD", gitDir].compactMap {
-            path -> Date? in
+        check.quietFor = Self.lastWorked(gitDir).map { now().timeIntervalSince($0) }
+        return true
+    }
+
+    /// How many commits only this worktree's reflog reaches: every commit its
+    /// HEAD has pointed at, less what any ref (every branch, tag, stash and
+    /// every worktree's HEAD) still reaches. Removing the worktree removes
+    /// the reflog and with it the only way back to them. Nil when git could
+    /// not answer.
+    func historyOnly(_ directory: String, reflog: String) -> Int? {
+        guard FileManager.default.fileExists(atPath: reflog) else { return 0 }
+        guard let text = try? String(contentsOfFile: reflog, encoding: .utf8) else { return nil }
+        var commits: [String] = []
+        var seen: Set<String> = []
+        for line in text.split(separator: "\n") {
+            for field in line.split(separator: " ", maxSplits: 2).prefix(2)
+            where field.count >= 40 && field.contains(where: { $0 != "0" })
+                && seen.insert(String(field)).inserted
+            {
+                commits.append(String(field))
+            }
+        }
+        guard !commits.isEmpty else { return 0 }
+        // A commit `git gc` already pruned is skipped, not an error.
+        let count = git.run(
+            directory, ["rev-list", "--count", "--ignore-missing"] + commits + ["--not", "--all"])
+        guard count.status == 0 else { return nil }
+        return Int(count.output.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    /// When the worktree itself last did something git records: the newest
+    /// entry in its reflog (a commit, checkout, reset, rebase), its index
+    /// (an add, a status that refreshed it) and its HEAD file. Never the
+    /// reflog file's or the record folder's own mtime: `git gc` and
+    /// `git maintenance` in the main repository rewrite every linked
+    /// worktree's `logs/HEAD` (expiring entries) and with it both mtimes, so
+    /// a worktree untouched for weeks would read as worked on an hour ago.
+    static func lastWorked(_ gitDir: String) -> Date? {
+        let mtimes = [gitDir + "/index", gitDir + "/HEAD"].compactMap { path -> Date? in
             var info = stat()
             guard lstat(path, &info) == 0 else { return nil }
             return Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec))
-        }.max()
-        check.quietFor = written.map { now().timeIntervalSince($0) }
-        return true
+        }
+        return (mtimes + [newestReflogEntry(gitDir + "/logs/HEAD")].compactMap { $0 }).max()
+    }
+
+    /// The time of a reflog's last entry,
+    /// `<old> <new> <name> <<email>> <seconds> <zone>\t<message>`, read from
+    /// the file's tail only.
+    static func newestReflogEntry(_ path: String) -> Date? {
+        guard let file = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? file.close() }
+        guard let size = try? file.seekToEnd(),
+            (try? file.seek(toOffset: size > 4096 ? size - 4096 : 0)) != nil,
+            let data = try? file.readToEnd()
+        else { return nil }
+        let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
+        guard let last = lines.last, let head = last.split(separator: "\t", maxSplits: 1).first else {
+            return nil
+        }
+        let fields = head.split(separator: " ")
+        guard fields.count >= 2, let seconds = TimeInterval(fields[fields.count - 2]) else { return nil }
+        return Date(timeIntervalSince1970: seconds)
     }
 
     /// The `gitdir` file of a worktree's administrative folder, made
@@ -1007,13 +1129,16 @@ public final class DiskActions: @unchecked Sendable {
 
     /// Untracked files outside build output are dirty, as is any change to a
     /// tracked one or a submodule; a stash is not (it lives in the main
-    /// repository). Gitignored files outside build output are listed. Edits
+    /// repository). Gitignored files outside build output are listed: with
+    /// `--ignored=matching` an ignored folder is one entry (`cache/`) and git
+    /// does not walk inside it (1 s against 29-39 s on a large worktree, past
+    /// the 30 s deadline). Edits
     /// git is told not to look at are found from the index's own flags.
     func readStatus(_ check: inout DiskRemoveCheck, in directory: String) {
         let status = git.run(
             directory,
             [
-                "status", "--porcelain=v1", "-z", "--ignored", "--untracked-files=normal",
+                "status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal",
                 "--ignore-submodules=none",
             ])
         guard status.status == 0 else {
@@ -1097,6 +1222,7 @@ public final class DiskActions: @unchecked Sendable {
             check.refusals.append(.changedSinceShown(change))
         }
         if shown == nil, !automatic { check.refusals.append(.changedSinceShown("nothing was shown")) }
+        if automatic, let count = check.historyOnly, count > 0 { check.refusals.append(.historyOnly(count)) }
         guard automatic ? check.removableAutomatically : check.removable,
             let gitDirectory = check.gitDirectory
         else { return check }
@@ -1544,11 +1670,15 @@ public final class DiskActions: @unchecked Sendable {
                 check.refusals.append(.copyOfAnotherWorktree(check.record ?? "no record"))
             }
             // A copy put back at the original name (cp -R) points at this same
-            // record: deleting it would leave that worktree with no git.
-            if let user = Self.gitFileTarget(kept.original),
-                DiskRoots.canonical(user) == DiskRoots.canonical(check.gitDirectory ?? "")
-            {
-                check.refusals.append(.recordInUse(kept.original))
+            // record, as may a copy anywhere else: deleting it would leave
+            // that folder with no git.
+            if let gitDirectory = check.gitDirectory {
+                let users = foldersUsing(gitDirectory, besides: tomb)
+                if users.contains(DiskRoots.canonical(kept.original) ?? kept.original) {
+                    check.refusals.append(.recordInUse(kept.original))
+                } else if !users.isEmpty {
+                    check.refusals.append(.recordShared([tomb] + users))
+                }
             }
             if merged(check, fresh: true) == nil { check.refusals.append(.notMerged) }
             if !check.ignored.isEmpty { check.refusals.append(.ignoredFiles(check.ignored)) }
@@ -1613,8 +1743,15 @@ public final class DiskActions: @unchecked Sendable {
                 refusals.append(.badTombstone("moved back, but still listed as kept: \(error)"))
             }
             if Self.isWorktree(target) {
-                let repair = git.run(target, ["worktree", "repair"])
-                if repair.status != 0 { refusals.append(.git("worktree repair failed in \(target)")) }
+                // A copy at the original name (or anywhere watched) uses the
+                // same record: `repair` would point it at whichever folder ran
+                // it, so neither is repaired and the person is told.
+                let sharing = Self.gitFileTarget(target).map { foldersUsing($0, besides: target) } ?? []
+                if !sharing.isEmpty {
+                    refusals.append(.recordShared([target] + sharing))
+                } else if git.run(target, ["worktree", "repair"]).status != 0 {
+                    refusals.append(.git("worktree repair failed in \(target)"))
+                }
             }
             return (target, refusals)
         }
@@ -1629,6 +1766,29 @@ public final class DiskActions: @unchecked Sendable {
             )
         }
         return (nil, [.moveFailed("no free name beside \(kept.original): \(why)")])
+    }
+
+    /// The folders other than `folder` whose `.git` file names the record
+    /// `gitDir`: the rows of every watched checkout root and the folders
+    /// beside `folder` (where a `cp -R` copy usually lands). One small read
+    /// per folder that has a `.git` file.
+    func foldersUsing(_ gitDir: String, besides folder: String) -> [String] {
+        let record = DiskRoots.canonical(gitDir) ?? gitDir
+        let own = DiskRoots.canonical(folder) ?? folder
+        var parents = checkoutRoots
+        parents.append((own as NSString).deletingLastPathComponent)
+        var found: [String] = []
+        for parent in Set(parents).sorted() {
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: parent)) ?? [] {
+                let candidate = parent + "/" + name
+                guard candidate != own, !found.contains(candidate),
+                    let target = Self.gitFileTarget(candidate),
+                    (DiskRoots.canonical(target) ?? target) == record
+                else { continue }
+                found.append(candidate)
+            }
+        }
+        return found
     }
 
     /// Where a worktree's `.git` file points (`gitdir: <path>`), made

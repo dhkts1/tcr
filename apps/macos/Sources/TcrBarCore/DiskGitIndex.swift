@@ -3,12 +3,11 @@ import Foundation
 /// What a checkout's git index says about it, read without running `git`.
 ///
 /// The Disk tab never walks tracked source (Gil, 2026-12-14: "walk only the
-/// changed"). A row's source size is the sum of the index's per-file sizes:
-/// logical bytes of tracked files, an estimate, and labelled as one. The
-/// index also names what IS walked: every top-level entry it does not list
-/// (untracked, so build output or leftovers), and the build directories
-/// beside each manifest it lists (`apps/macos/Package.swift` puts
-/// `apps/macos/.build` on the list).
+/// changed"). The sum of the index's per-file sizes (logical bytes of tracked
+/// files, an estimate) is the "source" line of an opened row; the row's size
+/// itself is the kernel's whole-folder reading. The index also names where
+/// build and dependency folders can sit: beside any tracked folder, at any
+/// depth (`apps/macos/.build`, `tools/x/.venv`).
 public struct GitIndexSummary: Codable, Equatable, Sendable {
     public var indexPath: String
     public var indexModified: Date
@@ -17,11 +16,9 @@ public struct GitIndexSummary: Codable, Equatable, Sendable {
     public var trackedBytes: Int64
     /// First path component of every tracked path.
     public var topLevel: Set<String>
-    /// Directories, relative to the checkout, holding `Cargo.toml`,
-    /// `Package.swift` or `package.json`; `""` is the checkout itself.
-    public var manifestDirectories: Set<String>
-
-    static let manifests: Set<String> = ["Cargo.toml", "Package.swift", "package.json"]
+    /// Every directory holding a tracked path, relative to the checkout
+    /// (`""`, the checkout itself, included).
+    public var directories: Set<String>
 }
 
 public enum GitIndexError: Error, Equatable {
@@ -89,7 +86,7 @@ public enum GitIndexReader {
             let count = Int(u32(8))
             var summary = GitIndexSummary(
                 indexPath: "", indexModified: .distantPast, entries: count, trackedBytes: 0, topLevel: [],
-                manifestDirectories: [])
+                directories: [""])
             var offset = 12
             var previous: [UInt8] = []
             for _ in 0..<count {
@@ -138,8 +135,11 @@ public enum GitIndexReader {
                 let path = String(decoding: name, as: UTF8.self)
                 let parts = path.split(separator: "/", maxSplits: Int.max, omittingEmptySubsequences: false)
                 summary.topLevel.insert(String(parts[0]))
-                if let last = parts.last, GitIndexSummary.manifests.contains(String(last)) {
-                    summary.manifestDirectories.insert(parts.dropLast().joined(separator: "/"))
+                // Every folder above the path: prefixes are shared, so a set
+                // insert per level, stopping at the first one already there.
+                var folder = parts.dropLast()
+                while !folder.isEmpty, summary.directories.insert(folder.joined(separator: "/")).inserted {
+                    folder = folder.dropLast()
                 }
             }
             return offset <= raw.count ? summary : nil

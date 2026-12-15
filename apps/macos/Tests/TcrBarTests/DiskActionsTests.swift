@@ -85,11 +85,11 @@ final class DiskActionsTests: XCTestCase {
     private func actions(
         owners: @escaping DiskProcesses.Reader = { _, _ in [] },
         pulls: @escaping DiskMergedPulls = { _, _ in nil },
-        path: [String]? = [], targets: [String] = [], quiet: TimeInterval = 0
+        path: [String]? = [], targets: [String] = [], checkouts: [String] = [], quiet: TimeInterval = 0
     ) -> DiskActions {
         DiskActions(
             home: root + "/home", git: DiskGit(run: Self.gitRun), mergedPulls: pulls, owners: owners,
-            pathDirectories: path, targetRoots: targets, removeQuietAge: quiet,
+            pathDirectories: path, targetRoots: targets, checkoutRoots: checkouts, removeQuietAge: quiet,
             log: DiskActivityLog(url: URL(fileURLWithPath: root + "/state/activity.jsonl")))
     }
 
@@ -161,6 +161,8 @@ final class DiskActionsTests: XCTestCase {
             Self.gitRun(worktree, ["status", "--porcelain"]).output.trimmingCharacters(
                 in: .whitespacesAndNewlines),
             "M feature.txt", "the original lost its record or index")
+        // The original, too, stays: removing it would take the copy's git.
+        XCTAssertTrue(act.checkRemove(worktree).refusals.contains(.recordShared([worktree, copy])))
     }
 
     /// git 2.48's `worktree.useRelativePaths` writes the record's back-pointer
@@ -283,6 +285,46 @@ final class DiskActionsTests: XCTestCase {
         XCTAssertEqual(later.checkRemove(worktree).refusals, [])
     }
 
+    /// `git gc` in the main repository rewrites every linked worktree's
+    /// reflog file (and with it the record folder's mtime): that is not the
+    /// worktree working, and its quiet age must not move.
+    func testGitGcInTheMainRepositoryDoesNotMakeAWorktreeRecentlyActive() throws {
+        let (main, worktree) = try makeWorktree()
+        try merge(main)
+        let daysAgo = Date().addingTimeInterval(-5 * 86_400)
+        try write(worktree + "/later.txt", "later\n")
+        try git(worktree, "add", "later.txt")
+        let commit = DiskGit.spawn(
+            "/usr/bin/git",
+            [
+                "-C", worktree, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m",
+                "later",
+            ],
+            environment: [
+                "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_COMMITTER_DATE": "\(Int(daysAgo.timeIntervalSince1970)) +0000",
+            ])
+        XCTAssertEqual(commit.status, 0)
+        try merge(main)
+        let record = Self.gitRun(worktree, ["rev-parse", "--absolute-git-dir"]).output
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        for path in [record + "/index", record + "/HEAD", record + "/logs/HEAD", record] {
+            try FileManager.default.setAttributes([.modificationDate: daysAgo], ofItemAtPath: path)
+        }
+        let act = actions(quiet: 86_400)
+        let before = try XCTUnwrap(act.checkRemove(worktree).quietFor)
+        XCTAssertGreaterThan(before, 4 * 86_400)
+        try git(main, "gc", "-q")
+        var info = stat()
+        XCTAssertEqual(lstat(record + "/logs/HEAD", &info), 0)
+        XCTAssertLessThan(
+            Date().timeIntervalSince1970 - TimeInterval(info.st_mtimespec.tv_sec), 3_600,
+            "gc no longer rewrites the reflog: this test no longer reproduces the bug")
+        let after = act.checkRemove(worktree)
+        XCTAssertEqual(try XCTUnwrap(after.quietFor), before, accuracy: 60)
+        XCTAssertEqual(after.refusals, [])
+    }
+
     /// Ignored files outside build output are listed and block an automatic
     /// removal; a removal by hand, after the sheet showed them, goes ahead.
     func testIgnoredFilesBlockAnAutomaticRemovalAndGoByHandOnceShown() throws {
@@ -305,6 +347,60 @@ final class DiskActionsTests: XCTestCase {
         act.waitForDeletes()
         XCTAssertFalse(
             FileManager.default.fileExists(atPath: worktree), "a removal by hand of what was shown")
+    }
+
+    /// git lists an ignored folder as one entry and does not walk inside it
+    /// (`--ignored=matching`): a worktree with a large ignored tree answers in
+    /// a second, not past the deadline. The folder is named as a folder.
+    func testAnIgnoredFolderIsOneEntryGitDoesNotWalk() throws {
+        let (main, worktree) = try makeWorktree()
+        try write(worktree + "/.gitignore", "cache/\n")
+        try git(worktree, "add", ".gitignore")
+        try git(worktree, "commit", "-q", "-m", "ignore")
+        try merge(main)
+        try write(worktree + "/cache/a/1", "x")
+        try write(worktree + "/cache/b/2", "x")
+        final class Asked: @unchecked Sendable { var status: [String] = [] }
+        let asked = Asked()
+        let act = DiskActions(
+            home: root + "/home",
+            git: DiskGit { directory, arguments in
+                if arguments.first == "status" { asked.status = arguments }
+                return Self.gitRun(directory, arguments)
+            }, mergedPulls: { _, _ in nil }, owners: { _, _ in [] }, pathDirectories: [], removeQuietAge: 0,
+            log: DiskActivityLog(url: URL(fileURLWithPath: root + "/state/activity.jsonl")))
+        let check = act.checkRemove(worktree)
+        XCTAssertTrue(asked.status.contains("--ignored=matching"), "\(asked.status)")
+        XCTAssertEqual(check.ignored, ["cache/"])
+        XCTAssertFalse(check.removableAutomatically)
+        XCTAssertEqual(
+            DiskRemoveCheck.ignoredText(["cache/", "local.env", "a.env"]),
+            "2 ignored files and 1 ignored folder with everything inside")
+    }
+
+    /// A commit reset away lives only in the worktree's reflog, which Remove
+    /// deletes: the sheet counts it, an automatic removal refuses, a removal
+    /// by hand after the sheet goes ahead.
+    func testCommitsOnlyTheWorktreesHistoryReachesAreCountedAndBlockAnAutomaticRemoval() throws {
+        let (main, worktree) = try makeWorktree()
+        try merge(main)
+        let act = actions()
+        XCTAssertEqual(act.checkRemove(worktree).historyOnly, 0)
+        try write(worktree + "/scratch.txt", "try\n")
+        try git(worktree, "add", "scratch.txt")
+        try git(worktree, "commit", "-q", "-m", "scratch")
+        try git(worktree, "reset", "-q", "--hard", "HEAD~1")
+        let shown = act.checkRemove(worktree)
+        XCTAssertEqual(shown.historyOnly, 1)
+        XCTAssertTrue(shown.removable)
+        XCTAssertFalse(shown.removableAutomatically)
+        let automatic = act.remove(worktree, shown: nil, automatic: true)
+        XCTAssertEqual(automatic.refusals, [.historyOnly(1)])
+        act.waitForDeletes()
+        XCTAssertTrue(FileManager.default.fileExists(atPath: worktree))
+        XCTAssertEqual(act.remove(worktree, shown: shown, automatic: false).refusals, [])
+        act.waitForDeletes()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: worktree))
     }
 
     /// The confirm deletes only what the sheet showed: an ignored file written
@@ -466,25 +562,74 @@ final class DiskActionsTests: XCTestCase {
         XCTAssertTrue(try DiskProcesses.processTable().contains { $0.pid == 1 && $0.uid == 0 })
     }
 
-    /// A blind read is tried once more before it refuses: a process that
-    /// was exiting, or a passing `ps`, is gone by then. Twice blind refuses.
-    func testABlindReadIsTriedOnceMore() throws {
+    /// A process that cannot be read is read again: one that reads on a
+    /// later try counts, one that has exited by then is gone (not blind), and
+    /// only one still alive and still unreadable after every re-read makes
+    /// the read blind.
+    func testAnUnreadableProcessIsReadAgainAndOnlyALiveOneStaysBlind() throws {
+        let me = getuid()
+        let table = { [DiskProcessEntry(pid: 4242, parent: 1, uid: me, name: "bash")] }
         final class Count: @unchecked Sendable { var reads = 0 }
-        let once = Count()
-        let answer = try DiskProcesses.retrying(pause: 1_000) { () -> [DiskOwner] in
-            once.reads += 1
-            if once.reads == 1 { throw DiskProcesses.Blind(reason: "a ps passing by") }
-            return []
+        func owners(failing: Int, alive: Bool) -> (Result<[DiskOwner], Error>, Int) {
+            let count = Count()
+            let result = Result {
+                try DiskProcesses.owners(
+                    inside: [root], arguments: false, table: table, program: { _ in "/bin/bash" },
+                    alive: { _ in alive }, pauses: [1, 1, 1],
+                    read: { pid, name, _, _ in
+                        count.reads += 1
+                        if count.reads <= failing {
+                            throw DiskProcesses.Blind(reason: "memory map of \(pid)")
+                        }
+                        return [DiskOwner(pid: pid, name: name, hold: .cwd, path: self.root)]
+                    })
+            }
+            return (result, count.reads)
         }
-        XCTAssertEqual(answer, [])
-        XCTAssertEqual(once.reads, 2)
-        let always = Count()
-        XCTAssertThrowsError(
-            try DiskProcesses.retrying(pause: 1_000) { () -> [DiskOwner] in
-                always.reads += 1
-                throw DiskProcesses.Blind(reason: "still there")
-            })
-        XCTAssertEqual(always.reads, 2)
+        let (third, thirdReads) = owners(failing: 2, alive: true)
+        XCTAssertEqual(try third.get().map(\.pid), [4242], "a process read on its third try")
+        XCTAssertEqual(thirdReads, 3)
+        let (exited, exitedReads) = owners(failing: 10, alive: false)
+        XCTAssertEqual(try exited.get(), [], "an exited process made the read blind")
+        XCTAssertEqual(exitedReads, 1)
+        let (stuck, stuckReads) = owners(failing: 10, alive: true)
+        XCTAssertThrowsError(try stuck.get())
+        XCTAssertEqual(stuckReads, 4, "one read and three re-reads")
+    }
+
+    /// A root `ps` that had just finished: its program no longer reads, and
+    /// `kill(pid, 0)` still answers 0 for the zombie. It is gone, not blind;
+    /// the same `ps` caught between its start and its program read passes
+    /// on the re-read.
+    func testARootPsThatJustFinishedIsGoneNotBlind() throws {
+        let table = {
+            [
+                DiskProcessEntry(pid: 4243, parent: getpid(), uid: 0, name: "ps"),
+                DiskProcessEntry(pid: getpid(), parent: 1, uid: getuid(), name: "xctest"),
+            ]
+        }
+        XCTAssertEqual(
+            try DiskProcesses.owners(
+                inside: [root], arguments: false, table: table, program: { _ in nil }, alive: { _ in false },
+                pauses: [1, 1, 1]), [])
+        final class Count: @unchecked Sendable { var reads = 0 }
+        let count = Count()
+        XCTAssertEqual(
+            try DiskProcesses.owners(
+                inside: [root], arguments: false, table: table,
+                program: { _ in
+                    count.reads += 1
+                    return count.reads == 1 ? nil : "/bin/ps"
+                }, alive: { _ in true }, pauses: [1, 1, 1]), [])
+        // A child that has exited (and been reaped) reads as not running.
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try child.run()
+        usleep(200_000)
+        XCTAssertFalse(DiskProcesses.running(child.processIdentifier))
+        XCTAssertTrue(DiskProcesses.running(getpid()))
+        XCTAssertTrue(DiskProcesses.running(1), "another user's live process reads as running")
+        child.waitUntilExit()
     }
 
     /// EPERM is skipped only in a system program.
@@ -892,6 +1037,48 @@ final class DiskActionsTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: tomb))
     }
 
+    /// A worktree with a copy in another watched folder keeps its record:
+    /// Remove would leave the copy with no git.
+    func testAWorktreeWithACopyElsewhereIsNotRemoved() throws {
+        let (main, worktree) = try makeWorktree()
+        try merge(main)
+        let elsewhere = root + "/elsewhere"
+        try FileManager.default.createDirectory(atPath: elsewhere, withIntermediateDirectories: true)
+        try copyTree(worktree, to: elsewhere + "/feat")
+        XCTAssertTrue(actions().checkRemove(worktree).removable, "not watched, so not seen")
+        let act = actions(checkouts: [elsewhere])
+        let check = act.checkRemove(worktree)
+        XCTAssertTrue(
+            check.refusals.contains(.recordShared([worktree, elsewhere + "/feat"])), "\(check.refusals)")
+        act.remove(worktree, shown: check, automatic: false)
+        act.waitForDeletes()
+        XCTAssertEqual(Self.gitRun(elsewhere + "/feat", ["status", "--porcelain"]).status, 0)
+    }
+
+    /// Move back while a copy sits at the original name: the tombstone goes
+    /// to `<name>-restored`, and `git worktree repair` is not run, since it
+    /// would hand the one record to whichever folder ran it.
+    func testMoveBackBesideACopyAtTheOriginalNameLeavesTheRecordAlone() throws {
+        let (main, worktree) = try makeWorktree()
+        try merge(main)
+        let tomb = root + "/worktrees/" + DiskActions.tombstonePrefix + "feat-0A1B2C3D"
+        try FileManager.default.moveItem(atPath: worktree, toPath: tomb)
+        try copyTree(tomb, to: worktree)
+        let kept = [DiskKeptTombstone(path: tomb, original: worktree, reason: "test", at: Date())]
+        try FileManager.default.createDirectory(atPath: root + "/state", withIntermediateDirectories: true)
+        try JSONEncoder().encode(kept).write(
+            to: URL(fileURLWithPath: root + "/state/disk-kept-tombstones.json"))
+        let record = Self.gitRun(worktree, ["rev-parse", "--absolute-git-dir"]).output
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let backlink = try String(contentsOfFile: record + "/gitdir", encoding: .utf8)
+        let (to, refusals) = actions().moveBackKept(tomb)
+        XCTAssertEqual(to, worktree + "-restored")
+        XCTAssertEqual(refusals, [.recordShared([worktree + "-restored", worktree])])
+        XCTAssertEqual(
+            try String(contentsOfFile: record + "/gitdir", encoding: .utf8), backlink,
+            "git worktree repair ran and moved the record")
+    }
+
     /// A build folder goes back only under its own name: as `target-restored`
     /// nothing would know it as build output. While `target/` is taken it
     /// stays kept, where its row offers Delete.
@@ -935,6 +1122,16 @@ final class DiskActionsTests: XCTestCase {
     private func git(_ directory: String, _ arguments: String...) throws {
         let result = Self.gitRun(directory, arguments)
         XCTAssertEqual(result.status, 0, "git \(arguments) failed")
+    }
+
+    /// `cp -R`, the way a person copies a worktree.
+    private func copyTree(_ from: String, to: String) throws {
+        let cp = Process()
+        cp.executableURL = URL(fileURLWithPath: "/bin/cp")
+        cp.arguments = ["-R", from, to]
+        try cp.run()
+        cp.waitUntilExit()
+        XCTAssertEqual(cp.terminationStatus, 0)
     }
 
     private func write(_ path: String, _ text: String) throws {

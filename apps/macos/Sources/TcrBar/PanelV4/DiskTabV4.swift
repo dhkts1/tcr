@@ -211,7 +211,9 @@ final class DiskController: ObservableObject {
 
     private var liveActions: DiskActions {
         if let actions { return actions }
-        let made = DiskActions(home: NSHomeDirectory())
+        let made = DiskActions(
+            home: NSHomeDirectory(),
+            checkoutRoots: roots.roots.filter { $0.kind == .worktrees || $0.kind == .checkouts }.map(\.path))
         actions = made
         return made
     }
@@ -293,6 +295,8 @@ final class DiskController: ObservableObject {
     /// main thread, then show the confirm or the refusal.
     func ask(_ item: DiskItem) {
         guard !isPinned, !busy else { return }
+        // A leftover group from the cache has no member list yet.
+        guard item.ref.membersLoaded else { return }
         if let kept = keptTombstone(item) {
             sheet = .kept(item, kept, refusals: [])
             return
@@ -768,7 +772,7 @@ struct DiskTabV4: View {
             lines.append(("source", "tracked files, git index estimate", source))
         }
         if item.sourceEstimate != nil || !builds.isEmpty {
-            lines.append(("everything else", ".git and untracked", rest))
+            lines.append(("everything else", ".git, untracked files, block overhead", rest))
         }
         return VStack(alignment: .leading, spacing: V4.diskInsideGap) {
             ForEach(lines, id: \.key) { line in
@@ -864,7 +868,6 @@ struct DiskTabV4: View {
                 out.append(Chip(text: item.ref.memberCount > 0 ? "leftovers" : "cache", role: .neutral))
             }
         }
-        if item.sourceEstimate != nil { out.append(Chip(text: "estimate", pending: true)) }
         if item.method == .walkCapped { out.append(Chip(text: "at least", role: .warn)) }
         out += forecast(item)
         return out
@@ -999,8 +1002,12 @@ extension DiskTabV4 {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(controller.busy)
-        .help(style == .held ? "Why it stays" : "\(title) \(item.ref.name)")
+        // A leftover group from the cache lists its members at the first
+        // refresh: until then its button is there (no shift) and does nothing.
+        .disabled(controller.busy || !item.ref.membersLoaded)
+        .help(
+            !item.ref.membersLoaded
+                ? "Reading what is in it" : style == .held ? "Why it stays" : "\(title) \(item.ref.name)")
     }
 }
 
