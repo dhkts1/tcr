@@ -325,6 +325,75 @@ final class DiskActionsTests: XCTestCase {
         XCTAssertEqual(after.refusals, [])
     }
 
+    /// A reflog whose last entry does not read (cut off mid-append, or
+    /// longer than the tail read) is a worktree worked on now, not one whose
+    /// reflog is skipped for its older index and HEAD.
+    func testAnUnreadableLastReflogEntryReadsAsWorkedOnNow() throws {
+        let record = root + "/record"
+        let old = Date().addingTimeInterval(-5 * 86_400)
+        let now = Date()
+        try write(record + "/index", "x")
+        try write(record + "/HEAD", "ref: refs/heads/feat\n")
+        for path in [record + "/index", record + "/HEAD"] {
+            try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: path)
+        }
+        let a = String(repeating: "a", count: 40)
+        let b = String(repeating: "b", count: 40)
+        let entry = "\(a) \(b) t <t@example.com> \(Int(old.timeIntervalSince1970)) +0000\tcommit: x"
+        func worked(_ reflog: String) throws -> Date? {
+            try write(record + "/logs/HEAD", reflog)
+            return DiskActions.lastWorked(record, now: now)
+        }
+        XCTAssertEqual(
+            try worked(entry + "\n"),
+            Date(timeIntervalSince1970: TimeInterval(Int(old.timeIntervalSince1970))))
+        XCTAssertEqual(try worked(entry + "\n" + String(entry.dropLast(5))), now, "cut off mid-append")
+        let long =
+            "\(a) \(b) t <t@example.com> \(Int(old.timeIntervalSince1970)) +0000\tcommit: "
+            + String(repeating: "m", count: 5_000)
+        XCTAssertEqual(try worked(entry + "\n" + long + "\n"), now, "an entry longer than the tail read")
+        let longName =
+            "\(a) \(b) " + String(repeating: "n", count: 5_000)
+            + " <t@example.com> \(Int(old.timeIntervalSince1970)) +0000\tcommit: x"
+        XCTAssertEqual(try worked(entry + "\n" + longName + "\n"), now, "a tail that starts inside the entry")
+        XCTAssertEqual(try worked(""), now, "a reflog with no entry")
+    }
+
+    /// A 30,000-entry reflog over 15,000 commits nothing else reaches: past
+    /// the 4,096 arguments a launch takes (which raised an exception and took
+    /// TcrBar down), so the commits go to rev-list on stdin and all count.
+    func testAThirtyThousandEntryReflogIsCountedNotRefused() throws {
+        let (main, worktree) = try makeWorktree()
+        try merge(main)
+        // 15,000 real commits in one process, on a branch then deleted.
+        var stream = ""
+        for n in 1...15_000 {
+            stream +=
+                "commit refs/heads/scratch\nmark :\(n)\n"
+                + "committer t <t@example.com> 1700000000 +0000\ndata 1\nx\n\n"
+        }
+        let marks = root + "/marks"
+        let imported = DiskGit.spawn(
+            "/usr/bin/git", ["-C", main, "fast-import", "--quiet", "--export-marks=" + marks],
+            environment: ["GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"], timeout: 120,
+            input: Data(stream.utf8))
+        XCTAssertEqual(imported.status, 0, imported.output)
+        try git(main, "update-ref", "-d", "refs/heads/scratch")
+        let shas = try String(contentsOfFile: marks, encoding: .utf8).split(separator: "\n")
+            .compactMap { $0.split(separator: " ").last.map(String.init) }
+        XCTAssertEqual(shas.count, 15_000)
+        let record = Self.gitRun(worktree, ["rev-parse", "--absolute-git-dir"]).output
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let real = try String(contentsOfFile: record + "/logs/HEAD", encoding: .utf8)
+        let lines = (0..<30_000).map { k in
+            "\(shas[(k + 14_999) % 15_000]) \(shas[k % 15_000]) t <t@example.com> 1700000000 +0000\tcommit: old"
+        }
+        try write(record + "/logs/HEAD", lines.joined(separator: "\n") + "\n" + real)
+        let check = actions().checkRemove(worktree)
+        XCTAssertEqual(check.historyOnly, 15_000)
+        XCTAssertEqual(check.refusals, [])
+    }
+
     /// Ignored files outside build output are listed and block an automatic
     /// removal; a removal by hand, after the sheet showed them, goes ahead.
     func testIgnoredFilesBlockAnAutomaticRemovalAndGoByHandOnceShown() throws {
@@ -699,6 +768,46 @@ final class DiskActionsTests: XCTestCase {
     func testAChildPastItsDeadlineFails() {
         let result = DiskGit.spawn("/bin/sleep", ["5"], timeout: 0.3)
         XCTAssertEqual(result.status, DiskGit.timedOut)
+    }
+
+    /// A launch `Process` cannot make raises an Objective-C exception that
+    /// would take TcrBar (and the proxy) down: refused before it is tried,
+    /// as a failed run the callers turn into a refusal.
+    func testALaunchProcessCannotMakeIsRefusedNotRaised() {
+        let many = (0..<10_000).map { "/tmp/path-\($0)" }
+        let tooMany = DiskGit.spawn("/bin/echo", many)
+        XCTAssertEqual(tooMany.status, -1)
+        XCTAssertTrue(tooMany.output.contains("10000 arguments"), tooMany.output)
+        XCTAssertEqual(DiskGit.spawn("/bin/echo", ["a\0b"]).status, -1)
+        XCTAssertEqual(DiskGit.spawn(root + "/no-such-program", []).status, -1)
+        XCTAssertEqual(DiskGit.spawn("/bin/echo", ["x"], in: root + "/no-such-folder").status, -1)
+        XCTAssertEqual(DiskGit.spawn("/bin/echo", Array(many.prefix(DiskGit.maxArguments))).status, 0)
+        // A child that exits without reading its input: SIGPIPE would kill
+        // this process; the write fails instead and the run is a failure.
+        let unread = DiskGit.spawn("/usr/bin/true", [], input: Data(count: 8 << 20))
+        XCTAssertEqual(unread.status, -1, unread.output)
+    }
+
+    /// A child that exits while a grandchild still holds its output pipe
+    /// never reaches end of output: a failed run, not status 0 with empty
+    /// output (which a git status caller reads as "clean").
+    func testAChildWhoseGrandchildHoldsThePipeIsAFailure() {
+        let result = DiskGit.spawn("/bin/sh", ["-c", "sleep 8 & echo started"], timeout: 5)
+        XCTAssertEqual(result.status, -1, result.output)
+        XCTAssertTrue(result.output.contains("output incomplete"), result.output)
+    }
+
+    /// 10,000 untracked paths in a worktree: status answers on stdout, no
+    /// argument grows with them, and the check reads them all.
+    func testAWorktreeWithTenThousandUntrackedPathsIsRead() throws {
+        let (main, worktree) = try makeWorktree()
+        try merge(main)
+        for n in 0..<10_000 {
+            FileManager.default.createFile(atPath: worktree + "/loose-\(n).txt", contents: Data())
+        }
+        let check = actions().checkRemove(worktree)
+        XCTAssertEqual(check.dirty.count, 10_000)
+        XCTAssertEqual(check.refusals.count, 1, "\(check.refusals.prefix(2))")
     }
 
     // MARK: Clean
@@ -1077,6 +1186,24 @@ final class DiskActionsTests: XCTestCase {
         XCTAssertEqual(
             try String(contentsOfFile: record + "/gitdir", encoding: .utf8), backlink,
             "git worktree repair ran and moved the record")
+    }
+
+    /// Delete on a kept worktree tombstone counts what only its reflog
+    /// reaches, as Remove's sheet does.
+    func testAKeptWorktreeTombstoneCountsCommitsOnlyItsHistoryReaches() throws {
+        let (main, worktree) = try makeWorktree()
+        try merge(main)
+        try write(worktree + "/scratch.txt", "try\n")
+        try git(worktree, "add", "scratch.txt")
+        try git(worktree, "commit", "-q", "-m", "scratch")
+        try git(worktree, "reset", "-q", "--hard", "HEAD~1")
+        let tomb = root + "/worktrees/" + DiskActions.tombstonePrefix + "feat-0A1B2C3D"
+        try FileManager.default.moveItem(atPath: worktree, toPath: tomb)
+        let act = actions()
+        XCTAssertEqual(act.keptHistoryOnly(tomb), 1)
+        try write(root + "/repo/" + DiskActions.tombstonePrefix + "target-0A1B2C3D/CACHEDIR.TAG", "x")
+        XCTAssertEqual(
+            act.keptHistoryOnly(root + "/repo/" + DiskActions.tombstonePrefix + "target-0A1B2C3D"), 0)
     }
 
     /// A build folder goes back only under its own name: as `target-restored`

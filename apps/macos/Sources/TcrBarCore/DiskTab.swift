@@ -5,6 +5,21 @@ import Foundation
 /// the totals per root and the texts. No view and no I/O but ``DiskVolume``,
 /// so the rules are tested here and the view only lays them out.
 public enum DiskTab {
+    /// An opened row's line for one build or dependency folder: what it is,
+    /// and its bytes when known.
+    public static func buildLine(_ output: BuildOutput) -> (detail: String, bytes: Int64?) {
+        if output.fromPackageCache == true {
+            return ("clones of the package store, frees about nothing", nil)
+        }
+        if output.notSized == true { return ("dependencies, sized when you measure", nil) }
+        return (output.kind.rawValue, output.allocated)
+    }
+
+    /// A row whose size leaves out a dependency folder not yet sized.
+    public static func sizeIsAtLeast(_ item: DiskItem) -> Bool {
+        item.method == .walkCapped || item.buildOutputs.contains { $0.notSized == true }
+    }
+
     /// "48.6 GB", "812 MB", "4 KB": decimal units, as Finder counts, at most
     /// "999.9 GB" wide (the size column is sized from that string).
     public static func sizeText(_ bytes: Int64) -> String {

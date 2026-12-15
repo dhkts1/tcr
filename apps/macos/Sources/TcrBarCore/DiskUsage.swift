@@ -44,6 +44,10 @@ public struct BuildOutput: Codable, Equatable, Sendable {
     /// sampled and not walked: deleting it frees about nothing, and its size
     /// is not known. `nil` when walked.
     public var fromPackageCache: Bool?
+    /// A dependency folder (`node_modules`, `.venv`) of real copies, which a
+    /// background pass does not walk (one could take 3 to 20 s of kernel
+    /// time, 2026-12-15). "Measure freed" walks it. `nil` when sized.
+    public var notSized: Bool?
 
     public init(relativePath: String, kind: BuildOutputKind, allocated: Int64, freed: Int64) {
         self.relativePath = relativePath
@@ -459,7 +463,9 @@ extension DiskItem {
 }
 
 extension BuildOutput {
-    enum CodingKeys: String, CodingKey { case relativePath, kind, allocated, freed, fromPackageCache }
+    enum CodingKeys: String, CodingKey {
+        case relativePath, kind, allocated, freed, fromPackageCache, notSized
+    }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -468,6 +474,7 @@ extension BuildOutput {
         allocated = try c.decodeIfPresent(Int64.self, forKey: .allocated) ?? 0
         freed = try c.decodeIfPresent(Int64.self, forKey: .freed) ?? 0
         fromPackageCache = try c.decodeIfPresent(Bool.self, forKey: .fromPackageCache)
+        notSized = try c.decodeIfPresent(Bool.self, forKey: .notSized)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -477,5 +484,6 @@ extension BuildOutput {
         if allocated != 0 { try c.encode(allocated, forKey: .allocated) }
         if freed != 0 { try c.encode(freed, forKey: .freed) }
         try c.encodeIfPresent(fromPackageCache, forKey: .fromPackageCache)
+        try c.encodeIfPresent(notSized, forKey: .notSized)
     }
 }

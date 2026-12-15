@@ -152,6 +152,37 @@ final class DiskTabTests: XCTestCase {
         XCTAssertTrue(tab.contains("guard item.ref.membersLoaded else { return }"))
     }
 
+    /// The kept tombstone's sheet is built from the count of commits only
+    /// its history reaches, read when the row's button is pressed.
+    func testTheKeptSheetShowsCommitsOnlyItsHistoryReaches() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/TcrBar").standardized
+        let tab = try String(
+            contentsOf: root.appendingPathComponent("PanelV4/DiskTabV4.swift"), encoding: .utf8)
+        let sheet = try String(
+            contentsOf: root.appendingPathComponent("PanelV4/DiskSheetView.swift"), encoding: .utf8)
+        XCTAssertTrue(tab.contains("actions.keptHistoryOnly(kept.path)"))
+        XCTAssertTrue(tab.contains("sheet = .kept(item, kept, refusals: [], historyOnly: history)"))
+        XCTAssertTrue(sheet.contains("history.map(DiskRemoveCheck.historyOnlyText)"))
+    }
+
+    /// One scanner, so one event stream, in the process: a rebuilt panel's
+    /// controller closes the older one's, and a dropped controller closes
+    /// its own.
+    func testOneControllerHoldsTheScannerAndADroppedOneClosesIt() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/TcrBar").standardized
+        let tab = try String(
+            contentsOf: root.appendingPathComponent("PanelV4/DiskTabV4.swift"), encoding: .utf8)
+        XCTAssertTrue(tab.contains("if let other = Self.holder, other !== self { other.closeScanner() }"))
+        XCTAssertTrue(tab.contains("static var isOpen: Bool { holder?.scanner != nil }"))
+        let deinitBody = try XCTUnwrap(tab.range(of: "    deinit {"))
+        XCTAssertNotNil(
+            tab.range(of: "scanner?.close()", range: deinitBody.upperBound..<tab.endIndex).map {
+                tab.distance(from: deinitBody.upperBound, to: $0.lowerBound) < 400
+            } == true ? true : nil, "deinit does not close the scanner")
+    }
+
     // MARK: Automatic cleaning's status line
 
     func testTheAutoCleanLineSaysPausedLowOrWhatTheWeekFreed() {

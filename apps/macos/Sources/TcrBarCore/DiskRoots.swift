@@ -75,7 +75,26 @@ public struct DiskLeftoverPattern: Codable, Hashable, Sendable {
 /// entry of "other" at or above the size floor is lifted out as its own row
 /// when "other" is sized (``DiskScanner``).
 public struct DiskRoots: Sendable {
-    public var roots: [DiskRoot]
+    public var roots: [DiskRoot] {
+        didSet { setMatchOrder() }
+    }
+    /// The roots longest path first, each with its path's bytes: what
+    /// ``rowPath(for:)`` compares, made once per change of `roots`.
+    private var matchOrder: [DiskRoot] = []
+    /// Every root path's bytes end to end, and each one's place in it: plain
+    /// values, so a compare retains nothing.
+    private var matchBlob: [UInt8] = []
+    private var matchSpans: [(start: Int, count: Int, isItself: Bool)] = []
+
+    private mutating func setMatchOrder() {
+        matchOrder = roots.sorted { $0.path.utf8.count > $1.path.utf8.count }
+        matchBlob = []
+        matchSpans = []
+        for root in matchOrder {
+            matchSpans.append((matchBlob.count, root.path.utf8.count, root.isItself))
+            matchBlob += root.path.utf8
+        }
+    }
 
     /// The name of a root's row for everything not otherwise a row.
     public static let restName = "other"
@@ -93,6 +112,8 @@ public struct DiskRoots: Sendable {
                 DiskRoot(kind: root.kind, path: $0, isItself: root.isItself, patterns: root.patterns)
             }
         }
+        // `didSet` does not run in an initializer.
+        setMatchOrder()
     }
 
     /// This Mac's roots: worktrees, checkouts, `CARGO_TARGET_DIR`, the cache
@@ -243,16 +264,49 @@ public struct DiskRoots: Sendable {
 
     /// The row a changed path belongs to, by prefix: the root, then the
     /// path's first component under it. `nil` for a path outside every root.
+    ///
+    /// Called for every live event, thousands a second under a busy
+    /// `~/worktrees`: it compares bytes against ``matchOrder`` (the roots,
+    /// longest first, sorted once when they are set) and builds a string only
+    /// for its answer. Sorting the roots by `String.count` on every call cost
+    /// a third of a core on a live Mac (2026-12-15).
     public func rowPath(for path: String) -> (root: DiskRoot, row: String)? {
-        for root in roots.sorted(by: { $0.path.count > $1.path.count }) {
-            if path == root.path { return (root, root.path) }
-            guard path.hasPrefix(root.path + "/") else { continue }
-            if root.isItself { return (root, root.path) }
-            let rest = path.dropFirst(root.path.count + 1)
-            let first = rest.split(separator: "/", maxSplits: 1).first.map(String.init) ?? String(rest)
-            return (root, root.path + "/" + first)
+        rowSlice(for: path).map { (matchOrder[$0.root], String($0.row)) }
+    }
+
+    /// ``rowPath(for:)`` without building a string: the root's index in
+    /// ``matchOrder`` and the row's path as a slice of `path`. The live
+    /// stream's hot path, where most events fall in a row already noted.
+    func rowSlice(for path: String) -> (root: Int, row: Substring)? {
+        var path = path
+        guard let (index, end) = path.withUTF8({ match($0) }) else { return nil }
+        guard let end else { return (index, Substring(matchOrder[index].path)) }
+        // `end` falls on a "/", so the index is a character boundary.
+        return (index, path[..<path.utf8.index(path.utf8.startIndex, offsetBy: end)])
+    }
+
+    /// Which root (an index into ``matchOrder``) holds the path, and where its
+    /// row's path ends (`nil`: the row is the root itself). Concrete over a
+    /// buffer, so even an unoptimized build compares bytes in a plain loop.
+    private func match(_ bytes: UnsafeBufferPointer<UInt8>) -> (Int, Int?)? {
+        let slash = UInt8(ascii: "/")
+        let count = bytes.count
+        guard let base = bytes.baseAddress else { return nil }
+        return matchBlob.withUnsafeBufferPointer { blob -> (Int, Int?)? in
+            guard let blobBase = blob.baseAddress else { return nil }
+            for index in 0..<matchSpans.count {
+                let span = matchSpans[index]
+                let n = span.count
+                guard count >= n else { continue }
+                if count > n, base[n] != slash { continue }
+                guard memcmp(base, blobBase + span.start, n) == 0 else { continue }
+                if count == n || span.isItself { return (index, nil) }
+                var end = n + 1
+                while end < count, base[end] != slash { end += 1 }
+                return (index, end)
+            }
+            return nil
         }
-        return nil
     }
 }
 

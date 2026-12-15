@@ -8,13 +8,14 @@ import Foundation
 ///       "rows": [ { "ref": { "path", "kind", "name"?, "memberCount"?, "linkTarget"? },
 ///                   "touched", "size"?, "method"?: "walk" | "walkCapped" (absent: "dirStats"),
 ///                   "scannedAt"?, "signalAtScan"?, "sourceEstimate"?,
-///                   "buildOutputs"?: [ { "relativePath", "kind", "allocated"?, "fromPackageCache"? } ],
+///                   "buildOutputs"?: [ { "relativePath", "kind", "allocated"?, "fromPackageCache"?,
+///                                        "notSized"? } ],
 ///                   "nested"?, "stale"?, "changedAt"? } ] }
 ///
 /// `size` is `du`'s figure for the row's folder (or the sum over a group's
-/// members); for a checkout, less any nested repository (its own row).
-/// `sourceEstimate` is the tracked files' sum from the git index, shown as
-/// the "source" line of an opened row. A root's "other" row has the root's
+/// members). For a checkout it is what was sized plus `sourceEstimate`, the
+/// tracked files' sum from the git index, so with `sourceEstimate` present the
+/// size is an estimate. A root's "other" row has the root's
 /// path and the name `other`; its `nested` are the entries lifted out as
 /// their own rows. Dates are whole seconds since 1970. An absent number is
 /// 0, an absent flag false, `signalAtScan` absent means equal to `touched`,
@@ -118,6 +119,24 @@ public final class DiskScanner: @unchecked Sendable {
     /// The rows as last read from or written to the cache file.
     private var savedFile = DiskSizesFile()
     private var progress = DiskScanProgress()
+    /// Live events between drains, as row ids: the stream's queue inserts,
+    /// the drain takes them every ``drainInterval``. An event for a row
+    /// already waiting is a set insert that changes nothing.
+    private let pendingLock = NSLock()
+    private var pendingRows: Set<String> = []
+    private var pendingRescan: Set<String> = []
+    /// Changed folders the stream has named since this scanner was made
+    /// (the measurement harness reads it).
+    private var notedPaths = 0
+    var eventsNoted: Int {
+        pendingLock.lock()
+        defer { pendingLock.unlock() }
+        return notedPaths
+    }
+    private var drainTimer: DispatchSourceTimer?
+    /// This pass sizes only rows with no size yet (``tick(budget:unsizedOnly:)``).
+    private var unsizedOnly = false
+    public static let drainInterval: TimeInterval = 2
 
     public init(
         roots: DiskRoots, cache: DiskScanCache, size: @escaping Sizer = { DiskDirStats.size(of: $0) },
@@ -145,11 +164,22 @@ public final class DiskScanner: @unchecked Sendable {
         let token = bump()
         state.async { [self] in
             loadIfNeeded()
+            unsizedOnly = false
             publish()
             refresh()
+            // One stream per scanner: a second open replaces, never adds.
+            live?.stop()
             live = DiskLiveStream(roots: roots.roots.map(\.path)) { [weak self] batch in
-                self?.state.async { self?.apply(batch) }
+                self?.note(batch)
             }
+            drainTimer?.cancel()
+            let timer = DispatchSource.makeTimerSource(queue: state)
+            timer.schedule(
+                deadline: .now() + Self.drainInterval, repeating: Self.drainInterval,
+                leeway: .milliseconds(500))
+            timer.setEventHandler { [weak self] in self?.drain() }
+            timer.resume()
+            drainTimer = timer
             let started = Date()
             progress.live = live != nil
             progress.sizedThisPass = 0
@@ -171,6 +201,8 @@ public final class DiskScanner: @unchecked Sendable {
         state.async { [self] in
             live?.stop()
             live = nil
+            drainTimer?.cancel()
+            drainTimer = nil
             progress.live = false
             save(force: true)
         }
@@ -204,13 +236,15 @@ public final class DiskScanner: @unchecked Sendable {
 
     /// One pass with the tab hidden: re-check signals, size stale rows two at
     /// a time until `budget` runs out, save. Blocks the caller; run it at
-    /// background QoS.
+    /// background QoS. `unsizedOnly`: size only rows that have never had a
+    /// size (the first population), leaving stale ones for an opening.
     @discardableResult
-    public func tick(budget: TimeInterval) -> DiskScanProgress {
+    public func tick(budget: TimeInterval, unsizedOnly: Bool = false) -> DiskScanProgress {
         let token = bump()
         state.sync {
             loadIfNeeded()
             refresh()
+            self.unsizedOnly = unsizedOnly
         }
         let deadline = Date().addingTimeInterval(budget)
         let group = DispatchGroup()
@@ -225,6 +259,22 @@ public final class DiskScanner: @unchecked Sendable {
     /// Rows on screen, sized first.
     public func prioritize(_ paths: [String]) {
         state.async { [self] in visible = Set(paths) }
+    }
+
+    /// The first population is done: every row has had a size once (a link
+    /// stands for another row and has none of its own).
+    public static func populated(_ rows: [DiskItem]) -> Bool {
+        // A row read once and failed (unreadable, gone) counts as done too:
+        // it is not retried by the first population, which would never end.
+        rows.allSatisfy { $0.size != nil || $0.ref.linkTarget != nil || $0.scannedAt != nil }
+    }
+
+    /// ``populated(_:)`` of this scanner's rows.
+    public func isPopulated() -> Bool {
+        state.sync {
+            loadIfNeeded()
+            return Self.populated(file.rows)
+        }
     }
 
     public func items() -> [DiskItem] {
@@ -254,11 +304,49 @@ public final class DiskScanner: @unchecked Sendable {
         return DiskUsage.combined(parts)
     }
 
-    /// Applies changes as if the live stream had delivered them (tests).
+    /// The stream's side, on its own queue: each changed folder becomes the
+    /// id of the row it falls in (byte compares, no sort) and goes into a
+    /// set. Nothing here touches the rows, so no event waits on sizing and
+    /// no sizing waits on events.
+    func note(_ changes: DiskChanges) {
+        // Slices first: a batch names the same few rows many times over, and
+        // only each distinct row becomes a string.
+        var slices: Set<Substring> = []
+        for path in changes.paths {
+            if let hit = roots.rowSlice(for: path) { slices.insert(hit.row) }
+        }
+        let rows = slices.map(String.init)
+        pendingLock.lock()
+        pendingRows.formUnion(rows)
+        notedPaths += changes.paths.count
+        pendingRescan.formUnion(changes.rescanRoots)
+        pendingLock.unlock()
+    }
+
+    /// Takes what the stream noted since the last drain and marks those rows.
+    private func drain() {
+        pendingLock.lock()
+        let rows = pendingRows
+        let rescan = pendingRescan
+        pendingRows = []
+        pendingRescan = []
+        pendingLock.unlock()
+        guard !rows.isEmpty || !rescan.isEmpty else { return }
+        apply(rows: rows, rescanRoots: rescan)
+    }
+
+    /// Holds the scanner's queue for `seconds`, as a long step would (tests).
+    func occupyQueue(for seconds: TimeInterval) {
+        state.async { Thread.sleep(forTimeInterval: seconds) }
+    }
+
+    /// Applies changes as if the live stream had delivered them, drained at
+    /// once (tests).
     func ingest(_ changes: DiskChanges) {
+        note(changes)
         state.sync {
             loadIfNeeded()
-            apply(changes)
+            drain()
         }
     }
 
@@ -331,34 +419,49 @@ public final class DiskScanner: @unchecked Sendable {
         publish()
     }
 
-    /// A live batch: the rows it names are stale and changed now.
-    private func apply(_ changes: DiskChanges) {
+    /// Drained live events: each row id the stream noted is stale and
+    /// changed now. An id no row stands for (a loose entry of a root) is its
+    /// root's "other" row; a row with nested repositories marks them too. A
+    /// root whose events cannot be trusted marks every row in it. One pass
+    /// over the rows, whatever the event count.
+    private func apply(rows changed: Set<String>, rescanRoots: Set<String>) {
         let now = Date()
-        // The root entries some other row stands for; a change under any
-        // other entry of a root is its "other" row's.
-        let owned = Set(
-            file.rows.filter { !roots.isRest($0.ref) }.flatMap(\.ref.paths).compactMap {
-                roots.rowPath(for: $0)?.row
-            })
+        var owner: [String: Int] = [:]
+        var rest: [String: Int] = [:]
+        var nestedUnder: [String: [Int]] = [:]
         for index in file.rows.indices {
             let ref = file.rows[index].ref
-            let paths = ref.paths
-            let root = roots.rowPath(for: ref.path)?.root.path
-            let rest = roots.isRest(ref)
-            let named =
-                root.map { changes.rescanRoots.contains($0) } == true
-                || changes.paths.contains { changed in
-                    guard rest else { return paths.contains { changed == $0 || changed.hasPrefix($0 + "/") } }
-                    guard let hit = roots.rowPath(for: changed), hit.root.path == ref.path else {
-                        return false
-                    }
-                    return hit.row == ref.path || !owned.contains(hit.row)
-                }
-            guard named, file.rows[index].ref.linkTarget == nil else { continue }
+            if roots.isRest(ref) {
+                rest[ref.path] = index
+                continue
+            }
+            for path in ref.paths { owner[path] = index }
+            if let parent = roots.rowPath(for: ref.path)?.row, parent != ref.path {
+                nestedUnder[parent, default: []].append(index)
+            }
+        }
+        var marked: Set<Int> = []
+        for id in changed {
+            if let index = owner[id] {
+                marked.insert(index)
+                marked.formUnion(nestedUnder[id] ?? [])
+            } else if let root = roots.rowPath(for: id)?.root.path, let index = rest[root] {
+                marked.insert(index)
+            }
+        }
+        if !rescanRoots.isEmpty {
+            for index in file.rows.indices
+            where roots.rowPath(for: file.rows[index].ref.path).map({ rescanRoots.contains($0.root.path) })
+                == true
+            {
+                marked.insert(index)
+            }
+        }
+        for index in marked where file.rows[index].ref.linkTarget == nil {
             file.rows[index].stale = true
             file.rows[index].changedAt = now
         }
-        publish()
+        if !marked.isEmpty { publish() }
     }
 
     /// The newest mtime among a row's signals: its folders (a group's first
@@ -398,9 +501,15 @@ public final class DiskScanner: @unchecked Sendable {
     private func claimNext(now: Date = Date()) -> DiskItem? {
         // "other" subtracts the sizes of its root's other rows, so it waits
         // until none of them is stale or being sized.
-        let pending = file.rows.filter { ($0.stale && $0.ref.linkTarget == nil) || claimed.contains($0.id) }
+        // (In a first population only rows with no size yet are waited on: a
+        // stale size is still one to subtract.)
+        let pending = file.rows.filter {
+            ($0.stale && $0.ref.linkTarget == nil && !(unsizedOnly && $0.size != nil))
+                || claimed.contains($0.id)
+        }
         let candidates = file.rows.filter { row in
             row.stale && !claimed.contains(row.id)
+                && !(unsizedOnly && (row.size != nil || row.scannedAt != nil))
                 && !(row.size != nil && row.changedAt.map { now.timeIntervalSince($0) < settle } == true)
                 && !(roots.isRest(row.ref)
                     && pending.contains { $0.id != row.id && $0.ref.path.hasPrefix(row.ref.path + "/") })
@@ -472,15 +581,22 @@ public final class DiskScanner: @unchecked Sendable {
     /// each), its source estimate from the index, and the repositories at its
     /// top level.
     ///
-    /// The row's size is the kernel's whole-folder reading, `du`'s figure:
-    /// the index's file lengths ran 10-20% under the allocated blocks and
-    /// missed every dependency folder below the top level (a worktree shown
-    /// at 5.13 GB was 14.36 GB on disk). The index's sum is kept as the
-    /// "source" line. Build and dependency folders are found beside every
-    /// tracked folder (``buildFolders(checkout:index:)``) and sized one call
-    /// each; one filled from a package cache is flagged and not sized, since
-    /// deleting it frees about nothing.
-    func measure(_ row: DiskItem, isCancelled: () -> Bool = { false }) -> DiskItem {
+    /// Tracked source is never sized: the index's sum stands for it, and the
+    /// row's size is then an estimate (it runs 10-20% under the allocated
+    /// blocks). What is sized is what the index does not list: `.git`, each
+    /// untracked top-level entry, and every build or dependency folder found
+    /// beside any tracked folder (``buildFolders(checkout:index:)``), so a
+    /// `.venv` two levels down counts (a worktree shown at 5.13 GB was 14.36
+    /// GB on disk for want of them). A dependency folder filled from a
+    /// package cache is flagged and not sized, since deleting it frees about
+    /// nothing. The whole folder is never read here: on a folder not marked
+    /// for directory statistics that walks inside the kernel, and a first
+    /// population of 386 rows that way took over 8 minutes for 55 rows
+    /// (61 s of kernel CPU, 2026-12-15). The exact walk of one row is on
+    /// demand, "Measure freed" (``measureFreed(_:isCancelled:)``).
+    func measure(
+        _ row: DiskItem, isCancelled: () -> Bool = { false }
+    ) -> DiskItem {
         var out = row
         out.stale = false
         out.changedAt = nil
@@ -507,26 +623,55 @@ public final class DiskScanner: @unchecked Sendable {
         out.sourceEstimate = index?.trackedBytes
         let plan = Self.buildFolders(checkout: row.ref.path, index: index)
         out.nested = plan.nested.isEmpty ? nil : plan.nested
-        // The row's size is the whole folder, read once; a nested repository
-        // is its own row, so it comes off.
-        add(row.ref.path)
-        for name in plan.nested {
-            guard !isCancelled(), let reading = size(row.ref.path + "/" + name) else { continue }
-            total -= reading.bytes
+        // What the index does not list is sized, one call each: each
+        // untracked top-level entry (`.git` among them) except a build folder
+        // or a nested repository (its own row), and every build or dependency
+        // folder at any depth. Tracked source is the index's sum.
+        let topBuilds = Set(
+            plan.folders.map(\.0).filter { ($0 as NSString).deletingLastPathComponent == row.ref.path }
+                .map { ($0 as NSString).lastPathComponent })
+        let skip = Set(plan.nested).union(topBuilds)
+        let tracked = index?.topLevel ?? []
+        for name in ((try? FileManager.default.contentsOfDirectory(atPath: row.ref.path)) ?? [])
+        where !skip.contains(name) && !tracked.contains(name) {
+            let path = row.ref.path + "/" + name
+            var st = stat()
+            guard lstat(path, &st) == 0 else { continue }
+            if st.st_mode & S_IFMT == S_IFDIR {
+                add(path)
+            } else {
+                total += Int64(st.st_blocks) * 512
+                sized = true
+            }
         }
-        total = max(total, 0)
-        // Each build or dependency folder, one call each, for the breakdown.
-        out.buildOutputs = plan.folders.map { path, kind in
+        var outputs: [BuildOutput] = []
+        for (path, kind) in plan.folders {
             var output = BuildOutput(
                 relativePath: String(path.dropFirst(row.ref.path.count + 1)), kind: kind, allocated: 0,
                 freed: 0)
-            if case .sampleFirst = BuildOutputTable.strategy(for: kind), Self.isFromPackageCache(path) {
-                output.fromPackageCache = true
-            } else if !isCancelled(), let reading = size(path) {
-                output.allocated = reading.bytes
+            if case .sampleFirst = BuildOutputTable.strategy(for: kind) {
+                // A dependency folder is never walked by a background pass
+                // (Gil: "no need to go into huge folders like node_modules").
+                // Clones of a package store (pnpm, bun, uv) free about nothing;
+                // real copies wait for "Measure freed", and the row reads
+                // "at least".
+                if Self.isFromPackageCache(path) {
+                    output.fromPackageCache = true
+                } else {
+                    output.notSized = true
+                }
+            } else {
+                let before = total
+                add(path)
+                output.allocated = total - before
             }
-            return output
-        }.sorted { $0.allocated > $1.allocated }
+            outputs.append(output)
+        }
+        out.buildOutputs = outputs.sorted { $0.allocated > $1.allocated }
+        if let estimate = out.sourceEstimate {
+            total += estimate
+            sized = true
+        }
         out.size = sized ? total : nil
         out.method = sized ? method : nil
         out.touched = Self.signal(for: out)
@@ -596,17 +741,14 @@ public final class DiskScanner: @unchecked Sendable {
         return (out, lifted)
     }
 
-    /// Tracked folders checked for build and dependency folders, per row: a
-    /// `lstat` for each table name in each (six), so at most 120,000 calls.
-    public static let folderBudget = 20_000
-
     /// The build and dependency folders a checkout holds, found without
     /// walking it: each top-level folder the table names, and each table
-    /// folder beside any folder the index tracks, at any depth (a `.venv` in
-    /// `tools/x/`), checked in path order up to ``folderBudget`` folders. One
-    /// inside another is not listed again. Untracked top-level folders
+    /// folder beside a manifest the index tracks, at any depth (a `.venv`
+    /// beside `tools/x/pyproject.toml`); a few dozen `lstat`s, where checking
+    /// every tracked folder took a quarter of a first population (2026-12-15).
+    /// One inside another is not listed again. Untracked top-level folders
     /// holding a `.git` are reported as nested repositories, their own rows.
-    static func buildFolders(checkout: String, index: GitIndexSummary?, budget: Int = folderBudget)
+    static func buildFolders(checkout: String, index: GitIndexSummary?)
         -> (folders: [(String, BuildOutputKind)], nested: [String])
     {
         var folders: [(String, BuildOutputKind)] = []
@@ -623,7 +765,7 @@ public final class DiskScanner: @unchecked Sendable {
                 nested.append(name)
             }
         }
-        for directory in (index?.directories ?? []).sorted().prefix(budget) where !directory.isEmpty {
+        for directory in (index?.manifestDirectories ?? []).sorted() where !directory.isEmpty {
             let parent = checkout + "/" + directory
             if folders.contains(where: { parent.hasPrefix($0.0 + "/") }) { continue }
             for row in BuildOutputTable.rows {

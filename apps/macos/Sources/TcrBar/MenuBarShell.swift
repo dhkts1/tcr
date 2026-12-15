@@ -119,6 +119,9 @@ final class MenuBarShell {
     /// Automatic cleaning's hourly background activity (started by the app
     /// delegate, never by a harness).
     private(set) lazy var diskCleaning = DiskCleaningEngine(settings: diskSettings)
+    /// The Disk tab's first population with the tab closed, until every row
+    /// has a size once (started by the app delegate, never by a harness).
+    private(set) lazy var diskFirstFill = DiskFirstFill(settings: diskSettings, tabs: panelTabsPreference)
     /// The Settings window itself. Lazy and reused, same shape as
     /// `whatsNewWindow` — a window rebuilt per open loses its sidebar
     /// selection and its size.

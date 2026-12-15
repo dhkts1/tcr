@@ -174,6 +174,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let shell = MenuBarShell()
         self.shell = shell
         shell.diskCleaning.start()
+        shell.diskFirstFill.start()
         // The one call that can open the release-notes window unbidden: only
         // after an update (a version the operator has not seen notes for), and
         // only once the notes actually loaded. Never awaited — a hung network
@@ -267,6 +268,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         shell?.server.terminateSupervisedChildOnQuit()
         shell?.diskCleaning.stop()
+        shell?.diskFirstFill.stop()
         // The kernel drops every power assertion a process holds when it dies,
         // so this line is not what lets the Mac sleep again. It is here so that
         // "quitting TcrBar releases it" is something this app does rather than
