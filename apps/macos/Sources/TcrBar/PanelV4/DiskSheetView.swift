@@ -56,8 +56,16 @@ struct DiskSheetView: View {
                         : [
                             (
                                 false,
-                                "\(check.ignored.count) ignored files go too: "
+                                DiskRemoveCheck.ignoredText(check.ignored) + " go too: "
                                     + check.ignored.prefix(3).joined(separator: ", ")
+                            )
+                        ])
+                    + ((check.historyOnly ?? 0) == 0
+                        ? []
+                        : [
+                            (
+                                false,
+                                DiskRemoveCheck.historyOnlyText(check.historyOnly ?? 0)
                             )
                         ]))
             if let restore = check.restore { runs(restore) }

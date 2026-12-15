@@ -251,10 +251,11 @@ public enum DiskCleaningPlan {
         lastChange: (DiskItem) -> Date = { lastChange($0) }
     ) -> [DiskCleaningStep] {
         guard !rules.paused else { return [] }
-        // A tombstone (listed mid-delete, or kept aside) is never a row to
-        // clean or remove, though it looks like a worktree: it has a .git.
-        let items = items.filter {
-            !($0.ref.path as NSString).lastPathComponent.hasPrefix(DiskActions.tombstonePrefix)
+        // A tombstone (listed mid-delete, or kept aside), or anything inside
+        // one, is never a row to clean or remove, though it looks like a
+        // worktree: it has a .git.
+        let items = items.filter { item in
+            !item.ref.path.split(separator: "/").contains { $0.hasPrefix(DiskActions.tombstonePrefix) }
         }
         let day: TimeInterval = 86_400
         var changed: [String: Date] = [:]

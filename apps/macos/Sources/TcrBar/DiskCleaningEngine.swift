@@ -56,7 +56,11 @@ final class DiskCleaningEngine: ObservableObject {
                 maxAge: Double(rules.maxAgeDays) * 86_400
             ) { _, _ in }
             return DiskCleaningRun.run(
-                scanner: scanner, roots: roots, rules: rules, actions: DiskActions(home: home),
+                scanner: scanner, roots: roots, rules: rules,
+                actions: DiskActions(
+                    home: home,
+                    checkoutRoots: roots.roots.filter { $0.kind == .worktrees || $0.kind == .checkouts }.map(
+                        \.path)),
                 volume: { DiskVolume.readAvailable(home) }, now: Date(), isPaused: isPaused,
                 watchedRoots: watched)
         }.value

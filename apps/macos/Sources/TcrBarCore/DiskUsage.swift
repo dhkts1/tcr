@@ -248,6 +248,10 @@ public struct DiskItemRef: Codable, Hashable, Sendable {
 
     /// Every directory the row stands for.
     public var paths: [String] { members.isEmpty ? [path] : members }
+
+    /// A group read from the cache has its count but not its list until the
+    /// listing at the opening restores it: nothing acts on it before then.
+    public var membersLoaded: Bool { memberCount == 0 || !members.isEmpty }
 }
 
 // MARK: Compact coding

@@ -12,13 +12,13 @@ import Foundation
 ///                   "nested"?, "stale"?, "changedAt"? } ] }
 ///
 /// `size` is `du`'s figure for the row's folder (or the sum over a group's
-/// members). For a checkout it is what was sized plus `sourceEstimate`, the
-/// tracked files' sum from the git index, so with `sourceEstimate` present the
-/// size is an estimate. A root's "other" row has the root's path and the name
-/// `other`; its `nested` are the entries lifted out as their own rows. Dates
-/// are whole seconds since 1970. An absent number is 0, an
-/// absent flag false, `signalAtScan` absent means equal to `touched`, and
-/// `name` absent means the path's last component.
+/// members); for a checkout, less any nested repository (its own row).
+/// `sourceEstimate` is the tracked files' sum from the git index, shown as
+/// the "source" line of an opened row. A root's "other" row has the root's
+/// path and the name `other`; its `nested` are the entries lifted out as
+/// their own rows. Dates are whole seconds since 1970. An absent number is
+/// 0, an absent flag false, `signalAtScan` absent means equal to `touched`,
+/// and `name` absent means the path's last component.
 public struct DiskSizesFile: Codable, Equatable, Sendable {
     public static let currentVersion = 1
     public var version = DiskSizesFile.currentVersion
@@ -472,11 +472,14 @@ public final class DiskScanner: @unchecked Sendable {
     /// each), its source estimate from the index, and the repositories at its
     /// top level.
     ///
-    /// Tracked source is never sized: the index's sum stands for it and the
-    /// row's size is then an estimate. What is sized is what the index does
-    /// not list: `.git`, each untracked top-level entry and each build folder.
-    /// A dependency folder filled from a package cache is flagged and not
-    /// sized at all, since deleting it frees about nothing.
+    /// The row's size is the kernel's whole-folder reading, `du`'s figure:
+    /// the index's file lengths ran 10-20% under the allocated blocks and
+    /// missed every dependency folder below the top level (a worktree shown
+    /// at 5.13 GB was 14.36 GB on disk). The index's sum is kept as the
+    /// "source" line. Build and dependency folders are found beside every
+    /// tracked folder (``buildFolders(checkout:index:)``) and sized one call
+    /// each; one filled from a package cache is flagged and not sized, since
+    /// deleting it frees about nothing.
     func measure(_ row: DiskItem, isCancelled: () -> Bool = { false }) -> DiskItem {
         var out = row
         out.stale = false
@@ -485,12 +488,10 @@ public final class DiskScanner: @unchecked Sendable {
         var total: Int64 = 0
         var method = DiskDirStats.Method.dirStats
         var sized = false
-        var sizes: [String: Int64] = [:]
         func add(_ path: String) {
             guard !isCancelled(), let reading = size(path) else { return }
             sized = true
             total += reading.bytes
-            sizes[path] = reading.bytes
             // The weakest method of any part names the row's: capped, then walk.
             if Self.weakness(reading.method) > Self.weakness(method) { method = reading.method }
         }
@@ -506,41 +507,26 @@ public final class DiskScanner: @unchecked Sendable {
         out.sourceEstimate = index?.trackedBytes
         let plan = Self.buildFolders(checkout: row.ref.path, index: index)
         out.nested = plan.nested.isEmpty ? nil : plan.nested
-        // A nested repository is its own row and left out; a build folder is
-        // sized below; loose untracked files from one `lstat` each.
-        let topBuilds = plan.folders.map(\.0).filter {
-            ($0 as NSString).deletingLastPathComponent == row.ref.path
+        // The row's size is the whole folder, read once; a nested repository
+        // is its own row, so it comes off.
+        add(row.ref.path)
+        for name in plan.nested {
+            guard !isCancelled(), let reading = size(row.ref.path + "/" + name) else { continue }
+            total -= reading.bytes
         }
-        let skip = Set(plan.nested).union(topBuilds.map { ($0 as NSString).lastPathComponent })
-        let tracked = index?.topLevel ?? []
-        for name in ((try? FileManager.default.contentsOfDirectory(atPath: row.ref.path)) ?? [])
-        where !skip.contains(name) && !tracked.contains(name) {
-            let path = row.ref.path + "/" + name
-            var st = stat()
-            guard lstat(path, &st) == 0 else { continue }
-            if st.st_mode & S_IFMT == S_IFDIR {
-                add(path)
-            } else {
-                total += Int64(st.st_blocks) * 512
-                sized = true
-            }
-        }
+        total = max(total, 0)
+        // Each build or dependency folder, one call each, for the breakdown.
         out.buildOutputs = plan.folders.map { path, kind in
             var output = BuildOutput(
                 relativePath: String(path.dropFirst(row.ref.path.count + 1)), kind: kind, allocated: 0,
                 freed: 0)
             if case .sampleFirst = BuildOutputTable.strategy(for: kind), Self.isFromPackageCache(path) {
                 output.fromPackageCache = true
-            } else {
-                add(path)
-                output.allocated = sizes[path] ?? 0
+            } else if !isCancelled(), let reading = size(path) {
+                output.allocated = reading.bytes
             }
             return output
         }.sorted { $0.allocated > $1.allocated }
-        if let estimate = out.sourceEstimate {
-            total += estimate
-            sized = true
-        }
         out.size = sized ? total : nil
         out.method = sized ? method : nil
         out.touched = Self.signal(for: out)
@@ -610,11 +596,17 @@ public final class DiskScanner: @unchecked Sendable {
         return (out, lifted)
     }
 
-    /// The build folders a checkout holds, found without walking it: each
-    /// top-level folder the table names, and each table folder beside a
-    /// manifest the index lists. Untracked top-level folders holding a `.git`
-    /// are reported as nested repositories, their own rows.
-    static func buildFolders(checkout: String, index: GitIndexSummary?)
+    /// Tracked folders checked for build and dependency folders, per row: a
+    /// `lstat` for each table name in each (six), so at most 120,000 calls.
+    public static let folderBudget = 20_000
+
+    /// The build and dependency folders a checkout holds, found without
+    /// walking it: each top-level folder the table names, and each table
+    /// folder beside any folder the index tracks, at any depth (a `.venv` in
+    /// `tools/x/`), checked in path order up to ``folderBudget`` folders. One
+    /// inside another is not listed again. Untracked top-level folders
+    /// holding a `.git` are reported as nested repositories, their own rows.
+    static func buildFolders(checkout: String, index: GitIndexSummary?, budget: Int = folderBudget)
         -> (folders: [(String, BuildOutputKind)], nested: [String])
     {
         var folders: [(String, BuildOutputKind)] = []
@@ -631,9 +623,11 @@ public final class DiskScanner: @unchecked Sendable {
                 nested.append(name)
             }
         }
-        for directory in (index?.manifestDirectories ?? []).sorted() where !directory.isEmpty {
+        for directory in (index?.directories ?? []).sorted().prefix(budget) where !directory.isEmpty {
+            let parent = checkout + "/" + directory
+            if folders.contains(where: { parent.hasPrefix($0.0 + "/") }) { continue }
             for row in BuildOutputTable.rows {
-                let path = checkout + "/" + directory + "/" + row.name
+                let path = parent + "/" + row.name
                 if isDirectory(path), let kind = buildKind(name: row.name, path: path) {
                     folders.append((path, kind))
                 }

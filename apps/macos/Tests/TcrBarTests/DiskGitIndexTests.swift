@@ -40,13 +40,18 @@ final class DiskGitIndexTests: XCTestCase {
         return (repo, Int64(files.reduce(0) { $0 + $1.1 }))
     }
 
-    func testAVersionTwoIndexSumsTrackedSizesAndNamesTopLevelAndManifests() throws {
+    func testAVersionTwoIndexSumsTrackedSizesAndNamesTopLevelAndEveryFolder() throws {
         let (repo, bytes) = try makeRepo("v2")
         let summary = try GitIndexReader.read(checkout: repo)
         XCTAssertEqual(summary.entries, 8)
         XCTAssertEqual(summary.trackedBytes, bytes)
         XCTAssertEqual(summary.topLevel, ["README.md", "Cargo.toml", "src", "apps", "web"])
-        XCTAssertEqual(summary.manifestDirectories, ["", "apps/macos", "web"])
+        XCTAssertEqual(
+            summary.directories,
+            [
+                "", "src", "src/deep", "src/deep/nested", "apps", "apps/macos", "apps/macos/Sources",
+                "apps/macos/Sources/App", "web",
+            ])
     }
 
     /// A path of over 128 bytes followed by a short one makes the second
@@ -66,7 +71,9 @@ final class DiskGitIndexTests: XCTestCase {
         XCTAssertEqual(data[7], 4, "the fixture is not a v4 index")
         let summary = try GitIndexReader.read(checkout: repo)
         XCTAssertEqual(summary.trackedBytes, bytes)
-        XCTAssertEqual(summary.manifestDirectories, ["", "apps/macos", "web"])
+        XCTAssertTrue(
+            summary.directories.isSuperset(of: ["src/deep/nested", "apps/macos/Sources/App", "web"]))
+        XCTAssertTrue(summary.directories.contains((long as NSString).deletingLastPathComponent))
         XCTAssertTrue(summary.topLevel.contains("src"))
     }
 
