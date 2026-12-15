@@ -473,6 +473,7 @@ public enum DiskRefusal: Equatable, Sendable, CustomStringConvertible {
     case pathUnknown
     case copyOfAnotherWorktree(String)
     case badTombstone(String)
+    case recordInUse(String)
 
     public var description: String {
         switch self {
@@ -507,6 +508,8 @@ public enum DiskRefusal: Equatable, Sendable, CustomStringConvertible {
         case .copyOfAnotherWorktree(let other):
             return "This folder is a copy of another worktree (\(other)); git's record belongs to that one."
         case .badTombstone(let why): return "A listed tombstone was not deleted: \(why)."
+        case .recordInUse(let path):
+            return "A worktree at \(path) uses this git record, so it stays; Move back is offered instead."
         }
     }
 
@@ -1540,6 +1543,13 @@ public final class DiskActions: @unchecked Sendable {
             {
                 check.refusals.append(.copyOfAnotherWorktree(check.record ?? "no record"))
             }
+            // A copy put back at the original name (cp -R) points at this same
+            // record: deleting it would leave that worktree with no git.
+            if let user = Self.gitFileTarget(kept.original),
+                DiskRoots.canonical(user) == DiskRoots.canonical(check.gitDirectory ?? "")
+            {
+                check.refusals.append(.recordInUse(kept.original))
+            }
             if merged(check, fresh: true) == nil { check.refusals.append(.notMerged) }
             if !check.ignored.isEmpty { check.refusals.append(.ignoredFiles(check.ignored)) }
             guard check.refusals.isEmpty, let gitDirectory = check.gitDirectory else { return check.refusals }
@@ -1584,8 +1594,15 @@ public final class DiskActions: @unchecked Sendable {
             return (nil, [.badTombstone("the kept list could not be read: \(error)")])
         }
         guard let kept else { return (nil, [.notALeftover]) }
-        var candidates = [kept.original, kept.original + "-restored"]
-        candidates += (2...20).map { kept.original + "-restored-\($0)" }
+        // A worktree may come back under a free name beside its own. Anything
+        // else (a build folder, a leftover) only under its own name: as
+        // `target-restored` the table would no longer know it as build output
+        // and nothing would offer to clean it, so while its name is taken it
+        // stays kept aside, where its row offers Delete.
+        var candidates = [kept.original]
+        if Self.isWorktree(tomb) {
+            candidates += [kept.original + "-restored"] + (2...20).map { kept.original + "-restored-\($0)" }
+        }
         for target in candidates where renamex_np(tomb, target, UInt32(RENAME_EXCL)) == 0 {
             var refusals: [DiskRefusal] = []
             do {
@@ -1601,9 +1618,30 @@ public final class DiskActions: @unchecked Sendable {
             }
             return (target, refusals)
         }
-        return (
-            nil, [.moveFailed("no free name beside \(kept.original): \(String(cString: strerror(errno)))")]
-        )
+        let why = String(cString: strerror(errno))
+        if !Self.isWorktree(tomb) {
+            return (
+                nil,
+                [
+                    .moveFailed(
+                        "\(kept.original) exists again (\(why)), so this stays kept aside; Delete removes it")
+                ]
+            )
+        }
+        return (nil, [.moveFailed("no free name beside \(kept.original): \(why)")])
+    }
+
+    /// Where a worktree's `.git` file points (`gitdir: <path>`), made
+    /// absolute against the worktree; nil when there is no such file.
+    static func gitFileTarget(_ worktree: String) -> String? {
+        guard isWorktree(worktree),
+            let line = try? String(contentsOfFile: worktree + "/.git", encoding: .utf8),
+            line.hasPrefix("gitdir:")
+        else { return nil }
+        let target = line.dropFirst("gitdir:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+        if target.hasPrefix("/") { return target }
+        return URL(fileURLWithPath: target, relativeTo: URL(fileURLWithPath: worktree, isDirectory: true))
+            .standardizedFileURL.path
     }
 
     static func isWorktree(_ folder: String) -> Bool {

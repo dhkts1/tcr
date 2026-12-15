@@ -282,6 +282,46 @@ final class DiskCleaningTests: XCTestCase {
         XCTAssertLessThan(DiskCleaningPlan.lastChange(item), Date().addingTimeInterval(-29 * day))
     }
 
+    /// A kept or mid-delete tombstone looks like a worktree (it has a .git)
+    /// but is never a row any rule cleans or removes.
+    func testNoRuleTouchesATombstone() {
+        var tomb = DiskItem(
+            ref: .init(
+                path: root + "/worktrees/" + DiskActions.tombstonePrefix + "feat-0A1B2C3D", kind: .worktrees,
+                name: DiskActions.tombstonePrefix + "feat-0A1B2C3D"),
+            touched: Date().addingTimeInterval(-30 * day))
+        tomb.buildOutputs = [BuildOutput(relativePath: "target", kind: .cargo, allocated: 10, freed: 10)]
+        var rules = DiskCleaningRules()
+        rules.removeMerged = true
+        let steps = DiskCleaningPlan.plan(
+            [tomb], roots: roots, rules: rules, volume: DiskVolume(free: 1, total: 100_000_000_000),
+            now: Date(),
+            lastChange: { $0.touched })
+        XCTAssertEqual(steps, [])
+    }
+
+    // MARK: Stored settings across releases
+
+    /// A release that adds a field must still read an older blob, pause
+    /// included; a blob that will not decode at all reads as paused.
+    @MainActor
+    func testStoredRulesSurviveANewFieldAndGarbageReadsAsPaused() throws {
+        let suite = "disk-cleaning-decode-\(getpid())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(Data(#"{"paused": true, "lowDiskFloorGB": 80}"#.utf8), forKey: DiskSettings.rulesKey)
+        let older = DiskSettings(suiteName: suite, standardRoots: [], home: root + "/home")
+        XCTAssertTrue(older.rules.paused, "a blob missing fields lost its pause")
+        XCTAssertEqual(older.rules.lowDiskFloorGB, 80)
+        XCTAssertTrue(older.rules.deleteLeftovers, "a missing field did not take its default")
+        XCTAssertFalse(older.unreadable)
+        defaults.set(Data("not json".utf8), forKey: DiskSettings.rulesKey)
+        let garbage = DiskSettings(suiteName: suite, standardRoots: [], home: root + "/home")
+        XCTAssertTrue(garbage.rules.paused)
+        XCTAssertTrue(garbage.unreadable)
+        XCTAssertTrue(DiskSettings.pausedNow(suiteName: suite), "a run in flight would read it as not paused")
+    }
+
     // MARK: Settings: roots and thresholds
 
     func testARemovedRootsRowsAndCacheEntriesGo() throws {

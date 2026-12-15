@@ -31,8 +31,11 @@ struct DiskSettingsPane: View {
                 ) {
                     SettingsRowLabel(
                         systemImage: "pause.circle", title: "Pause all automatic cleaning",
-                        detail: "Stops every rule on this page until you switch it back. "
-                            + "Clean and Remove in the Disk tab still work.")
+                        detail: settings.unreadable
+                            ? "Settings could not be read, so automatic cleaning is paused. Check the rules "
+                                + "below, then switch this off."
+                            : "Stops every rule on this page until you switch it back. "
+                                + "Clean and Remove in the Disk tab still work.")
                 }
                 .toggleStyle(.switch)
             } header: {
@@ -43,7 +46,8 @@ struct DiskSettingsPane: View {
                 ruleRow(
                     "hammer", "Clean build output in idle worktrees",
                     "target/, .build/, .next/ and DerivedData/ in a worktree that has been idle this long, "
-                        + "dirty or unmerged included: no git activity and no change at its top level. "
+                        + "dirty or unmerged included: no git activity and no change at the top level or "
+                        + "just inside the usual source folders. "
                         + "Source is never touched; node_modules/ and .venv/ only by hand.",
                     on: $settings.rules.cleanBuildOutput, value: $settings.rules.buildOutputIdleDays,
                     range: bounds.idleDays, unit: "days")
@@ -59,7 +63,7 @@ struct DiskSettingsPane: View {
             Section("Worktrees") {
                 ruleRow(
                     "arrow.triangle.branch", "Remove merged worktrees",
-                    "Merged, clean and unused, idle this long (no git activity, no top-level change). The "
+                    "Merged, clean and unused, idle this long (no git activity and no change at the top level or just inside the usual source folders). The "
                         + "branch is kept; the activity log keeps the command that brings the worktree back.",
                     on: $settings.rules.removeMerged, value: $settings.rules.removeMergedIdleDays,
                     range: bounds.mergedDays, unit: "days")

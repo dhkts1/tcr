@@ -25,6 +25,34 @@ public struct DiskCleaningRules: Codable, Equatable, Sendable {
 
     public init() {}
 
+    private enum Key: String, CodingKey {
+        case paused, pausedAt, cleanBuildOutput, buildOutputIdleDays, alsoCheckouts, removeMerged
+        case removeMergedIdleDays, lowDiskFloor, lowDiskFloorGB, deleteLeftovers, leftoverHours, rowFloorGB
+        case maxAgeDays
+    }
+
+    /// Every field read if present, its default if not: a release that adds
+    /// a field still reads what an older one stored, pause included.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Key.self)
+        let d = DiskCleaningRules()
+        paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? d.paused
+        pausedAt = try c.decodeIfPresent(Date.self, forKey: .pausedAt)
+        cleanBuildOutput = try c.decodeIfPresent(Bool.self, forKey: .cleanBuildOutput) ?? d.cleanBuildOutput
+        buildOutputIdleDays =
+            try c.decodeIfPresent(Int.self, forKey: .buildOutputIdleDays) ?? d.buildOutputIdleDays
+        alsoCheckouts = try c.decodeIfPresent(Bool.self, forKey: .alsoCheckouts) ?? d.alsoCheckouts
+        removeMerged = try c.decodeIfPresent(Bool.self, forKey: .removeMerged) ?? d.removeMerged
+        removeMergedIdleDays =
+            try c.decodeIfPresent(Int.self, forKey: .removeMergedIdleDays) ?? d.removeMergedIdleDays
+        lowDiskFloor = try c.decodeIfPresent(Bool.self, forKey: .lowDiskFloor) ?? d.lowDiskFloor
+        lowDiskFloorGB = try c.decodeIfPresent(Int.self, forKey: .lowDiskFloorGB) ?? d.lowDiskFloorGB
+        deleteLeftovers = try c.decodeIfPresent(Bool.self, forKey: .deleteLeftovers) ?? d.deleteLeftovers
+        leftoverHours = try c.decodeIfPresent(Int.self, forKey: .leftoverHours) ?? d.leftoverHours
+        rowFloorGB = try c.decodeIfPresent(Double.self, forKey: .rowFloorGB) ?? d.rowFloorGB
+        maxAgeDays = try c.decodeIfPresent(Int.self, forKey: .maxAgeDays) ?? d.maxAgeDays
+    }
+
     public static let bounds = (
         idleDays: 1...90, mergedDays: 1...90, floorGB: 5...500, leftoverHours: 1...720,
         rowFloorGB: 0.1...100.0,
@@ -58,8 +86,15 @@ public final class DiskSettings: ObservableObject {
     private let standardRoots: [DiskRoot]
     private let home: String
 
+    /// The stored rules would not decode: automatic cleaning is paused until
+    /// they are set again.
+    @Published public private(set) var unreadable = false
+
     @Published public var rules: DiskCleaningRules {
-        didSet { store(rules, Self.rulesKey) }
+        didSet {
+            store(rules, Self.rulesKey)
+            unreadable = false
+        }
     }
 
     @Published private var stored: [StoredRoot] {
@@ -85,7 +120,8 @@ public final class DiskSettings: ObservableObject {
         self.defaults = defaults
         self.standardRoots = standardRoots
         self.home = home
-        rules = Self.load(DiskCleaningRules.self, defaults, Self.rulesKey) ?? DiskCleaningRules()
+        rules = Self.readRules(defaults)
+        unreadable = Self.rulesUnreadable(defaults)
         stored =
             Self.load([StoredRoot].self, defaults, Self.rootsKey)
             ?? standardRoots.map { StoredRoot(kind: $0.kind, path: $0.path, isItself: $0.isItself) }
@@ -94,7 +130,7 @@ public final class DiskSettings: ObservableObject {
     /// Read off the main thread by a cleaning run in flight, before each step:
     /// paused now, as stored.
     public nonisolated static func pausedNow(suiteName: String?) -> Bool {
-        Self.load(DiskCleaningRules.self, Self.open(suiteName), Self.rulesKey)?.paused ?? false
+        Self.readRules(Self.open(suiteName)).paused
     }
 
     /// Read off the main thread by a cleaning run in flight, before each
@@ -127,6 +163,22 @@ public final class DiskSettings: ObservableObject {
 
     private func store<T: Encodable>(_ value: T, _ key: String) {
         if let data = try? JSONEncoder().encode(value) { defaults.set(data, forKey: key) }
+    }
+
+    /// The stored rules: none stored reads as the defaults; a stored blob that
+    /// will not decode at all reads as PAUSED, so a lost setting never turns
+    /// a default-on rule back on (``unreadable`` says so in Settings).
+    nonisolated static func readRules(_ defaults: UserDefaults) -> DiskCleaningRules {
+        guard let data = defaults.data(forKey: rulesKey) else { return DiskCleaningRules() }
+        if let rules = try? JSONDecoder().decode(DiskCleaningRules.self, from: data) { return rules }
+        var paused = DiskCleaningRules()
+        paused.paused = true
+        return paused
+    }
+
+    nonisolated static func rulesUnreadable(_ defaults: UserDefaults) -> Bool {
+        guard let data = defaults.data(forKey: rulesKey) else { return false }
+        return (try? JSONDecoder().decode(DiskCleaningRules.self, from: data)) == nil
     }
 
     private nonisolated static func load<T: Decodable>(
@@ -199,6 +251,11 @@ public enum DiskCleaningPlan {
         lastChange: (DiskItem) -> Date = { lastChange($0) }
     ) -> [DiskCleaningStep] {
         guard !rules.paused else { return [] }
+        // A tombstone (listed mid-delete, or kept aside) is never a row to
+        // clean or remove, though it looks like a worktree: it has a .git.
+        let items = items.filter {
+            !($0.ref.path as NSString).lastPathComponent.hasPrefix(DiskActions.tombstonePrefix)
+        }
         let day: TimeInterval = 86_400
         var changed: [String: Date] = [:]
         for item in items { changed[item.id] = lastChange(item) }

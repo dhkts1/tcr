@@ -107,7 +107,12 @@ struct DiskSheetView: View {
                 title("lock", "What was kept of \(item.ref.name) stays", tint: Tok.near)
                 sub("Each reason is enough:")
                 checks(refusals.map { (false, $0.description) })
-                buttons(confirm: nil, danger: false)
+                // A kept tombstone that cannot be deleted can still go back.
+                HStack(spacing: V4.diskSheetButtonGap) {
+                    Spacer(minLength: 0)
+                    V4Button(title: "OK") { controller.sheet = nil }
+                    V4Button(title: "Move back") { controller.moveBack(kept) }
+                }
             }
         }
     }
