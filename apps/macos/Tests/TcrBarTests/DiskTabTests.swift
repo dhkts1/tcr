@@ -84,6 +84,7 @@ final class DiskTabTests: XCTestCase {
             at: Date(), action: .removeWorktree, path: "/Users/alice/worktrees/x", automatic: false,
             freedMeasured: 41_200_000_000)
         XCTAssertEqual(DiskTab.footerTrailing(progress, last: last), "freed 41.2 GB, measured")
+        XCTAssertEqual(DiskTab.footerTrailing(progress, kept: 2), "2 tombstones kept aside")
         last.error = "Permission denied"
         XCTAssertEqual(DiskTab.footerTrailing(progress, last: last), "delete failed: Permission denied")
     }

@@ -641,6 +641,42 @@ public struct DiskActivityLog: Sendable {
     }
 }
 
+/// Read, change and write a JSON list under an exclusive `flock` on a
+/// sidecar `.lock` file, so two TcrBars never interleave a change.
+func lockedUpdate<Entry: Codable>(_ url: URL, _ change: (inout [Entry]) -> Void) throws {
+    try FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    let lock = open(url.path + ".lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+    guard lock >= 0 else { throw DirectorySizerError(path: url.path + ".lock", errno: errno) }
+    defer { close(lock) }
+    guard flock(lock, LOCK_EX) == 0 else { throw DirectorySizerError(path: url.path, errno: errno) }
+    var entries: [Entry] = []
+    if FileManager.default.fileExists(atPath: url.path) {
+        entries = try JSONDecoder().decode([Entry].self, from: Data(contentsOf: url))
+    }
+    change(&entries)
+    try JSONEncoder().encode(entries).write(to: url, options: .atomic)
+}
+
+/// A tombstone that was moved aside and then could not go: its move back
+/// failed (the name was taken meanwhile, a build made `target/` again) or
+/// the sweep would not delete it. It may hold gigabytes, so it is kept on a
+/// list of its own and shown as a row the user can Clean.
+public struct DiskKeptTombstone: Codable, Equatable, Sendable {
+    public var path: String
+    /// What it was moved aside from.
+    public var original: String
+    public var reason: String
+    public var at: Date
+
+    public init(path: String, original: String, reason: String, at: Date) {
+        self.path = path
+        self.original = original
+        self.reason = reason
+        self.at = at
+    }
+}
+
 /// The tombstones committed for deletion, on disk beside the activity log, so
 /// a quit or a crash mid-delete is finished on the next start. Only a
 /// tombstone whose checks passed is listed: one moved aside and still being
@@ -686,18 +722,7 @@ struct DiskTombstones: Sendable {
     }
 
     private func update(_ change: (inout [Entry]) -> Void) throws {
-        try FileManager.default.createDirectory(
-            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let lock = open(url.path + ".lock", O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
-        guard lock >= 0 else { throw DirectorySizerError(path: url.path + ".lock", errno: errno) }
-        defer { close(lock) }
-        guard flock(lock, LOCK_EX) == 0 else { throw DirectorySizerError(path: url.path, errno: errno) }
-        var entries: [Entry] = []
-        if FileManager.default.fileExists(atPath: url.path) {
-            entries = try JSONDecoder().decode([Entry].self, from: Data(contentsOf: url))
-        }
-        change(&entries)
-        try JSONEncoder().encode(entries).write(to: url, options: .atomic)
+        try lockedUpdate(url, change)
     }
 }
 
@@ -725,6 +750,7 @@ public final class DiskActions: @unchecked Sendable {
     private let removeQuietAge: TimeInterval
     private let log: DiskActivityLog
     private let tombstones: DiskTombstones
+    private let keptURL: URL
     private let now: @Sendable () -> Date
     private let deletes = DispatchQueue(label: "tcr.disk.delete", qos: .background)
     private let lock = NSLock()
@@ -760,6 +786,7 @@ public final class DiskActions: @unchecked Sendable {
         self.log = log
         tombstones = DiskTombstones(
             url: log.url.deletingLastPathComponent().appendingPathComponent("disk-tombstones.json"))
+        keptURL = log.url.deletingLastPathComponent().appendingPathComponent("disk-kept-tombstones.json")
         self.now = now
     }
 
@@ -920,10 +947,17 @@ public final class DiskActions: @unchecked Sendable {
         return true
     }
 
-    /// The `gitdir` file of a worktree's administrative folder.
+    /// The `gitdir` file of a worktree's administrative folder, made
+    /// absolute: with `worktree.useRelativePaths` (git 2.48) it is relative to
+    /// that folder, never to this process's working directory.
     static func recordBacklink(_ gitDir: String) -> String? {
-        (try? String(contentsOfFile: gitDir + "/gitdir", encoding: .utf8))?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard
+            let record = (try? String(contentsOfFile: gitDir + "/gitdir", encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines), !record.isEmpty
+        else { return nil }
+        if record.hasPrefix("/") { return record }
+        return URL(fileURLWithPath: record, relativeTo: URL(fileURLWithPath: gitDir, isDirectory: true))
+            .standardizedFileURL.path
     }
 
     /// HEAD reachable from the default branch, or the head commit of a merged
@@ -1322,8 +1356,22 @@ public final class DiskActions: @unchecked Sendable {
     /// If that name was taken meanwhile it stays where it is, unlisted, so
     /// nothing ever deletes it, and the refusal says where.
     private func unbury(_ tomb: String, to path: String, _ refusals: inout [DiskRefusal]) {
-        if renamex_np(tomb, path, UInt32(RENAME_EXCL)) != 0 {
-            refusals.append(.moveFailed("it was kept at \(tomb): \(String(cString: strerror(errno)))"))
+        guard renamex_np(tomb, path, UInt32(RENAME_EXCL)) != 0 else { return }
+        let reason = "the move back failed: \(String(cString: strerror(errno)))"
+        refusals.append(.moveFailed("it was kept at \(tomb), \(reason)"))
+        keep(tomb, original: path, reason: reason, &refusals)
+    }
+
+    /// Lists a tombstone that cannot go now, so it is shown and can be
+    /// cleaned later rather than holding its gigabytes unseen.
+    private func keep(_ tomb: String, original: String, reason: String, _ refusals: inout [DiskRefusal]) {
+        do {
+            try lockedUpdate(keptURL) { (entries: inout [DiskKeptTombstone]) in
+                entries.removeAll { $0.path == tomb }
+                entries.append(DiskKeptTombstone(path: tomb, original: original, reason: reason, at: now()))
+            }
+        } catch {
+            refusals.append(.badTombstone("\(tomb) could not be listed as kept: \(error)"))
         }
     }
 
@@ -1417,20 +1465,76 @@ public final class DiskActions: @unchecked Sendable {
     /// returned as a refusal.
     public func finishTombstones(roots: [String]) throws -> [DiskRefusal] {
         var refusals: [DiskRefusal] = []
+        let watched = sweepRoots(roots)
         for tomb in try tombstones.claimOrphans() {
             var info = stat()
             guard lstat(tomb, &info) == 0 else {
                 try tombstones.remove(tomb)
                 continue
             }
-            if let why = Self.notOurTombstone(tomb, info, roots: roots) {
+            if let why = Self.notOurTombstone(tomb, info, roots: watched) {
                 try tombstones.remove(tomb)
                 refusals.append(.badTombstone("\(tomb): \(why)"))
+                keep(tomb, original: tomb, reason: "the sweep would not delete it: \(why)", &refusals)
                 continue
             }
             finish(tomb, path: tomb, action: .deleteLeftover, automatic: true, restore: nil) { _ in }
         }
         return refusals
+    }
+
+    /// The watched folders, plus the folder each target root sits in: Clean
+    /// of a whole `CARGO_TARGET_DIR` leaves its tombstone beside it.
+    func sweepRoots(_ roots: [String]) -> [String] {
+        roots + targetRoots.map { ($0 as NSString).deletingLastPathComponent }
+    }
+
+    /// The tombstones kept aside, those still on disk; one gone is unlisted.
+    public func keptTombstones() throws -> [DiskKeptTombstone] {
+        var out: [DiskKeptTombstone] = []
+        try lockedUpdate(keptURL) { (entries: inout [DiskKeptTombstone]) in
+            entries.removeAll { kept in
+                var info = stat()
+                return lstat(kept.path, &info) != 0
+            }
+            out = entries
+        }
+        return out
+    }
+
+    /// Clean of a kept tombstone's row: only one on the kept list, that is
+    /// ours by every sign (``notOurTombstone(_:_:roots:)``), and that no live
+    /// process holds, by itself or by the path it was moved from.
+    @discardableResult
+    public func deleteKept(
+        _ tomb: String, roots: [String], onLogged: @escaping @Sendable (DiskActivity) -> Void = { _ in }
+    ) -> [DiskRefusal] {
+        let kept: DiskKeptTombstone?
+        do {
+            kept = try keptTombstones().first { $0.path == tomb }
+        } catch {
+            return [.badTombstone("the kept list could not be read: \(error)")]
+        }
+        guard let kept else { return [.notALeftover] }
+        var info = stat()
+        guard lstat(tomb, &info) == 0 else { return [.badTombstone("\(tomb) is gone")] }
+        if let why = Self.notOurTombstone(tomb, info, roots: sweepRoots(roots)) {
+            return [.badTombstone("\(tomb): \(why)")]
+        }
+        let held = heldAfterMove(tomb: tomb, original: kept.original, also: [])
+        guard held.isEmpty else { return held }
+        do {
+            try tombstones.add(tomb)
+            try lockedUpdate(keptURL) { (entries: inout [DiskKeptTombstone]) in
+                entries.removeAll { $0.path == tomb }
+            }
+        } catch {
+            return [.badTombstone("could not list \(tomb) for deletion: \(error)")]
+        }
+        finish(
+            tomb, path: kept.original, action: .deleteLeftover, automatic: false, restore: nil,
+            onLogged: onLogged)
+        return []
     }
 
     static func notOurTombstone(_ tomb: String, _ info: stat, roots: [String]) -> String? {

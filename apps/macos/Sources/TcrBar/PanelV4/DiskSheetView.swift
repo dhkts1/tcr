@@ -91,6 +91,18 @@ struct DiskSheetView: View {
                 [(true, "\(eligible.count) go")]
                     + (staying == 0 ? [] : [(false, "\(staying) stay: in use, or touched in the last day")]))
             buttons(confirm: eligible.isEmpty ? nil : "Delete \(eligible.count)", danger: true)
+        case .kept(let item, let kept, let refusals):
+            if refusals.isEmpty {
+                title("trash", "Delete what was kept of \(item.ref.name)?", tint: Tok.spent)
+                sub("Moved aside to delete, then kept: \(kept.reason). It is checked again when you confirm.")
+                runs(kept.path)
+                buttons(confirm: "Delete", danger: true)
+            } else {
+                title("lock", "What was kept of \(item.ref.name) stays", tint: Tok.near)
+                sub("Each reason is enough:")
+                checks(refusals.map { (false, $0.description) })
+                buttons(confirm: nil, danger: false)
+            }
         }
     }
 

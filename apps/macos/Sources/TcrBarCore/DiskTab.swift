@@ -47,12 +47,16 @@ public enum DiskTab {
     /// The footer's right side: only measured figures, never an estimate of
     /// time or CPU. Rows still to size while a pass runs, and once it is done
     /// how many it sized and how long it took; `nil` before anything is known.
-    public static func footerTrailing(_ progress: DiskScanProgress, last: DiskActivity? = nil) -> String? {
+    public static func footerTrailing(_ progress: DiskScanProgress, last: DiskActivity? = nil, kept: Int = 0)
+        -> String?
+    {
         // The last delete, by what the disk says it gave back.
         if let last {
             if let error = last.error { return "delete failed: \(error)" }
             if let freed = last.freedMeasured { return "freed \(sizeText(max(freed, 0))), measured" }
         }
+        // Tombstones that could not go, until each is cleaned from its row.
+        if kept > 0 { return kept == 1 ? "1 tombstone kept aside" : "\(kept) tombstones kept aside" }
         if let seconds = progress.passSeconds {
             return progress.sizedThisPass == 0
                 ? "all sizes current"

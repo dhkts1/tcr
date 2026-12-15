@@ -145,10 +145,33 @@ final class DiskController: ObservableObject {
 
     private func apply(_ items: [DiskItem], _ progress: DiskScanProgress) {
         guard scanner != nil else { return }
-        self.items = items
+        scanned = items
         self.progress = progress
-        order.update(items, progress: progress)
+        refreshRows()
         checkShownOnce()
+    }
+
+    /// The scanner's rows, then one row per kept tombstone.
+    private var scanned: [DiskItem] = []
+
+    private func refreshRows() {
+        let ids = Set(scanned.map(\.id))
+        items = scanned + kept.filter { !ids.contains($0.path) }.map(Self.row)
+        order.update(items, progress: progress)
+    }
+
+    /// A tombstone kept aside, as a row: its size is read on demand.
+    static func row(_ kept: DiskKeptTombstone) -> DiskItem {
+        DiskItem(
+            ref: .init(path: kept.path, kind: .caches, name: (kept.original as NSString).lastPathComponent),
+            touched: kept.at)
+    }
+
+    /// The tombstones kept aside, shown as rows and counted in the footer.
+    @Published private(set) var kept: [DiskKeptTombstone] = []
+
+    func keptTombstone(_ item: DiskItem) -> DiskKeptTombstone? {
+        kept.first { $0.path == item.id }
     }
 
     /// The exact walk of one row, off the main thread. Seconds on a large row.
@@ -183,7 +206,6 @@ final class DiskController: ObservableObject {
     @Published private(set) var busy = false
     private var actions: DiskActions?
     private var checkedThisOpening = false
-    /// A leftover counts as orphaned after a day untouched (Gil, 2026-12-15).
     /// A leftover counts as orphaned after this long untouched (Settings › Disk, 24 h).
     var leftoverAge: TimeInterval { Double((settings?.rules ?? DiskCleaningRules()).leftoverHours) * 3_600 }
 
@@ -213,8 +235,8 @@ final class DiskController: ObservableObject {
         let actions = liveActions
         let folders = roots.roots.map(\.path)
         Task {
-            let (checks, sweep) = await Task.detached(priority: .utility) {
-                () -> ([String: DiskRemoveCheck], String?) in
+            let (checks, sweep, keptNow) = await Task.detached(priority: .utility) {
+                () -> ([String: DiskRemoveCheck], String?, [DiskKeptTombstone]) in
                 var sweep: String?
                 do {
                     let kept = try actions.finishTombstones(roots: folders)
@@ -222,9 +244,17 @@ final class DiskController: ObservableObject {
                 } catch {
                     sweep = "could not finish earlier deletes: \(error)"
                 }
-                return (actions.checkRemove(paths), sweep)
+                var keptNow: [DiskKeptTombstone] = []
+                do {
+                    keptNow = try actions.keptTombstones()
+                } catch {
+                    sweep = sweep ?? "could not read the tombstones kept aside: \(error)"
+                }
+                return (actions.checkRemove(paths), sweep, keptNow)
             }.value
             removeChecks.merge(checks) { $1 }
+            kept = keptNow
+            refreshRows()
             if let sweep {
                 lastActivity = DiskActivity(
                     at: Date(), action: .deleteLeftover, path: "", automatic: true, error: sweep)
@@ -263,6 +293,10 @@ final class DiskController: ObservableObject {
     /// main thread, then show the confirm or the refusal.
     func ask(_ item: DiskItem) {
         guard !isPinned, !busy else { return }
+        if let kept = keptTombstone(item) {
+            sheet = .kept(item, kept, refusals: [])
+            return
+        }
         busy = true
         let actions = liveActions
         let worktree = Self.isWorktree(item, roots: roots)
@@ -321,6 +355,7 @@ final class DiskController: ObservableObject {
             root = nil
         }
         let age = leftoverAge
+        let folders = roots.roots.map(\.path)
         let done: @Sendable (DiskActivity) -> Void = { entry in
             Task { @MainActor [weak self] in self?.finished(entry) }
         }
@@ -343,6 +378,9 @@ final class DiskController: ObservableObject {
                         eligible, root: root, minimumAge: age, automatic: false, onLogged: done)
                     let stayed = results.values.filter { !$0.isEmpty }.count
                     return stayed == 0 ? nil : .leftovers(item, eligible: [], staying: stayed)
+                case .kept(let item, let kept, _):
+                    let refusals = actions.deleteKept(kept.path, roots: folders, onLogged: done)
+                    return refusals.isEmpty ? nil : .kept(item, kept, refusals: refusals)
                 case .refused:
                     return nil
                 }
@@ -356,6 +394,10 @@ final class DiskController: ObservableObject {
         lastActivity = entry
         readWeekFreed()
         removeChecks[entry.path] = nil
+        if kept.contains(where: { $0.original == entry.path }) {
+            kept.removeAll { $0.original == entry.path }
+            refreshRows()
+        }
         let row = roots.rowPath(for: entry.path)?.row ?? entry.path
         scanner?.rescan([row])
         volume = DiskVolume.read(NSHomeDirectory())
@@ -371,6 +413,8 @@ enum DiskSheet: Equatable {
     /// worktree's own check when the worktree itself stays.
     case clean(DiskItem, [(String, [DiskRefusal])], kept: DiskRemoveCheck?)
     case leftovers(DiskItem, eligible: [String], staying: Int)
+    /// A tombstone kept aside: a confirm, or (with refusals) why it stays.
+    case kept(DiskItem, DiskKeptTombstone, refusals: [DiskRefusal])
 
     static func == (a: DiskSheet, b: DiskSheet) -> Bool {
         switch (a, b) {
@@ -380,6 +424,8 @@ enum DiskSheet: Equatable {
             return x == y && k == l && f.map(\.0) == g.map(\.0) && f.map(\.1) == g.map(\.1)
         case (.leftovers(let x, let e, let s), .leftovers(let y, let f, let t)):
             return x == y && e == f && s == t
+        case (.kept(let x, let k, let r), .kept(let y, let l, let s)):
+            return x == y && k == l && r == s
         default: return false
         }
     }
@@ -781,6 +827,7 @@ struct DiskTabV4: View {
     private func chips(_ item: DiskItem) -> [Chip] {
         var out: [Chip] = []
         if item.ref.linkTarget != nil { return [Chip(text: "link", role: .neutral)] }
+        if controller.keptTombstone(item) != nil { return [Chip(text: "kept aside", role: .warn)] }
         switch item.ref.kind {
         case .worktrees:
             if let check = controller.removeChecks[item.id] {
@@ -894,7 +941,9 @@ extension DiskTabV4 {
         let check = controller.removeChecks[item.id]
         let cleanable = !DiskController.cleanFolders(item).isEmpty && item.ref.kind != .caches
         let leftovers = controller.leftoversRoot(item) != nil
-        if worktree, let check, check.removable {
+        if controller.keptTombstone(item) != nil {
+            actionButton("Clean", style: .clean, item)
+        } else if worktree, let check, check.removable {
             actionButton("Remove", style: .remove, item)
         } else if worktree, let check, !check.owners.isEmpty || !cleanable {
             actionButton("Kept", style: .held, item)

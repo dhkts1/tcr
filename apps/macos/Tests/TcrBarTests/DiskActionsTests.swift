@@ -163,6 +163,19 @@ final class DiskActionsTests: XCTestCase {
             "M feature.txt", "the original lost its record or index")
     }
 
+    /// git 2.48's `worktree.useRelativePaths` writes the record's back-pointer
+    /// relative to the record folder: a real worktree is not "a copy".
+    func testAWorktreeWithARelativeBackPointerIsItsOwn() throws {
+        let (main, _) = try makeWorktree()
+        let worktree = root + "/worktrees/relative"
+        try git(
+            main, "-c", "worktree.useRelativePaths=true", "worktree", "add", "-q", "-b", "relative", worktree)
+        let record = try String(contentsOfFile: main + "/.git/worktrees/relative/gitdir", encoding: .utf8)
+        XCTAssertFalse(record.hasPrefix("/"), "git wrote an absolute pointer: \(record)")
+        try merge(main, "relative")
+        XCTAssertEqual(actions().checkRemove(worktree).refusals, [])
+    }
+
     /// A tombstone kept after its second look is content: it makes its
     /// worktree dirty. Only one listed for deletion (ours, mid-delete) is not.
     func testAKeptTombstoneInsideIsDirtyAndAListedOneIsNot() throws {
@@ -766,6 +779,57 @@ final class DiskActionsTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: outside + "/x"), "a tombstone outside the roots")
         XCTAssertTrue(FileManager.default.fileExists(atPath: target + "/x"), "a link's target")
         XCTAssertEqual(try act.finishTombstones(roots: [worktrees]), [], "a refused entry stayed listed")
+    }
+
+    /// A build that makes target/ again while the old one is being checked:
+    /// the move back fails, so the tombstone is kept on its own list (not
+    /// lost), and its row's Clean deletes it once nothing holds it.
+    func testATombstoneThatCannotMoveBackIsKeptAndCleanableLater() throws {
+        let target = root + "/repo/target"
+        try write(target + "/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n")
+        try write(target + "/debug/app", "old build")
+        final class Reads: @unchecked Sendable { var count = 0 }
+        let reads = Reads()
+        let act = actions(owners: { folders, _ in
+            reads.count += 1
+            guard reads.count == 2 else { return [] }
+            // The second look, after the move: a build has made target/ again.
+            try FileManager.default.createDirectory(atPath: target, withIntermediateDirectories: true)
+            return [DiskOwner(pid: 4242, name: "cargo", hold: .cwd, path: folders[0])]
+        })
+        let refusals = act.clean(target, automatic: false)
+        guard case .moveFailed? = refusals.last else { return XCTFail("\(refusals)") }
+        let kept = try act.keptTombstones()
+        XCTAssertEqual(kept.map(\.original), [target])
+        let tomb = try XCTUnwrap(kept.first?.path)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tomb + "/debug/app"))
+        XCTAssertEqual(act.deleteKept(root + "/repo/other", roots: [root + "/repo"]), [.notALeftover])
+        XCTAssertEqual(act.deleteKept(tomb, roots: [root + "/repo"]), [])
+        act.waitForDeletes()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tomb))
+        XCTAssertEqual(try act.keptTombstones(), [])
+    }
+
+    /// Clean of a whole target root leaves its tombstone beside it, outside
+    /// every watched folder: the sweep counts that folder too. One it still
+    /// refuses is kept, not dropped.
+    func testTheSweepWatchesWhereTargetRootsSitAndKeepsWhatItRefuses() throws {
+        let target = root + "/build/cargo-target"
+        try write(target + "/x", "x")
+        let beside = root + "/build/" + DiskActions.tombstonePrefix + "cargo-target-0A1B2C3D"
+        let stray = root + "/stray/" + DiskActions.tombstonePrefix + "x-0A1B2C3D"
+        for folder in [beside, stray] { try write(folder + "/x", "x") }
+        let list = [beside, stray].map { ["path": $0, "pid": 2_000_000_000] as [String: Any] }
+        try FileManager.default.createDirectory(atPath: root + "/state", withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: list).write(
+            to: URL(fileURLWithPath: root + "/state/disk-tombstones.json"))
+        let act = actions(targets: [target])
+        let refused = try act.finishTombstones(roots: [root + "/worktrees"])
+        act.waitForDeletes()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: beside), "a target root's tombstone was left")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: stray))
+        XCTAssertEqual(refused.count, 1)
+        XCTAssertEqual(try act.keptTombstones().map(\.path), [stray], "a refused tombstone was dropped")
     }
 
     // MARK: Helpers
