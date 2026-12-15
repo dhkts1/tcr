@@ -155,4 +155,18 @@ public struct DiskVolume: Equatable, Sendable {
         return DiskVolume(
             free: Int64(fs.f_bavail) * Int64(fs.f_bsize), total: Int64(fs.f_blocks) * Int64(fs.f_bsize))
     }
+
+    /// Free space as Finder counts it: what an important write can get,
+    /// purgeable space included (`volumeAvailableCapacityForImportantUsage`).
+    /// The low-disk floor is judged on this, so it does not trip while Finder
+    /// shows plenty; a delete's own measured change is still `statfs` (``read(_:)``).
+    public static func readAvailable(_ path: String) -> DiskVolume? {
+        let keys: Set<URLResourceKey> = [
+            .volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey,
+        ]
+        guard let values = try? URL(fileURLWithPath: path).resourceValues(forKeys: keys),
+            let free = values.volumeAvailableCapacityForImportantUsage, let total = values.volumeTotalCapacity
+        else { return nil }
+        return DiskVolume(free: free, total: Int64(total))
+    }
 }

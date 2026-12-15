@@ -93,10 +93,16 @@ struct DiskSheetView: View {
             buttons(confirm: eligible.isEmpty ? nil : "Delete \(eligible.count)", danger: true)
         case .kept(let item, let kept, let refusals):
             if refusals.isEmpty {
-                title("trash", "Delete what was kept of \(item.ref.name)?", tint: Tok.spent)
-                sub("Moved aside to delete, then kept: \(kept.reason). It is checked again when you confirm.")
+                title("tray.and.arrow.up", "\(item.ref.name) was kept aside", tint: Tok.near)
+                sub("Moved aside to delete, then kept: \(kept.reason)")
                 runs(kept.path)
-                buttons(confirm: "Delete", danger: true)
+                // Move back is the safe way out; Delete checks everything again.
+                HStack(spacing: V4.diskSheetButtonGap) {
+                    Spacer(minLength: 0)
+                    V4Button(title: "Cancel") { controller.sheet = nil }
+                    V4Button(title: "Move back") { controller.moveBack(kept) }
+                    V4Button(title: "Delete", role: .danger) { controller.confirm() }
+                }
             } else {
                 title("lock", "What was kept of \(item.ref.name) stays", tint: Tok.near)
                 sub("Each reason is enough:")

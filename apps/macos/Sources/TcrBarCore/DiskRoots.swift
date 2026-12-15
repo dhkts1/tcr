@@ -105,22 +105,36 @@ public struct DiskRoots: Sendable {
             DiskRoot(kind: .checkouts, path: home + "/git"),
             DiskRoot(kind: .caches, path: home + "/Library/Caches"),
             DiskRoot(kind: .caches, path: home + "/.cache"),
-            DiskRoot(
-                kind: .caches, path: home + "/.agent-browser", patterns: DiskLeftoverPattern.agentBrowser),
+            DiskRoot(kind: .caches, path: home + "/.agent-browser"),
         ]
         if let target = environment["CARGO_TARGET_DIR"], !target.isEmpty {
             roots.append(DiskRoot(kind: .targets, path: target, isItself: true))
         }
         if let temp = userDirectory(_CS_DARWIN_USER_TEMP_DIR) {
             let base = (temp as NSString).deletingLastPathComponent
-            for (name, patterns) in [
-                ("T", DiskLeftoverPattern.temp), ("X", DiskLeftoverPattern.launchCopies), ("C", []),
-            ] {
-                roots.append(
-                    DiskRoot(kind: .caches, path: base + "/" + name, patterns: patterns))
-            }
+            for name in ["T", "X", "C"] { roots.append(DiskRoot(kind: .caches, path: base + "/" + name)) }
         }
-        return DiskRoots(roots: roots)
+        return DiskRoots(roots: roots.map { withPatterns($0, home: home) })
+    }
+
+    /// A root with the leftover patterns its path is known for, and none for
+    /// any other path: only the system temp folders `T/` (profiles) and `X/`
+    /// (launch copies), and `~/.agent-browser` (sessions), whatever was
+    /// stored or picked. A folder a person adds to watch its size (say
+    /// `~/Downloads`) gets no patterns, so nothing in it is ever a leftover.
+    public static func withPatterns(_ root: DiskRoot, home: String) -> DiskRoot {
+        var out = root
+        out.patterns = []
+        let path = canonical(root.path) ?? root.path
+        if path == (canonical(home + "/.agent-browser") ?? home + "/.agent-browser") {
+            out.patterns = DiskLeftoverPattern.agentBrowser
+        } else if let temp = userDirectory(_CS_DARWIN_USER_TEMP_DIR),
+            let base = canonical((temp as NSString).deletingLastPathComponent)
+        {
+            if path == base + "/T" { out.patterns = DiskLeftoverPattern.temp }
+            if path == base + "/X" { out.patterns = DiskLeftoverPattern.launchCopies }
+        }
+        return out
     }
 
     static func userDirectory(_ name: Int32) -> String? {

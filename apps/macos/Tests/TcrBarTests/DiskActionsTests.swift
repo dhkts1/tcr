@@ -832,6 +832,39 @@ final class DiskActionsTests: XCTestCase {
         XCTAssertEqual(try act.keptTombstones().map(\.path), [stray], "a refused tombstone was dropped")
     }
 
+    /// A worktree's tombstone kept aside because it became dirty: Delete
+    /// asks git again on the tombstone and refuses; Move back restores it,
+    /// to a free name if its own is taken, with git's record repaired.
+    func testDeleteOnADirtyKeptWorktreeTombstoneRefusesAndMoveBackRestoresIt() throws {
+        let (main, worktree) = try makeWorktree()
+        try merge(main)
+        let tomb = root + "/worktrees/" + DiskActions.tombstonePrefix + "feat-0A1B2C3D"
+        try FileManager.default.moveItem(atPath: worktree, toPath: tomb)
+        try write(tomb + "/notes.txt", "uncommitted work\n")
+        let kept = [
+            DiskKeptTombstone(
+                path: tomb, original: worktree, reason: "1 uncommitted or untracked files.", at: Date())
+        ]
+        try FileManager.default.createDirectory(atPath: root + "/state", withIntermediateDirectories: true)
+        try JSONEncoder().encode(kept).write(
+            to: URL(fileURLWithPath: root + "/state/disk-kept-tombstones.json"))
+        let act = actions()
+        let refusals = act.deleteKept(tomb, roots: [root + "/worktrees"])
+        XCTAssertTrue(refusals.contains(.dirty(["notes.txt"])), "\(refusals)")
+        act.waitForDeletes()
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: tomb + "/notes.txt"), "uncommitted work was deleted")
+        // Its own name is taken now (another checkout made there).
+        try FileManager.default.createDirectory(atPath: worktree, withIntermediateDirectories: true)
+        let (to, problems) = act.moveBackKept(tomb)
+        XCTAssertEqual(to, worktree + "-restored")
+        XCTAssertEqual(problems, [])
+        XCTAssertEqual(
+            Self.gitRun(worktree + "-restored", ["status", "--porcelain"]).output.trimmingCharacters(
+                in: .whitespacesAndNewlines), "?? notes.txt", "git does not know the restored worktree")
+        XCTAssertEqual(try act.keptTombstones(), [])
+    }
+
     // MARK: Helpers
 
     private func inUse(_ refusals: [DiskRefusal]) -> [DiskOwner]? {

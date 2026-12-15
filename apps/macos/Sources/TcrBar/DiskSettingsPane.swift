@@ -42,8 +42,9 @@ struct DiskSettingsPane: View {
             Section("Build output") {
                 ruleRow(
                     "hammer", "Clean build output in idle worktrees",
-                    "target/, .build/, node_modules/ and tool caches, in a worktree nothing has written to "
-                        + "for this long, dirty or unmerged included. Source is never touched.",
+                    "target/, .build/, .next/ and DerivedData/ in a worktree that has been idle this long, "
+                        + "dirty or unmerged included: no git activity and no change at its top level. "
+                        + "Source is never touched; node_modules/ and .venv/ only by hand.",
                     on: $settings.rules.cleanBuildOutput, value: $settings.rules.buildOutputIdleDays,
                     range: bounds.idleDays, unit: "days")
                 Toggle(isOn: $settings.rules.alsoCheckouts) {
@@ -58,8 +59,8 @@ struct DiskSettingsPane: View {
             Section("Worktrees") {
                 ruleRow(
                     "arrow.triangle.branch", "Remove merged worktrees",
-                    "Merged, clean and unused, this long after the last write. The branch is kept; the "
-                        + "activity log keeps the command that brings the worktree back.",
+                    "Merged, clean and unused, idle this long (no git activity, no top-level change). The "
+                        + "branch is kept; the activity log keeps the command that brings the worktree back.",
                     on: $settings.rules.removeMerged, value: $settings.rules.removeMergedIdleDays,
                     range: bounds.mergedDays, unit: "days")
             }
@@ -67,8 +68,9 @@ struct DiskSettingsPane: View {
             Section("Low disk") {
                 ruleRow(
                     "externaldrive.badge.exclamationmark", "Keep this much space free",
-                    "Below it, clean build output oldest first until free space is back above it, "
-                        + "ignoring the idle days.",
+                    "Below it (free space as Finder counts it), clean build output oldest first, shared "
+                        + "target folders included, until free space is back above it, ignoring the idle days. "
+                        + "A folder written in the last hour is being built and is left.",
                     on: $settings.rules.lowDiskFloor, value: $settings.rules.lowDiskFloorGB,
                     range: bounds.floorGB, unit: "GB")
             }
@@ -76,8 +78,8 @@ struct DiskSettingsPane: View {
             Section("Leftovers") {
                 ruleRow(
                     "sparkles", "Delete browser and test leftovers",
-                    "Chrome, Playwright and Puppeteer profiles and agent-browser targets in the temp "
-                        + "folders, untouched this long and owned by no live process.",
+                    "Chrome, Playwright and Puppeteer profiles in the system temp folders and agent-browser "
+                        + "sessions, untouched this long and owned by no live process. Never in a folder you add.",
                     on: $settings.rules.deleteLeftovers, value: $settings.rules.leftoverHours,
                     range: bounds.leftoverHours, unit: "hours")
             }
@@ -85,8 +87,8 @@ struct DiskSettingsPane: View {
             Section {
                 ForEach(neverTouched, id: \.0) { bold, rest in
                     HStack(spacing: 8) {
-                        Image(systemName: "lock").foregroundStyle(.secondary)
-                        Text(bold).fontWeight(.semibold) + Text(" " + rest).foregroundColor(.secondary)
+                        Image(systemName: "lock").foregroundStyle(Tok.inkDim)
+                        Text(bold).fontWeight(.semibold) + Text(" " + rest).foregroundColor(Tok.inkDim)
                     }
                 }
             } header: {
@@ -96,10 +98,10 @@ struct DiskSettingsPane: View {
             Section {
                 ForEach(settings.roots, id: \.path) { root in
                     HStack {
-                        Image(systemName: icon(root.kind)).foregroundStyle(.secondary)
+                        Image(systemName: icon(root.kind)).foregroundStyle(Tok.inkDim)
                         Text(root.path).lineLimit(1).truncationMode(.middle)
                         Spacer()
-                        Text(kindTitle(root.kind)).foregroundStyle(.secondary)
+                        Text(kindTitle(root.kind)).foregroundStyle(Tok.inkDim)
                         Button {
                             settings.roots.removeAll { $0.path == root.path }
                         } label: {
@@ -148,7 +150,7 @@ struct DiskSettingsPane: View {
 
             Section {
                 HStack {
-                    Text(status).foregroundStyle(.secondary)
+                    Text(status).foregroundStyle(Tok.inkDim)
                     Spacer()
                     Button("Check now") { Task { await engine.runNow() } }
                         .disabled(engine.running || settings.rules.paused)
@@ -208,7 +210,7 @@ struct DiskSettingsPane: View {
         case .worktrees: return "Worktrees"
         case .checkouts: return "Checkouts"
         case .targets: return "Build output"
-        case .caches: return "Caches and leftovers"
+        case .caches: return "Caches (shown, never deleted)"
         }
     }
 

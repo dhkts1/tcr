@@ -38,10 +38,10 @@ final class DiskCleaningTests: XCTestCase {
         ) { _, _ in }
     }
 
-    private func actions() -> DiskActions {
+    private func actions(owners: @escaping DiskProcesses.Reader = { _, _ in [] }) -> DiskActions {
         DiskActions(
             home: root + "/home", git: DiskGit(run: DiskActionsTests.gitRun), mergedPulls: { _, _ in nil },
-            owners: { _, _ in [] }, pathDirectories: [],
+            owners: owners, pathDirectories: [],
             log: DiskActivityLog(url: URL(fileURLWithPath: root + "/activity.jsonl")))
     }
 
@@ -60,13 +60,27 @@ final class DiskCleaningTests: XCTestCase {
         return repo
     }
 
-    private func run(_ rules: DiskCleaningRules, now: Date, volume: @escaping () -> DiskVolume? = { nil })
-        -> DiskCleaningRun.Result
-    {
+    private func run(
+        _ rules: DiskCleaningRules, now: Date, volume: @escaping () -> DiskVolume? = { nil },
+        isPaused: @escaping () -> Bool = { false }, watchedRoots: @escaping () -> [String]? = { nil },
+        owners: @escaping DiskProcesses.Reader = { _, _ in [] }
+    ) -> DiskCleaningRun.Result {
         let scan = scanner()
         scan.tick(budget: 60)
         return DiskCleaningRun.run(
-            scanner: scan, roots: roots, rules: rules, actions: actions(), volume: volume, now: now)
+            scanner: scan, roots: roots, rules: rules, actions: actions(owners: owners), volume: volume,
+            now: now,
+            isPaused: isPaused, watchedRoots: watchedRoots)
+    }
+
+    /// Every file and folder under `folder` (and it) dated `date`.
+    private func backdate(_ folder: String, to date: Date) throws {
+        let walker = FileManager.default.enumerator(atPath: folder)
+        while let relative = walker?.nextObject() as? String {
+            try FileManager.default.setAttributes(
+                [.modificationDate: date], ofItemAtPath: folder + "/" + relative)
+        }
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: folder)
     }
 
     // MARK: Rules
@@ -106,10 +120,9 @@ final class DiskCleaningTests: XCTestCase {
         let older = try dirtyCheckoutWithTarget("older")
         let newer = try dirtyCheckoutWithTarget("newer")
         let past = Date().addingTimeInterval(-3 * day)
-        try FileManager.default.setAttributes([.modificationDate: past], ofItemAtPath: older)
-        for signal in ["/target", "/target/CACHEDIR.TAG", "/.git/index", "/.git/HEAD", "/.git/logs/HEAD"] {
-            try FileManager.default.setAttributes([.modificationDate: past], ofItemAtPath: older + signal)
-        }
+        try backdate(older, to: past)
+        // Both targets older than an hour (not being built); newer's source changed today.
+        try backdate(newer + "/target", to: Date().addingTimeInterval(-2 * 3_600))
         var rules = DiskCleaningRules()
         rules.cleanBuildOutput = false
         rules.lowDiskFloorGB = 50
@@ -155,6 +168,120 @@ final class DiskCleaningTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: root + "/T/mine"))
     }
 
+    // MARK: A run in flight
+
+    /// The processes cannot be read: every step is skipped, nothing deleted.
+    func testABlindProcessReadDuringARunDeletesNothing() throws {
+        let repo = try dirtyCheckoutWithTarget("feature")
+        let result = run(
+            DiskCleaningRules(), now: Date().addingTimeInterval(8 * day),
+            owners: { _, _ in throw DiskProcesses.Blind(reason: "test") })
+        XCTAssertEqual(result.done, [])
+        XCTAssertEqual(result.refused, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: repo + "/target"))
+    }
+
+    /// A pause while a run is under way stops it before its next step.
+    func testAPauseDuringARunStopsItBeforeTheNextStep() throws {
+        let first = try dirtyCheckoutWithTarget("first")
+        let second = try dirtyCheckoutWithTarget("second")
+        final class Asks: @unchecked Sendable { var count = 0 }
+        let asks = Asks()
+        // Not paused at the start or at the first step; paused from then on.
+        let result = run(
+            DiskCleaningRules(), now: Date().addingTimeInterval(8 * day),
+            isPaused: {
+                asks.count += 1
+                return asks.count > 2
+            })
+        XCTAssertEqual(result.stopped, "paused")
+        XCTAssertEqual(result.done.count, 1)
+        let left = [first, second].filter { FileManager.default.fileExists(atPath: $0 + "/target") }
+        XCTAssertEqual(left.count, 1, "a paused run went on")
+    }
+
+    /// A folder removed in Settings during a run is left alone.
+    func testARootRemovedDuringARunIsLeft() throws {
+        let repo = try dirtyCheckoutWithTarget("feature")
+        let result = run(
+            DiskCleaningRules(), now: Date().addingTimeInterval(8 * day), watchedRoots: { [self.root + "/T"] }
+        )
+        XCTAssertEqual(result.done, [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: repo + "/target"))
+    }
+
+    /// Under the floor, a free-space read that fails stops the run; it does
+    /// not go on deleting.
+    func testAFailedFreeSpaceReadStopsTheLowDiskRule() throws {
+        let repo = try dirtyCheckoutWithTarget("feature")
+        try backdate(repo, to: Date().addingTimeInterval(-3 * day))
+        var rules = DiskCleaningRules()
+        rules.cleanBuildOutput = false
+        final class Reads: @unchecked Sendable { var count = 0 }
+        let reads = Reads()
+        let result = run(
+            rules, now: Date(),
+            volume: {
+                reads.count += 1
+                return reads.count == 1 ? DiskVolume(free: 1, total: 100_000_000_000) : nil
+            })
+        XCTAssertEqual(result.stopped, "free space could not be read")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: repo + "/target"))
+    }
+
+    /// Under the floor, a build folder written in the last hour is being built.
+    func testTheLowDiskRuleLeavesAFolderBeingBuilt() throws {
+        let repo = try dirtyCheckoutWithTarget("feature")
+        var rules = DiskCleaningRules()
+        rules.cleanBuildOutput = false
+        let result = run(rules, now: Date(), volume: { DiskVolume(free: 1, total: 100_000_000_000) })
+        XCTAssertEqual(result.done, [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: repo + "/target"))
+    }
+
+    // MARK: What the rules pick
+
+    /// A shared target folder is the low-disk rule's only, never the idle
+    /// rule's; node_modules is never automatic.
+    func testSharedTargetsAreLowDiskOnlyAndDependenciesNeverAutomatic() {
+        var target = DiskItem(
+            ref: .init(path: root + "/cargo-target", kind: .targets, name: "cargo-target"),
+            touched: Date().addingTimeInterval(-30 * day))
+        target.size = 10
+        var worktree = DiskItem(
+            ref: .init(path: root + "/worktrees/w", kind: .worktrees, name: "w"),
+            touched: Date().addingTimeInterval(-30 * day))
+        worktree.buildOutputs = [
+            BuildOutput(relativePath: "node_modules", kind: .node, allocated: 10, freed: 10)
+        ]
+        let old = { (_: DiskItem) in Date().addingTimeInterval(-30 * self.day) }
+        let idle = DiskCleaningPlan.plan(
+            [target, worktree], roots: roots, rules: DiskCleaningRules(), volume: nil, now: Date(),
+            lastChange: old)
+        XCTAssertEqual(idle, [], "the idle rule cleaned a shared target or node_modules")
+        let low = DiskCleaningPlan.plan(
+            [target, worktree], roots: roots, rules: DiskCleaningRules(),
+            volume: DiskVolume(free: 1, total: 100_000_000_000), now: Date(), lastChange: old)
+        XCTAssertEqual(low.map(\.kind), [.cleanBuildOutput(folder: root + "/cargo-target")])
+    }
+
+    /// An edit made without git (a new file at the top, a changed file in
+    /// src/) keeps a worktree from being idle.
+    func testAnEditWithoutGitKeepsAWorktreeFromBeingIdle() throws {
+        let repo = try dirtyCheckoutWithTarget("feature")
+        try backdate(repo, to: Date().addingTimeInterval(-30 * day))
+        let item = DiskItem(
+            ref: .init(path: repo, kind: .worktrees, name: "feature"),
+            touched: Date().addingTimeInterval(-30 * day))
+        XCTAssertLessThan(DiskCleaningPlan.lastChange(item), Date().addingTimeInterval(-29 * day))
+        try Data("edited\n".utf8).write(to: URL(fileURLWithPath: repo + "/src/new.rs"))
+        XCTAssertGreaterThan(DiskCleaningPlan.lastChange(item), Date().addingTimeInterval(-60))
+        // A build is not an edit.
+        try backdate(repo, to: Date().addingTimeInterval(-30 * day))
+        try Data("binary".utf8).write(to: URL(fileURLWithPath: repo + "/target/new-artifact"))
+        XCTAssertLessThan(DiskCleaningPlan.lastChange(item), Date().addingTimeInterval(-29 * day))
+    }
+
     // MARK: Settings: roots and thresholds
 
     func testARemovedRootsRowsAndCacheEntriesGo() throws {
@@ -183,6 +310,36 @@ final class DiskCleaningTests: XCTestCase {
         XCTAssertFalse(high.items().contains { $0.ref.name == "big-thing" })
     }
 
+    /// A folder a person adds gets no leftover patterns, whatever kind they
+    /// pick, and what is stored is path and kind only: patterns are derived
+    /// from the path at load, so a release that narrows one reaches everyone.
+    @MainActor
+    func testAnAddedFolderGetsNoPatternsAndNoneAreStored() throws {
+        let suite = "disk-cleaning-patterns-\(getpid())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let downloads = root + "/Downloads"
+        try FileManager.default.createDirectory(
+            atPath: downloads + "/playwright-artifacts-1234", withIntermediateDirectories: true)
+        let settings = DiskSettings(suiteName: suite, standardRoots: [], home: root + "/home")
+        settings.addRoot(downloads, kind: .caches)
+        XCTAssertEqual(settings.roots.map(\.patterns), [[]], "an added folder got leftover patterns")
+        settings.roots = [DiskRoot(kind: .caches, path: downloads, patterns: DiskLeftoverPattern.temp)]
+        XCTAssertEqual(settings.roots.first?.patterns, [], "patterns set by hand survived")
+        XCTAssertEqual(
+            DiskRoots.withPatterns(
+                DiskRoot(kind: .caches, path: downloads, patterns: DiskLeftoverPattern.temp),
+                home: root + "/home"
+            ).patterns, [], "a root's own patterns outlived the derivation")
+        let stored = try XCTUnwrap(defaults.data(forKey: DiskSettings.rootsKey))
+        XCTAssertFalse(String(decoding: stored, as: UTF8.self).contains("pattern"), "patterns were stored")
+        // The system temp folder T/ is the one place profiles are leftovers.
+        let temp = try XCTUnwrap(DiskRoots.userDirectory(_CS_DARWIN_USER_TEMP_DIR))
+        let systemT = DiskRoot(kind: .caches, path: (temp as NSString).deletingLastPathComponent + "/T")
+        XCTAssertEqual(
+            DiskRoots.withPatterns(systemT, home: root + "/home").patterns, DiskLeftoverPattern.temp)
+    }
+
     @MainActor
     func testSettingsPersistAndApplyAtOnce() throws {
         let suite = "disk-cleaning-tests-\(getpid())"
@@ -192,14 +349,14 @@ final class DiskCleaningTests: XCTestCase {
             try FileManager.default.createDirectory(atPath: root + folder, withIntermediateDirectories: true)
         }
         let standard = roots.roots
-        let settings = DiskSettings(defaults: defaults, standardRoots: standard)
+        let settings = DiskSettings(suiteName: suite, standardRoots: standard)
         XCTAssertEqual(settings.rules, DiskCleaningRules())
         settings.rules.paused = true
         settings.rules.lowDiskFloorGB = 80
         try FileManager.default.createDirectory(atPath: root + "/extra", withIntermediateDirectories: true)
         settings.addRoot(root + "/extra", kind: .checkouts)
         settings.roots.removeAll { $0.kind == .caches }
-        let reread = DiskSettings(defaults: defaults, standardRoots: standard)
+        let reread = DiskSettings(suiteName: suite, standardRoots: standard)
         XCTAssertTrue(reread.rules.paused)
         XCTAssertEqual(reread.rules.lowDiskFloorGB, 80)
         XCTAssertEqual(reread.roots.map(\.path), [root + "/worktrees", root + "/extra"])

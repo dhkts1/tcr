@@ -120,7 +120,7 @@ final class DiskController: ObservableObject {
         guard !isPinned else { return }
         let wanted = tabSelected && panelShown
         if wanted, scanner == nil {
-            volume = DiskVolume.read(NSHomeDirectory())
+            volume = DiskVolume.readAvailable(NSHomeDirectory())
             order = DiskTabOrder()
             checkedThisOpening = false
             readWeekFreed()
@@ -390,6 +390,27 @@ final class DiskController: ObservableObject {
         }
     }
 
+    /// Move back on a kept tombstone's sheet: to its name, or a free one
+    /// beside it; nothing is deleted.
+    func moveBack(_ kept: DiskKeptTombstone) {
+        guard !isPinned, !busy else { return }
+        sheet = nil
+        busy = true
+        let actions = liveActions
+        Task {
+            let (to, refusals) = await Task.detached(priority: .userInitiated) {
+                actions.moveBackKept(kept.path)
+            }
+            .value
+            busy = false
+            if to != nil {
+                self.kept.removeAll { $0.path == kept.path }
+                refreshRows()
+            }
+            if !refusals.isEmpty { sheet = .kept(Self.row(kept), kept, refusals: refusals) }
+        }
+    }
+
     private func finished(_ entry: DiskActivity) {
         lastActivity = entry
         readWeekFreed()
@@ -400,7 +421,7 @@ final class DiskController: ObservableObject {
         }
         let row = roots.rowPath(for: entry.path)?.row ?? entry.path
         scanner?.rescan([row])
-        volume = DiskVolume.read(NSHomeDirectory())
+        volume = DiskVolume.readAvailable(NSHomeDirectory())
     }
 }
 

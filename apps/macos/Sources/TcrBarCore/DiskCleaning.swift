@@ -38,27 +38,70 @@ public struct DiskCleaningRules: Codable, Equatable, Sendable {
 /// ``rules`` and ``roots`` at each use, so nothing needs a restart.
 @MainActor
 public final class DiskSettings: ObservableObject {
-    public static let rulesKey = "diskCleaningRules"
-    public static let rootsKey = "diskRoots"
+    public nonisolated static let rulesKey = "diskCleaningRules"
+    public nonisolated static let rootsKey = "diskRoots"
 
+    /// What is stored of a root: where and what kind, never its leftover
+    /// patterns. Those are derived from the path at every load
+    /// (``DiskRoots/withPatterns(_:home:)``), so a release that narrows a
+    /// pattern reaches everyone, and a folder a person adds gets none.
+    struct StoredRoot: Codable, Equatable {
+        var kind: DiskRootKind
+        var path: String
+        var isItself: Bool
+    }
+
+    /// The defaults suite (`nil`: the standard one), by name so a run off
+    /// the main thread opens its own handle.
+    public nonisolated let suiteName: String?
     private let defaults: UserDefaults
     private let standardRoots: [DiskRoot]
+    private let home: String
 
     @Published public var rules: DiskCleaningRules {
         didSet { store(rules, Self.rulesKey) }
     }
 
-    /// The folders the tab watches. Removing one drops its rows and, on the
-    /// next save, its entries in the cache: rows are listed from the roots.
-    @Published public var roots: [DiskRoot] {
-        didSet { store(roots, Self.rootsKey) }
+    @Published private var stored: [StoredRoot] {
+        didSet { store(stored, Self.rootsKey) }
     }
 
-    public init(defaults: UserDefaults = .standard, standardRoots: [DiskRoot]) {
+    /// The folders the tab watches, each with its derived patterns. Removing
+    /// one drops its rows and, on the next save, its entries in the cache:
+    /// rows are listed from the roots.
+    public var roots: [DiskRoot] {
+        get {
+            stored.map {
+                DiskRoots.withPatterns(
+                    DiskRoot(kind: $0.kind, path: $0.path, isItself: $0.isItself), home: home)
+            }
+        }
+        set { stored = newValue.map { StoredRoot(kind: $0.kind, path: $0.path, isItself: $0.isItself) } }
+    }
+
+    public init(suiteName: String? = nil, standardRoots: [DiskRoot], home: String = NSHomeDirectory()) {
+        self.suiteName = suiteName
+        let defaults = Self.open(suiteName)
         self.defaults = defaults
         self.standardRoots = standardRoots
+        self.home = home
         rules = Self.load(DiskCleaningRules.self, defaults, Self.rulesKey) ?? DiskCleaningRules()
-        roots = Self.load([DiskRoot].self, defaults, Self.rootsKey) ?? standardRoots
+        stored =
+            Self.load([StoredRoot].self, defaults, Self.rootsKey)
+            ?? standardRoots.map { StoredRoot(kind: $0.kind, path: $0.path, isItself: $0.isItself) }
+    }
+
+    /// Read off the main thread by a cleaning run in flight, before each step:
+    /// paused now, as stored.
+    public nonisolated static func pausedNow(suiteName: String?) -> Bool {
+        Self.load(DiskCleaningRules.self, Self.open(suiteName), Self.rulesKey)?.paused ?? false
+    }
+
+    /// Read off the main thread by a cleaning run in flight, before each
+    /// step: the watched folders now, as stored (nil: never edited, the
+    /// standard set).
+    public nonisolated static func storedRootPaths(suiteName: String?) -> [String]? {
+        Self.load([StoredRoot].self, Self.open(suiteName), Self.rootsKey).map { $0.map(\.path) }
     }
 
     public func resetRoots() { roots = standardRoots }
@@ -69,30 +112,34 @@ public final class DiskSettings: ObservableObject {
         rules.pausedAt = paused ? now : nil
     }
 
-    /// A folder picked in Settings: worktrees, checkouts, or leftovers (the
-    /// temp folders' pattern table).
+    /// A folder picked in Settings, to watch. It gets no leftover patterns.
     public func addRoot(_ path: String, kind: DiskRootKind) {
-        guard let canonical = DiskRoots.canonical(path), !roots.contains(where: { $0.path == canonical })
+        guard let canonical = DiskRoots.canonical(path), !stored.contains(where: { $0.path == canonical })
         else {
             return
         }
-        roots.append(
-            DiskRoot(kind: kind, path: canonical, patterns: kind == .caches ? DiskLeftoverPattern.temp : []))
+        stored.append(StoredRoot(kind: kind, path: canonical, isItself: false))
+    }
+
+    nonisolated static func open(_ suiteName: String?) -> UserDefaults {
+        suiteName.flatMap(UserDefaults.init(suiteName:)) ?? .standard
     }
 
     private func store<T: Encodable>(_ value: T, _ key: String) {
         if let data = try? JSONEncoder().encode(value) { defaults.set(data, forKey: key) }
     }
 
-    private static func load<T: Decodable>(_ type: T.Type, _ defaults: UserDefaults, _ key: String) -> T? {
+    private nonisolated static func load<T: Decodable>(
+        _ type: T.Type, _ defaults: UserDefaults, _ key: String
+    ) -> T? {
         defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(T.self, from: $0) }
     }
 }
 
 /// What one run of automatic cleaning would do, from the scanner's cached
-/// rows: "idle" is the row's staleness signal (``DiskItem/touched``), never a
-/// walk. Every step still goes through ``DiskActions``, which reads everything
-/// again and refuses what is not safe; the plan only chooses candidates.
+/// rows. Every step still goes through ``DiskActions``, which reads
+/// everything again and refuses what is not safe; the plan only chooses
+/// candidates.
 public struct DiskCleaningStep: Equatable, Sendable {
     public enum Kind: Hashable, Sendable {
         case cleanBuildOutput(folder: String)
@@ -109,18 +156,59 @@ public struct DiskCleaningStep: Equatable, Sendable {
 }
 
 public enum DiskCleaningPlan {
+    /// When a row last changed. "Idle" means no git activity (the scanner's
+    /// signal, ``DiskItem/touched``) AND no change at the top of a worktree or
+    /// checkout: an edit made without git touches its folder, or one of the
+    /// usual source folders just below (`src/`, `Sources/`, ...). Build
+    /// output and `.git` are not counted: a build or a fetch is not an edit.
+    public static func lastChange(_ item: DiskItem) -> Date {
+        guard item.ref.kind == .worktrees || item.ref.kind == .checkouts else { return item.touched }
+        return max(item.touched, topLevelChange(item.ref.path) ?? .distantPast)
+    }
+
+    static let sourceFolders: Set<String> = [
+        "src", "Sources", "lib", "app", "apps", "crates", "packages", "cmd", "internal", "pkg", "tests",
+        "Tests",
+        "scripts", "docs",
+    ]
+    static let notEdits: Set<String> = [
+        ".git", "target", "node_modules", ".build", ".next", "DerivedData", ".venv",
+    ]
+
+    static func topLevelChange(_ folder: String) -> Date? {
+        func mtime(_ path: String) -> Date? {
+            var info = stat()
+            guard lstat(path, &info) == 0 else { return nil }
+            return Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec))
+        }
+        var newest = mtime(folder)
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []
+        for name in names where !notEdits.contains(name) && !name.hasPrefix(DiskActions.tombstonePrefix) {
+            let path = folder + "/" + name
+            newest = [newest, mtime(path)].compactMap { $0 }.max()
+            guard sourceFolders.contains(name) else { continue }
+            for child in (try? FileManager.default.contentsOfDirectory(atPath: path)) ?? [] {
+                newest = [newest, mtime(path + "/" + child)].compactMap { $0 }.max()
+            }
+        }
+        return newest
+    }
+
     public static func plan(
-        _ items: [DiskItem], roots: DiskRoots, rules: DiskCleaningRules, volume: DiskVolume?, now: Date
+        _ items: [DiskItem], roots: DiskRoots, rules: DiskCleaningRules, volume: DiskVolume?, now: Date,
+        lastChange: (DiskItem) -> Date = { lastChange($0) }
     ) -> [DiskCleaningStep] {
         guard !rules.paused else { return [] }
         let day: TimeInterval = 86_400
-        func idle(_ item: DiskItem) -> TimeInterval { now.timeIntervalSince(item.touched) }
+        var changed: [String: Date] = [:]
+        for item in items { changed[item.id] = lastChange(item) }
+        func idle(_ item: DiskItem) -> TimeInterval {
+            now.timeIntervalSince(changed[item.id] ?? item.touched)
+        }
         var steps: [DiskCleaningStep] = []
-        let builds = buildSteps(items, rules: rules)
         if rules.cleanBuildOutput {
-            let rows = Set(
-                items.filter { idle($0) >= Double(rules.buildOutputIdleDays) * day }.map(\.id))
-            steps += builds.filter { rows.contains($0.row) }
+            let rows = Set(items.filter { idle($0) >= Double(rules.buildOutputIdleDays) * day }.map(\.id))
+            steps += buildSteps(items, rules: rules, sharedTargets: false).filter { rows.contains($0.row) }
         }
         if rules.removeMerged {
             for item in items
@@ -142,46 +230,49 @@ public enum DiskCleaningPlan {
             }
         }
         // Under the floor: build output oldest first, whatever its idle days,
-        // until enough is planned to be back over it. Steps that are refused
-        // (in use) free nothing, so the runner re-reads free space and stops
-        // only when it is really over.
-        if rules.lowDiskFloor, let volume {
-            let floor = Int64(rules.lowDiskFloorGB) * 1_000_000_000
-            if volume.free < floor {
-                let planned = Set(steps.map { $0.kind })
-                let touched = Dictionary(items.map { ($0.id, $0.touched) }, uniquingKeysWith: { a, _ in a })
-                for var step in builds.sorted(by: {
-                    (touched[$0.row] ?? .distantPast) < (touched[$1.row] ?? .distantPast)
-                })
-                where !planned.contains(step.kind) {
-                    step.lowDisk = true
-                    steps.append(step)
-                }
+        // shared target folders included, until free space is back over it.
+        // Steps that are refused (in use) free nothing, so the runner reads
+        // free space again before each one.
+        if rules.lowDiskFloor, let volume, volume.free < Int64(rules.lowDiskFloorGB) * 1_000_000_000 {
+            let planned = Set(steps.map { $0.kind })
+            for var step in buildSteps(items, rules: rules, sharedTargets: true).sorted(by: {
+                (changed[$0.row] ?? .distantPast) < (changed[$1.row] ?? .distantPast)
+            })
+            where !planned.contains(step.kind) {
+                step.lowDisk = true
+                steps.append(step)
             }
         }
         return steps
     }
 
     /// Every build folder automatic cleaning may delete: in worktrees (any,
-    /// dirty or unmerged included: build output is never source), in cargo
-    /// target roots, and in checkouts when that rule is on.
-    static func buildSteps(_ items: [DiskItem], rules: DiskCleaningRules) -> [DiskCleaningStep] {
+    /// dirty or unmerged included: build output is never source), and in
+    /// checkouts when that rule is on. A shared target folder
+    /// (`CARGO_TARGET_DIR`, every checkout's builds) only under the low-disk
+    /// rule (`sharedTargets`). Never a dependency folder (`node_modules/`,
+    /// `.venv/`): one filled by clones frees about nothing, and one of real
+    /// copies may hold local edits (patch-package, a hand fix); Clean by hand,
+    /// with its confirm, still offers it.
+    static func buildSteps(_ items: [DiskItem], rules: DiskCleaningRules, sharedTargets: Bool)
+        -> [DiskCleaningStep]
+    {
         var out: [DiskCleaningStep] = []
         for item in items where item.ref.linkTarget == nil {
             switch item.ref.kind {
             case .targets:
+                guard sharedTargets else { continue }
                 out.append(
                     DiskCleaningStep(
                         kind: .cleanBuildOutput(folder: item.ref.path), row: item.id, bytes: item.size ?? 0))
             case .worktrees, .checkouts:
                 guard item.ref.kind == .worktrees || rules.alsoCheckouts else { continue }
-                for output in item.buildOutputs where output.fromPackageCache != true && output.allocated > 0
-                {
+                for output in item.buildOutputs
+                where output.fromPackageCache != true && output.allocated > 0 && !isDependency(output.kind) {
                     out.append(
                         DiskCleaningStep(
                             kind: .cleanBuildOutput(folder: item.ref.path + "/" + output.relativePath),
-                            row: item.id,
-                            bytes: output.allocated))
+                            row: item.id, bytes: output.allocated))
                 }
             case .caches:
                 continue
@@ -190,13 +281,31 @@ public enum DiskCleaningPlan {
         return out
     }
 
+    static func isDependency(_ kind: BuildOutputKind) -> Bool { kind == .node || kind == .venv }
+
     /// The row's second-line note: "auto-clean in 2d", "due · paused", or nil.
     public static func forecast(_ item: DiskItem, rules: DiskCleaningRules, now: Date) -> String? {
-        guard rules.cleanBuildOutput, !buildSteps([item], rules: rules).isEmpty else { return nil }
-        let due = item.touched.addingTimeInterval(Double(rules.buildOutputIdleDays) * 86_400)
+        guard rules.cleanBuildOutput, !buildSteps([item], rules: rules, sharedTargets: false).isEmpty else {
+            return nil
+        }
+        let due = lastChange(item).addingTimeInterval(Double(rules.buildOutputIdleDays) * 86_400)
         if due <= now { return rules.paused ? "due · paused" : "due" }
         let days = Int(ceil(due.timeIntervalSince(now) / 86_400))
         return "auto-clean in \(days)d"
+    }
+
+    /// Written in the last hour: being built, so the low-disk rule leaves it.
+    static func recentlyWritten(_ folder: String, now: Date) -> Bool {
+        func mtime(_ path: String) -> Date? {
+            var info = stat()
+            guard lstat(path, &info) == 0 else { return nil }
+            return Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec))
+        }
+        var newest = mtime(folder)
+        for child in (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? [] {
+            newest = [newest, mtime(folder + "/" + child)].compactMap { $0 }.max()
+        }
+        return newest.map { now.timeIntervalSince($0) < 3_600 } ?? false
     }
 }
 
@@ -206,21 +315,28 @@ public enum DiskCleaningRun {
     public struct Result: Equatable, Sendable {
         public var done: [DiskActivity] = []
         public var refused = 0
+        /// Why the run stopped before its plan was through, if it did.
+        public var stopped: String?
     }
 
-    /// Plans from the cached rows (a signal check only, `tick(budget: 0)`),
-    /// acts through ``DiskActions`` with `automatic: true`, and re-reads free
-    /// space after each low-disk delete, stopping once it is back over the
-    /// floor. With nothing to do it costs the signal check.
+    /// Plans from the cached rows (a signal check only, `tick(budget: 0)`) and
+    /// acts through ``DiskActions`` with `automatic: true`. Before every step
+    /// it asks again: `isPaused` (a pause during a run stops it) and
+    /// `watchedRoots` (a folder removed in Settings meanwhile is left; `nil`
+    /// means the standard set), and under the floor it reads free space again
+    /// (a failed read stops the run; back over the floor ends the low-disk
+    /// steps; a folder written in the last hour is being built and is left).
     public static func run(
         scanner: DiskScanner, roots: DiskRoots, rules: DiskCleaningRules, actions: DiskActions,
-        volume: () -> DiskVolume?, now: Date
+        volume: () -> DiskVolume?, now: Date, isPaused: () -> Bool = { false },
+        watchedRoots: () -> [String]? = { nil },
+        lastChange: (DiskItem) -> Date = { DiskCleaningPlan.lastChange($0) }
     ) -> Result {
         var result = Result()
-        guard !rules.paused else { return result }
+        guard !rules.paused, !isPaused() else { return result }
         scanner.tick(budget: 0)
         let steps = DiskCleaningPlan.plan(
-            scanner.items(), roots: roots, rules: rules, volume: volume(), now: now)
+            scanner.items(), roots: roots, rules: rules, volume: volume(), now: now, lastChange: lastChange)
         final class Done: @unchecked Sendable {
             let lock = NSLock()
             var entries: [DiskActivity] = []
@@ -231,12 +347,32 @@ public enum DiskCleaningRun {
             done.entries.append(entry)
             done.lock.unlock()
         }
+        func watched(_ path: String) -> Bool {
+            guard let paths = watchedRoots() else { return true }
+            return paths.contains { path == $0 || path.hasPrefix($0 + "/") }
+        }
         let floor = Int64(rules.lowDiskFloorGB) * 1_000_000_000
         // Leftovers go together, one batch per root: one read of the
         // processes before the moves and one after, not one per member.
         var leftovers: [String: (root: DiskRoot, members: [String])] = [:]
         for step in steps {
-            if step.lowDisk, let free = volume()?.free, free >= floor { continue }
+            if isPaused() {
+                result.stopped = "paused"
+                break
+            }
+            guard watched(step.row) else { continue }
+            if step.lowDisk {
+                guard let free = volume()?.free else {
+                    result.stopped = "free space could not be read"
+                    break
+                }
+                if free >= floor { continue }
+                if case .cleanBuildOutput(let folder) = step.kind,
+                    DiskCleaningPlan.recentlyWritten(folder, now: now)
+                {
+                    continue
+                }
+            }
             let refusals: [DiskRefusal]
             switch step.kind {
             case .cleanBuildOutput(let folder):
@@ -254,11 +390,18 @@ public enum DiskCleaningRun {
             if !refusals.isEmpty { result.refused += 1 }
             if step.lowDisk { actions.waitForDeletes() }
         }
-        for (root, members) in leftovers.values {
-            let outcome = actions.deleteLeftovers(
-                members, root: root, minimumAge: Double(rules.leftoverHours) * 3_600, automatic: true,
-                onLogged: logged)
-            result.refused += outcome.values.filter { !$0.isEmpty }.count
+        if result.stopped == nil {
+            for (root, members) in leftovers.values {
+                if isPaused() {
+                    result.stopped = "paused"
+                    break
+                }
+                guard watched(root.path) else { continue }
+                let outcome = actions.deleteLeftovers(
+                    members, root: root, minimumAge: Double(rules.leftoverHours) * 3_600, automatic: true,
+                    onLogged: logged)
+                result.refused += outcome.values.filter { !$0.isEmpty }.count
+            }
         }
         actions.waitForDeletes()
         done.lock.lock()

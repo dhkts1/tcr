@@ -246,7 +246,7 @@ extension RenderStates {
         let suite = "tcr.render-disk-settings"
         UserDefaults().removePersistentDomain(forName: suite)
         let settings = DiskSettings(
-            defaults: UserDefaults(suiteName: suite) ?? .standard, standardRoots: diskRoots.roots)
+            suiteName: suite, standardRoots: diskRoots.roots)
         return DiskCleaningEngine(settings: settings)
     }
 }
@@ -267,7 +267,7 @@ extension RenderStates {
         let suite = "tcr.render-disk-scene"
         UserDefaults().removePersistentDomain(forName: suite)
         let settings = DiskSettings(
-            defaults: UserDefaults(suiteName: suite) ?? .standard, standardRoots: diskRoots.roots)
+            suiteName: suite, standardRoots: diskRoots.roots)
         settings.rules = rules
         return settings
     }

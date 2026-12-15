@@ -45,6 +45,11 @@ final class DiskCleaningEngine: ObservableObject {
         let rules = settings.rules
         let roots = DiskRoots(roots: settings.roots)
         let home = NSHomeDirectory()
+        // Read again before every step, off the main thread: a pause or a
+        // folder removed in Settings during the run is honoured at once.
+        let suite = settings.suiteName
+        let isPaused: @Sendable () -> Bool = { DiskSettings.pausedNow(suiteName: suite) }
+        let watched: @Sendable () -> [String]? = { DiskSettings.storedRootPaths(suiteName: suite) }
         let result = await Task.detached(priority: .background) {
             let scanner = DiskScanner(
                 roots: roots, cache: .standard(home: home), floor: Int64(rules.rowFloorGB * 1e9),
@@ -52,7 +57,8 @@ final class DiskCleaningEngine: ObservableObject {
             ) { _, _ in }
             return DiskCleaningRun.run(
                 scanner: scanner, roots: roots, rules: rules, actions: DiskActions(home: home),
-                volume: { DiskVolume.read(home) }, now: Date())
+                volume: { DiskVolume.readAvailable(home) }, now: Date(), isPaused: isPaused,
+                watchedRoots: watched)
         }.value
         lastResult = result
         lastRun = Date()
