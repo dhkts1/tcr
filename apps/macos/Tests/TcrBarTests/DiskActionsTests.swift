@@ -484,7 +484,15 @@ final class DiskActionsTests: XCTestCase {
 
     /// The live read sees this Mac whole: if any process could not be read,
     /// every action would refuse, so this is the gate that the tab can act.
+    ///
+    /// Skipped on a GitHub runner: its provisioning daemon runs as another
+    /// user under the job's session with a program path nobody may read, so
+    /// the read is blind there by design (the tab would refuse, which is the
+    /// safe answer). The gate is for a developer's Mac, where it must hold.
     func testTheLiveProcessReadSucceedsOnThisMac() throws {
+        try XCTSkipIf(
+            ProcessInfo.processInfo.environment["GITHUB_ACTIONS"] == "true",
+            "a GitHub runner's provisioning daemon makes the live read blind")
         let start = ProcessInfo.processInfo.systemUptime
         do {
             _ = try DiskProcesses.live([root + "/nothing"], true)
