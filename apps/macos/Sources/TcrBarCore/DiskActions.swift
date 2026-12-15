@@ -54,8 +54,8 @@ public struct DiskProcessEntry: Equatable, Sendable {
 /// the executable, the file list, one file (but see ``skippable(_:program:)``),
 /// the memory map and the arguments. A process of another user is not read
 /// (this user cannot); one whose parents reach a process of this user, such
-/// as `sudo cargo build` started from a terminal, is blindness too, except
-/// `/usr/bin/login`, which sits between every terminal and its shell.
+/// as `sudo cargo build` started from a terminal, is blindness too, unless
+/// its program is a system one (``isSystemProgram(_:)``: `login`, `ps`, `sudo`).
 public enum DiskProcesses {
     public struct Blind: Error, Equatable, CustomStringConvertible {
         public let reason: String
@@ -64,12 +64,34 @@ public enum DiskProcesses {
 
     public typealias Reader = @Sendable (_ folders: [String], _ arguments: Bool) throws -> [DiskOwner]
 
-    public static let live: Reader = { folders, arguments in try owners(inside: folders, arguments: arguments)
+    /// The live read, tried once more after a short pause before it is
+    /// blindness: a process that was exiting, or a `ps` that ran for a
+    /// moment, is gone by then.
+    public static let live: Reader = { folders, arguments in
+        try retrying { try owners(inside: folders, arguments: arguments) }
     }
 
-    /// The programs that run as another user between this user's processes
-    /// and hold nothing of theirs.
-    static let sessionPrograms: Set<String> = ["/usr/bin/login"]
+    static func retrying<T>(pause: useconds_t = 150_000, _ read: () throws -> T) throws -> T {
+        do {
+            return try read()
+        } catch is Blind {
+            usleep(pause)
+            return try read()
+        }
+    }
+
+    /// Where the programs live that SIP protects and Apple ships. One running
+    /// as another user under this user's session (`login`, `ps`, `top`,
+    /// `sudo` itself) is a system tool, not this user's work.
+    static let systemPrefixes = [
+        "/System/", "/usr/libexec/", "/usr/sbin/", "/usr/bin/", "/bin/", "/sbin/", "/Library/Apple/",
+    ]
+
+    /// A program path that cannot be read is not known to be a system one.
+    static func isSystemProgram(_ path: String?) -> Bool {
+        guard let path else { return false }
+        return systemPrefixes.contains { path.hasPrefix($0) }
+    }
 
     public static func owners(
         inside folders: [String], arguments: Bool,
@@ -97,20 +119,23 @@ public enum DiskProcesses {
         var out: [DiskOwner] = []
         for row in rows where row.pid > 0 && row.pid != me && !row.zombie {
             if row.uid != uid {
-                guard fromSession(row), !sessionPrograms.contains(program(row.pid) ?? "") else { continue }
+                guard fromSession(row) else { continue }
+                let path = program(row.pid)
+                if isSystemProgram(path) { continue }
                 // Alive (kill answers EPERM for another user's live process).
                 guard kill(row.pid, 0) == 0 || errno == EPERM else { continue }
                 throw Blind(
                     reason:
-                        "pid \(row.pid) (\(row.name)) runs as another user from this session and cannot be read"
-                )
+                        "pid \(row.pid) (\(row.name), \(path ?? "program unreadable")) runs as another user"
+                        + " from this session and cannot be read")
             }
             do {
                 try read(
                     row.pid, name: row.name, arguments: arguments, inside: inside, forms: forms, into: &out)
             } catch let blind as Blind {
                 if gone(row.pid) { continue }
-                throw blind
+                // The program named, so a refusal says what to look at.
+                throw Blind(reason: blind.reason + " [\(program(row.pid) ?? "program unreadable")]")
             }
         }
         return out

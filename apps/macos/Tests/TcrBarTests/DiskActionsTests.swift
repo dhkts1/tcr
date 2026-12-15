@@ -10,6 +10,27 @@ import XCTest
 final class DiskActionsTests: XCTestCase {
     private var root = ""
     private var children: [Process] = []
+    /// The pids this test started, for ``ownChildren``.
+    private let spawned = Pids()
+
+    final class Pids: @unchecked Sendable {
+        private let lock = NSLock()
+        private var set: Set<pid_t> = []
+        func insert(_ pid: pid_t) { lock.withLock { _ = set.insert(pid) } }
+        func contains(_ pid: pid_t) -> Bool { lock.withLock { set.contains(pid) } }
+    }
+
+    /// The live reader over this test's own children only: what else runs on
+    /// the machine (a CI runner's daemons, a passing `ps`) never decides a
+    /// test. The one test of the whole machine is
+    /// ``testTheLiveProcessReadSucceedsOnThisMac()``.
+    private var ownChildren: DiskProcesses.Reader {
+        { [spawned] folders, arguments in
+            try DiskProcesses.owners(
+                inside: folders, arguments: arguments,
+                table: { try DiskProcesses.processTable().filter { spawned.contains($0.pid) } })
+        }
+    }
 
     override func setUpWithError() throws {
         let base = FileManager.default.temporaryDirectory
@@ -325,7 +346,7 @@ final class DiskActionsTests: XCTestCase {
     func testALiveProcessWorkingInsideRefuses() throws {
         let (main, worktree) = try makeWorktree()
         try merge(main)
-        let act = actions(owners: DiskProcesses.live)
+        let act = actions(owners: ownChildren)
         XCTAssertEqual(act.checkRemove(worktree).refusals, [])
         let child = try spawn("/bin/sleep", ["30"], in: worktree)
         let owners = try XCTUnwrap(inUse(act.checkRemove(worktree).refusals))
@@ -338,7 +359,7 @@ final class DiskActionsTests: XCTestCase {
         try merge(main)
         let child = try spawn(
             "/bin/sh", ["-c", "exec 3<\"$1\"; sleep 30; true", "sh", worktree + "/README"], in: root)
-        let owners = try XCTUnwrap(inUse(actions(owners: DiskProcesses.live).checkRemove(worktree).refusals))
+        let owners = try XCTUnwrap(inUse(actions(owners: ownChildren).checkRemove(worktree).refusals))
         XCTAssertTrue(owners.contains { $0.pid == child.processIdentifier && $0.hold == .openFile })
     }
 
@@ -362,7 +383,7 @@ final class DiskActionsTests: XCTestCase {
             }
             """, to: root + "/mapper")
         let child = try spawn(root + "/mapper", [folder + "/lib/native.node"], in: root)
-        let owners = try DiskProcesses.owners(inside: [folder], arguments: false)
+        let owners = try ownChildren([folder], false)
         XCTAssertTrue(
             owners.contains { $0.pid == child.processIdentifier && $0.hold == .mapped }, "\(owners)")
     }
@@ -375,7 +396,7 @@ final class DiskActionsTests: XCTestCase {
         try FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(atPath: short) }
         let child = try spawn("/usr/bin/nc", ["-lU", folder + "/SingletonSocket"], in: root)
-        let owners = try DiskProcesses.owners(inside: [folder], arguments: false)
+        let owners = try ownChildren([folder], false)
         XCTAssertTrue(
             owners.contains { $0.pid == child.processIdentifier && $0.hold == .socket }, "\(owners)")
     }
@@ -404,12 +425,21 @@ final class DiskActionsTests: XCTestCase {
                 DiskProcessEntry(pid: getpid(), parent: 1, uid: getuid(), name: "xctest"),
             ]
         }
-        XCTAssertThrowsError(
+        let read = { (program: String?) in
             try DiskProcesses.owners(
-                inside: [root], arguments: false, table: table, program: { _ in "/opt/homebrew/bin/cargo" }))
-        XCTAssertEqual(
-            try DiskProcesses.owners(
-                inside: [root], arguments: false, table: table, program: { _ in "/usr/bin/login" }), [])
+                inside: [self.root], arguments: false, table: table, program: { _ in program })
+        }
+        XCTAssertThrowsError(try read("/opt/homebrew/bin/cargo")) { error in
+            XCTAssertTrue(
+                "\(error)".contains("/opt/homebrew/bin/cargo"), "the refusal does not name the program")
+        }
+        XCTAssertThrowsError(try read(nil), "a program that cannot be read passed as a system one")
+        // System tools between this user and root: login, ps, top, sudo itself.
+        for system in [
+            "/usr/bin/login", "/bin/ps", "/usr/bin/top", "/usr/bin/sudo", "/usr/libexec/x", "/sbin/y",
+        ] {
+            XCTAssertEqual(try read(system), [], system)
+        }
         // A daemon of another user that no process of this user started.
         let daemon = { [DiskProcessEntry(pid: 1, parent: 0, uid: 0, name: "launchd")] }
         XCTAssertEqual(
@@ -418,6 +448,27 @@ final class DiskActionsTests: XCTestCase {
         // The live table carries other users' processes (libproc's
         // PROC_PIDTBSDINFO answers EPERM for them).
         XCTAssertTrue(try DiskProcesses.processTable().contains { $0.pid == 1 && $0.uid == 0 })
+    }
+
+    /// A blind read is tried once more before it refuses: a process that
+    /// was exiting, or a passing `ps`, is gone by then. Twice blind refuses.
+    func testABlindReadIsTriedOnceMore() throws {
+        final class Count: @unchecked Sendable { var reads = 0 }
+        let once = Count()
+        let answer = try DiskProcesses.retrying(pause: 1_000) { () -> [DiskOwner] in
+            once.reads += 1
+            if once.reads == 1 { throw DiskProcesses.Blind(reason: "a ps passing by") }
+            return []
+        }
+        XCTAssertEqual(answer, [])
+        XCTAssertEqual(once.reads, 2)
+        let always = Count()
+        XCTAssertThrowsError(
+            try DiskProcesses.retrying(pause: 1_000) { () -> [DiskOwner] in
+                always.reads += 1
+                throw DiskProcesses.Blind(reason: "still there")
+            })
+        XCTAssertEqual(always.reads, 2)
     }
 
     /// EPERM is skipped only in a system program.
@@ -435,7 +486,12 @@ final class DiskActionsTests: XCTestCase {
     /// every action would refuse, so this is the gate that the tab can act.
     func testTheLiveProcessReadSucceedsOnThisMac() throws {
         let start = ProcessInfo.processInfo.systemUptime
-        XCTAssertNoThrow(try DiskProcesses.owners(inside: [root + "/nothing"], arguments: true))
+        do {
+            _ = try DiskProcesses.live([root + "/nothing"], true)
+        } catch {
+            // The reason names the pid and its program: what to look at.
+            XCTFail("the live read is blind on this machine, so every action would refuse: \(error)")
+        }
         print("DISK-MEASURE owners-read wall=\(ProcessInfo.processInfo.systemUptime - start)s")
     }
 
@@ -494,11 +550,11 @@ final class DiskActionsTests: XCTestCase {
         XCTAssertEqual(
             actions(path: [target + "/debug"]).checkClean(target), [.linkedFromPath(target + "/debug")])
         let child = try spawn(target + "/sleeper", ["30"], in: root)
-        let owners = try XCTUnwrap(inUse(actions(owners: DiskProcesses.live, path: [bin]).checkClean(target)))
+        let owners = try XCTUnwrap(inUse(actions(owners: ownChildren, path: [bin]).checkClean(target)))
         XCTAssertTrue(owners.contains { $0.pid == child.processIdentifier && $0.hold == .executable })
         child.terminate()
         child.waitUntilExit()
-        let act = actions(owners: DiskProcesses.live, path: [bin])
+        let act = actions(owners: ownChildren, path: [bin])
         XCTAssertEqual(act.clean(target, automatic: false), [])
         act.waitForDeletes()
         XCTAssertFalse(FileManager.default.fileExists(atPath: target))
@@ -583,7 +639,7 @@ final class DiskActionsTests: XCTestCase {
         try git(worktree, "add", ".gitignore")
         try git(worktree, "commit", "-q", "-m", "ignore")
         let child = try spawn("/bin/sleep", ["30"], in: worktree)
-        let held = actions(owners: DiskProcesses.live).clean(target, holder: worktree, automatic: false)
+        let held = actions(owners: ownChildren).clean(target, holder: worktree, automatic: false)
         XCTAssertTrue(try XCTUnwrap(inUse(held)).contains { $0.pid == child.processIdentifier })
         XCTAssertTrue(FileManager.default.fileExists(atPath: target))
         let blind = actions(owners: { _, _ in throw DiskProcesses.Blind(reason: "test") })
@@ -606,7 +662,7 @@ final class DiskActionsTests: XCTestCase {
         for folder in [old, mine] {
             try FileManager.default.setAttributes([.modificationDate: dayAgo], ofItemAtPath: folder)
         }
-        let act = actions(owners: DiskProcesses.live)
+        let act = actions(owners: ownChildren)
         XCTAssertEqual(act.checkLeftover(mine, root: tempRoot, minimumAge: 86_400), [.notALeftover])
         guard case .tooRecent? = act.checkLeftover(young, root: tempRoot, minimumAge: 86_400).first else {
             return XCTFail("a leftover touched just now was allowed")
@@ -632,7 +688,7 @@ final class DiskActionsTests: XCTestCase {
         // `; true` keeps sh alive with its arguments; a lone command is exec'd in place.
         let owner = try spawn(
             "/bin/sh", ["-c", "sleep 30; true", "sh", "--user-data-dir=" + spelled], in: "/")
-        let refusals = actions(owners: DiskProcesses.live).checkLeftover(
+        let refusals = actions(owners: ownChildren).checkLeftover(
             profile, root: tempRoot, minimumAge: 86_400)
         let owners = try XCTUnwrap(inUse(refusals))
         XCTAssertTrue(owners.contains { $0.pid == owner.processIdentifier && $0.hold == .argument })
@@ -752,6 +808,7 @@ final class DiskActionsTests: XCTestCase {
         process.currentDirectoryURL = URL(fileURLWithPath: directory)
         try process.run()
         children.append(process)
+        spawned.insert(process.processIdentifier)
         usleep(300_000)
         return process
     }
