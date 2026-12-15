@@ -47,18 +47,47 @@ public enum DiskTab {
     /// The footer's right side: only measured figures, never an estimate of
     /// time or CPU. Rows still to size while a pass runs, and once it is done
     /// how many it sized and how long it took; `nil` before anything is known.
-    public static func footerTrailing(_ progress: DiskScanProgress, last: DiskActivity? = nil) -> String? {
+    public static func footerTrailing(_ progress: DiskScanProgress, last: DiskActivity? = nil, kept: Int = 0)
+        -> String?
+    {
         // The last delete, by what the disk says it gave back.
         if let last {
             if let error = last.error { return "delete failed: \(error)" }
             if let freed = last.freedMeasured { return "freed \(sizeText(max(freed, 0))), measured" }
         }
+        // Tombstones that could not go, until each is cleaned from its row.
+        if kept > 0 { return kept == 1 ? "1 tombstone kept aside" : "\(kept) tombstones kept aside" }
         if let seconds = progress.passSeconds {
             return progress.sizedThisPass == 0
                 ? "all sizes current"
                 : String(format: "sized %d in %.1f s", progress.sizedThisPass, seconds)
         }
         return progress.stale > 0 ? "\(progress.stale) to size" : nil
+    }
+
+    /// The automatic-cleaning status line that takes the footer's left side
+    /// (the auto-clean mockup's B, D and E): paused and since when, under the
+    /// floor and how far, or on and what it freed this week, measured.
+    public static func autoCleanLine(
+        rules: DiskCleaningRules, weekFreed: Int64, volume: DiskVolume?, now: Date
+    ) -> String {
+        if rules.paused {
+            guard let since = rules.pausedAt else { return "Auto-clean paused" }
+            let format = DateFormatter()
+            format.dateFormat = Calendar.current.isDate(since, inSameDayAs: now) ? "HH:mm" : "d MMM"
+            return "Auto-clean paused · since \(format.string(from: since))"
+        }
+        let floor = Int64(rules.lowDiskFloorGB) * 1_000_000_000
+        if rules.lowDiskFloor, let volume, volume.free < floor {
+            return "Low disk · \(shortSizeText(floor - volume.free)) to go"
+        }
+        return weekFreed > 0 ? "Auto-clean on · \(shortSizeText(weekFreed)) freed this week" : "Auto-clean on"
+    }
+
+    /// What automatic cleaning freed in the seven days before `now`, measured.
+    public static func weekFreed(_ entries: [DiskActivity], now: Date) -> Int64 {
+        entries.filter { $0.automatic && now.timeIntervalSince($0.at) < 7 * 86_400 }
+            .reduce(0) { $0 + max($1.freedMeasured ?? 0, 0) }
     }
 
     /// The rows that carry a size: a link row stands for a row listed elsewhere.
@@ -125,5 +154,19 @@ public struct DiskVolume: Equatable, Sendable {
         guard statfs(path, &fs) == 0 else { return nil }
         return DiskVolume(
             free: Int64(fs.f_bavail) * Int64(fs.f_bsize), total: Int64(fs.f_blocks) * Int64(fs.f_bsize))
+    }
+
+    /// Free space as Finder counts it: what an important write can get,
+    /// purgeable space included (`volumeAvailableCapacityForImportantUsage`).
+    /// The low-disk floor is judged on this, so it does not trip while Finder
+    /// shows plenty; a delete's own measured change is still `statfs` (``read(_:)``).
+    public static func readAvailable(_ path: String) -> DiskVolume? {
+        let keys: Set<URLResourceKey> = [
+            .volumeAvailableCapacityForImportantUsageKey, .volumeTotalCapacityKey,
+        ]
+        guard let values = try? URL(fileURLWithPath: path).resourceValues(forKeys: keys),
+            let free = values.volumeAvailableCapacityForImportantUsage, let total = values.volumeTotalCapacity
+        else { return nil }
+        return DiskVolume(free: free, total: Int64(total))
     }
 }

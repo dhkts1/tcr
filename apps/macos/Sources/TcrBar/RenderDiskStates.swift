@@ -15,6 +15,12 @@ extension RenderStates {
         var freed: [String: Int64] = [:]
         var checks: [String: DiskRemoveCheck] = [:]
         var sheet: DiskSheet?
+        /// Automatic cleaning's rules: set, the footer draws its status line.
+        var rules: DiskCleaningRules?
+        var activity: [DiskActivity] = []
+        var weekFreed: Int64 = 0
+        var showActivity = false
+        var free: Int64 = 186_000_000_000
     }
 
     static let diskHome = "/Users/alice"
@@ -44,6 +50,19 @@ extension RenderStates {
             DiskScene(
                 name: "75-disk-remove-refused", items: rows, progress: done, checks: diskChecks,
                 sheet: .refused(rows[2], diskChecks[rows[2].id]!)),
+            DiskScene(
+                name: "76-disk-autoclean-on", items: rows, progress: done, checks: diskChecks,
+                rules: DiskCleaningRules(), weekFreed: 81_200_000_000),
+            DiskScene(
+                name: "77-disk-autoclean-activity", items: rows, progress: done, checks: diskChecks,
+                rules: DiskCleaningRules(), activity: diskActivity, weekFreed: 81_200_000_000,
+                showActivity: true),
+            DiskScene(
+                name: "78-disk-autoclean-paused", items: rows, progress: done, checks: diskChecks,
+                rules: pausedRules, weekFreed: 81_200_000_000),
+            DiskScene(
+                name: "79-disk-low-disk", items: rows, progress: done, checks: diskChecks,
+                rules: DiskCleaningRules(), weekFreed: 21_400_000_000, free: 43_000_000_000),
         ]
     }
 
@@ -60,9 +79,10 @@ extension RenderStates {
     private static func diskPanel(_ scene: DiskScene, appearance: Appearance) -> some View {
         UserDefaults.standard.removeObject(forKey: PanelDensityPreference.key)
         let controller = DiskController.pinned(
-            scene.items, progress: scene.progress, volume: DiskVolume(free: 186 * gb, total: 994 * gb),
-            roots: diskRoots, freed: scene.freed)
+            scene.items, progress: scene.progress, volume: DiskVolume(free: scene.free, total: 994 * gb),
+            roots: diskRoots, freed: scene.freed, settings: scene.rules.map(diskSettings))
         controller.pin(checks: scene.checks, sheet: scene.sheet)
+        controller.pin(activity: scene.activity, weekFreed: scene.weekFreed, open: scene.showActivity)
         return PanelV4(
             freshness: "updated 3s ago",
             tabs: [.accounts, .sessions, .tools, .disk],
@@ -85,7 +105,12 @@ extension RenderStates {
                         leading: DiskTab.footerLeading(
                             roots: diskRoots.roots.count, progress: scene.progress),
                         trailing: DiskTab.footerTrailing(scene.progress)
-                    ) { EmptyView() }
+                    ) {
+                        if let settings = controller.settings {
+                            DiskAutoCleanLine(
+                                controller: controller, settings: settings, now: DiskTabV4.snapshotNow)
+                        }
+                    }
                 }
             }
         )
@@ -210,5 +235,66 @@ extension RenderStates {
             check("docs-site-rebuild", merged: nil),
         ]
         return Dictionary(uniqueKeysWithValues: checks.map { ($0.path, $0) })
+    }
+}
+
+extension RenderStates {
+    /// Settings › Disk for the harness: its own scratch suite, cleared, so a
+    /// render draws the defaults and never the operator's rules.
+    @MainActor
+    static var diskCleaningForSettings: DiskCleaningEngine {
+        let suite = "tcr.render-disk-settings"
+        UserDefaults().removePersistentDomain(forName: suite)
+        let settings = DiskSettings(
+            suiteName: suite, standardRoots: diskRoots.roots)
+        return DiskCleaningEngine(settings: settings)
+    }
+}
+
+extension RenderStates {
+    /// Paused this morning, at 09:12 on the fixture clock's day.
+    fileprivate static var pausedRules: DiskCleaningRules {
+        var rules = DiskCleaningRules()
+        rules.paused = true
+        rules.pausedAt = Calendar.current.date(
+            bySettingHour: 9, minute: 12, second: 0, of: DiskTabV4.snapshotNow)
+        return rules
+    }
+
+    /// One scratch suite per render, cleared, holding `rules`.
+    @MainActor
+    fileprivate static func diskSettings(_ rules: DiskCleaningRules) -> DiskSettings {
+        let suite = "tcr.render-disk-scene"
+        UserDefaults().removePersistentDomain(forName: suite)
+        let settings = DiskSettings(
+            suiteName: suite, standardRoots: diskRoots.roots)
+        settings.rules = rules
+        return settings
+    }
+
+    /// The mockup's activity log (C), newest first, with invented figures.
+    fileprivate static var diskActivity: [DiskActivity] {
+        let now = DiskTabV4.snapshotNow
+        let hour: TimeInterval = 3_600
+        return [
+            DiskActivity(
+                at: now.addingTimeInterval(-2 * hour), action: .cleanBuildOutput,
+                path: diskHome + "/worktrees/tcr-panel-speed/target", automatic: true,
+                freedMeasured: 31_400_000_000),
+            DiskActivity(
+                at: now.addingTimeInterval(-5 * hour), action: .removeWorktree,
+                path: diskHome + "/worktrees/api-retry-budget", automatic: true,
+                freedMeasured: 48_600_000_000,
+                restore:
+                    "git -C ~/personal/api-server worktree add ~/worktrees/api-retry-budget api-retry-budget"),
+            DiskActivity(
+                at: now.addingTimeInterval(-9 * hour), action: .deleteLeftover,
+                path: "/private/var/folders/xx/T/playwright_chromiumdev_profile-aB1cD2", automatic: true,
+                freedMeasured: 1_200_000_000),
+            DiskActivity(
+                at: now.addingTimeInterval(-30 * hour), action: .cleanBuildOutput,
+                path: diskHome + "/worktrees/release-notes-q4/node_modules", automatic: true,
+                error: "Permission denied"),
+        ]
     }
 }

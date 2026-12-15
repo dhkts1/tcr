@@ -120,6 +120,8 @@ struct SettingsDependencies {
     var defaultTabPreference: DefaultTabPreference
     var panelDensityPreference: PanelDensityPreference
     var panelTabsPreference: PanelTabsPreference
+    /// Settings › Disk: the rules and folders, and the engine its "Check now" runs.
+    var diskCleaning: DiskCleaningEngine
     var groupController: GroupController
     var updater: Updater
     var claudeRoute: ClaudeRouteController

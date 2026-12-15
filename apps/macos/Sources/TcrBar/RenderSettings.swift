@@ -490,6 +490,7 @@ enum RenderSettings {
             panelDensityPreference: PanelDensityPreference(),
             panelTabsPreference: PanelTabsPreference(
                 defaults: UserDefaults(suiteName: "tcr.render-settings") ?? .standard),
+            diskCleaning: RenderStates.diskCleaningForSettings,
             groupController: GroupController(),
             updater: Updater(startingUpdater: false),
             claudeRoute: ClaudeRouteController(pinned: .status(ClaudeRouteStatus(route: .shell))),

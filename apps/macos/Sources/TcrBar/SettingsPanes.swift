@@ -33,7 +33,7 @@ private struct SettingsTag: View {
 /// A `Section` header carrying its badge — every section in this window uses
 /// this rather than a bare `Text`, so a section can never be added without
 /// also saying when its rows apply (S3, `docs/design/panel-tabs-review.md`).
-private struct SectionHeader: View {
+struct SectionHeader: View {
     let title: String
     let timing: SettingsRowTiming
     /// Stated ONCE for a section where every row shares it — "Edit in
@@ -82,7 +82,7 @@ private func rowTag(_ timing: SettingsRowTiming, inSection section: SettingsRowT
 /// `panel-tabs-mockup.html`'s Settings windows) gives every General and Menu
 /// Bar row a glyph, so the eye finds a row by its mark before reading it; the
 /// rows here had none, and a column of bare titles read as one block.
-private struct SettingsRowLabel: View {
+struct SettingsRowLabel: View {
     let systemImage: String
     let title: String
     var detail: String?

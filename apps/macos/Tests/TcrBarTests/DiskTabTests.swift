@@ -84,6 +84,7 @@ final class DiskTabTests: XCTestCase {
             at: Date(), action: .removeWorktree, path: "/Users/alice/worktrees/x", automatic: false,
             freedMeasured: 41_200_000_000)
         XCTAssertEqual(DiskTab.footerTrailing(progress, last: last), "freed 41.2 GB, measured")
+        XCTAssertEqual(DiskTab.footerTrailing(progress, kept: 2), "2 tombstones kept aside")
         last.error = "Permission denied"
         XCTAssertEqual(DiskTab.footerTrailing(progress, last: last), "delete failed: Permission denied")
     }
@@ -114,13 +115,77 @@ final class DiskTabTests: XCTestCase {
             contentsOf: root.appendingPathComponent("PanelV4/DiskTabV4.swift"), encoding: .utf8)
         let fleet = try String(contentsOf: root.appendingPathComponent("FleetView.swift"), encoding: .utf8)
         XCTAssertEqual(
-            tab.components(separatedBy: "DiskScanner(roots:").count - 1, 1, "a second place builds a scanner")
+            tab.components(separatedBy: "DiskScanner(").count - 1, 1, "a second place builds a scanner")
         let gate = try XCTUnwrap(tab.range(of: "let wanted = tabSelected && panelShown"))
-        let build = try XCTUnwrap(tab.range(of: "DiskScanner(roots:"))
+        let build = try XCTUnwrap(tab.range(of: "DiskScanner("))
         XCTAssertLessThan(gate.lowerBound, build.lowerBound, "the scanner is built before the gate is read")
         XCTAssertTrue(tab.contains("if wanted, scanner == nil {"))
         XCTAssertTrue(
             fleet.contains("panelTabs.shown(from: PanelTab.allCases.map(\\.rawValue))"),
             "the panel no longer draws only the tabs Settings shows")
+        // The one other scanner is automatic cleaning's, built inside its run,
+        // which the hourly activity starts and a pause or an open tab skips.
+        let engine = try String(
+            contentsOf: root.appendingPathComponent("DiskCleaningEngine.swift"), encoding: .utf8)
+        XCTAssertEqual(engine.components(separatedBy: "DiskScanner(").count - 1, 1)
+        let skip = try XCTUnwrap(
+            engine.range(of: "guard !running, !settings.rules.paused, !DiskController.isOpen"))
+        XCTAssertLessThan(skip.lowerBound, try XCTUnwrap(engine.range(of: "DiskScanner(")).lowerBound)
+    }
+
+    // MARK: Automatic cleaning's status line
+
+    func testTheAutoCleanLineSaysPausedLowOrWhatTheWeekFreed() {
+        let now = Date(timeIntervalSince1970: 1_797_000_000)
+        var rules = DiskCleaningRules()
+        let roomy = DiskVolume(free: 248_000_000_000, total: 994_000_000_000)
+        XCTAssertEqual(
+            DiskTab.autoCleanLine(rules: rules, weekFreed: 61_200_000_000, volume: roomy, now: now),
+            "Auto-clean on · 61.2 GB freed this week")
+        XCTAssertEqual(
+            DiskTab.autoCleanLine(rules: rules, weekFreed: 0, volume: roomy, now: now), "Auto-clean on")
+        let low = DiskVolume(free: 43_000_000_000, total: 994_000_000_000)
+        XCTAssertEqual(
+            DiskTab.autoCleanLine(rules: rules, weekFreed: 0, volume: low, now: now),
+            "Low disk · 7.0 GB to go")
+        rules.paused = true
+        XCTAssertEqual(
+            DiskTab.autoCleanLine(rules: rules, weekFreed: 0, volume: low, now: now), "Auto-clean paused",
+            "paused outranks low disk: nothing runs")
+    }
+
+    func testTheWeekCountsOnlyAutomaticMeasuredDeletesOfTheLastSevenDays() {
+        let now = Date(timeIntervalSince1970: 1_797_000_000)
+        let day: TimeInterval = 86_400
+        let entries = [
+            DiskActivity(
+                at: now.addingTimeInterval(-day), action: .cleanBuildOutput, path: "/a", automatic: true,
+                freedMeasured: 5),
+            DiskActivity(
+                at: now.addingTimeInterval(-day), action: .removeWorktree, path: "/b", automatic: false,
+                freedMeasured: 100),
+            DiskActivity(
+                at: now.addingTimeInterval(-8 * day), action: .cleanBuildOutput, path: "/c", automatic: true,
+                freedMeasured: 1_000),
+            DiskActivity(
+                at: now.addingTimeInterval(-day), action: .deleteLeftover, path: "/d", automatic: true,
+                freedMeasured: -3),
+        ]
+        XCTAssertEqual(DiskTab.weekFreed(entries, now: now), 5)
+    }
+
+    func testTheForecastSaysWhenARowsBuildOutputGoes() {
+        let now = Date(timeIntervalSince1970: 1_797_000_000)
+        var item = DiskItem(
+            ref: .init(path: "/Users/alice/worktrees/x", kind: .worktrees, name: "x"),
+            touched: now.addingTimeInterval(-5 * 86_400))
+        var rules = DiskCleaningRules()
+        XCTAssertNil(DiskCleaningPlan.forecast(item, rules: rules, now: now), "no build output, no forecast")
+        item.buildOutputs = [BuildOutput(relativePath: "target", kind: .cargo, allocated: 10, freed: 10)]
+        XCTAssertEqual(DiskCleaningPlan.forecast(item, rules: rules, now: now), "auto-clean in 2d")
+        item.touched = now.addingTimeInterval(-8 * 86_400)
+        XCTAssertEqual(DiskCleaningPlan.forecast(item, rules: rules, now: now), "due")
+        rules.paused = true
+        XCTAssertEqual(DiskCleaningPlan.forecast(item, rules: rules, now: now), "due · paused")
     }
 }

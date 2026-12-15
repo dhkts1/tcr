@@ -120,7 +120,7 @@ struct FleetView: View {
     @StateObject private var peers = PeerController()
     @StateObject private var resets = CodexResetController()
     /// The Disk tab's scanner owner: inert until the tab is selected with the panel on screen.
-    @StateObject private var disk = DiskController()
+    @StateObject private var disk: DiskController
     /// Which of Disk and Peers the strip shows (Settings), the shell's one instance.
     @ObservedObject private var panelTabs: PanelTabsPreference
 
@@ -373,6 +373,7 @@ struct FleetView: View {
         onFindingTurnedOn: @escaping () -> Void = {},
         initialTab: PanelTab = .accounts,
         panelTabs: PanelTabsPreference? = nil,
+        diskSettings: DiskSettings? = nil,
         // Found in review (2026-09-12): `snapshotMode` never reads
         // real session files (comment above, `body`'s `.onAppear`), so every
         // render-states Sessions/Tools fixture used to join to NOTHING and
@@ -468,6 +469,7 @@ struct FleetView: View {
         self.onFindingTurnedOn = onFindingTurnedOn
         self._selectedTab = State(initialValue: initialTab)
         self.panelTabs = panelTabs ?? PanelTabsPreference()
+        self._disk = StateObject(wrappedValue: DiskController(settings: diskSettings))
         self._sessionFiles = State(initialValue: initialSessionFiles)
         self._machine = State(initialValue: initialMachineStats)
         self._runningProcesses = State(initialValue: initialRunningProcesses)
@@ -1180,6 +1182,9 @@ struct FleetView: View {
             trailing: v4FooterTrailing(tab)
         ) {
             VStack(alignment: .leading, spacing: V4.buttonGap) {
+                if tab == .disk, let settings = disk.settings {
+                    DiskAutoCleanLine(controller: disk, settings: settings, now: Date())
+                }
                 if tab == .accounts {
                     v4Actions
                 }
@@ -1318,7 +1323,9 @@ struct FleetView: View {
 
     private func v4FooterTrailing(_ tab: PanelTab) -> String? {
         if tab == .sessions { return "sparkline: req/min, 30m" }
-        if tab == .disk { return DiskTab.footerTrailing(disk.progress, last: disk.lastActivity) }
+        if tab == .disk {
+            return DiskTab.footerTrailing(disk.progress, last: disk.lastActivity, kept: disk.kept.count)
+        }
         guard case .loaded(let fleet) = poller.state, let sha = fleet.serverSha else { return nil }
         // With a Codex account the Tools footer's provenance sentence says
         // "request and response bodies · nothing logged", 268.8 pt, and beside
