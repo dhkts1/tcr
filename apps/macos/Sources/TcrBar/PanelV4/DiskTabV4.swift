@@ -290,8 +290,12 @@ final class DiskController: ObservableObject {
     /// row for a cargo target root.
     static func cleanFolders(_ item: DiskItem) -> [String] {
         if item.ref.kind == .targets { return [item.ref.path] }
-        return item.buildOutputs.filter { $0.fromPackageCache != true && $0.allocated > 0 }
-            .map { item.ref.path + "/" + $0.relativePath }
+        // An unsized dependency folder is still cleanable by hand: Clean's
+        // sheet measures what it frees when it is confirmed.
+        return item.buildOutputs.filter {
+            $0.fromPackageCache != true && ($0.allocated > 0 || $0.notSized == true)
+        }
+        .map { item.ref.path + "/" + $0.relativePath }
     }
 
     /// The folder whose processes keep a row's build output: the worktree or
@@ -789,17 +793,15 @@ struct DiskTabV4: View {
         let source = item.sourceEstimate ?? 0
         let rest = max((item.size ?? 0) - buildBytes - source, 0)
         let scale = max(item.size ?? 1, 1)
-        var lines: [(key: String, detail: String, bytes: Int64?)] = builds.map {
-            ($0.relativePath + "/", $0.kind.rawValue, $0.allocated)
-        }
-        lines += item.buildOutputs.filter { $0.fromPackageCache == true }.map {
-            ($0.relativePath + "/", "from a package cache, not sized", nil)
+        var lines: [(key: String, detail: String, bytes: Int64?)] = item.buildOutputs.map { output in
+            let line = DiskTab.buildLine(output)
+            return (output.relativePath + "/", line.detail, line.bytes)
         }
         if item.sourceEstimate != nil {
             lines.append(("source", "tracked files, git index estimate", source))
         }
         if item.sourceEstimate != nil || !builds.isEmpty {
-            lines.append(("everything else", ".git, untracked files, block overhead", rest))
+            lines.append(("everything else", ".git and untracked", rest))
         }
         return VStack(alignment: .leading, spacing: V4.diskInsideGap) {
             ForEach(lines, id: \.key) { line in
@@ -895,7 +897,8 @@ struct DiskTabV4: View {
                 out.append(Chip(text: item.ref.memberCount > 0 ? "leftovers" : "cache", role: .neutral))
             }
         }
-        if item.method == .walkCapped { out.append(Chip(text: "at least", role: .warn)) }
+        if item.sourceEstimate != nil { out.append(Chip(text: "estimate", pending: true)) }
+        if DiskTab.sizeIsAtLeast(item) { out.append(Chip(text: "at least", role: .warn)) }
         out += forecast(item)
         return out
     }

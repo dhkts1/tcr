@@ -120,7 +120,7 @@ final class DiskScanMeasurementTests: XCTestCase {
                 let scanner = DiskScanner(roots: roots, cache: cache) { _, _ in }
                 scanner.tick(budget: 20, unsizedOnly: true)
                 slices += 1
-                done = DiskScanner.populated(scanner.items())
+                done = scanner.isPopulated()
             }
         }
         let items = DiskScanner(roots: roots, cache: cache) { _, _ in }.items()

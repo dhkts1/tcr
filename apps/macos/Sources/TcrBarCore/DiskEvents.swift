@@ -77,7 +77,18 @@ public final class DiskLiveStream {
     public init?(roots: [String], latency: TimeInterval = 2, onBatch: @escaping (DiskChanges) -> Void) {
         collector = Collector(roots: roots, onBatch: onBatch)
         var context = FSEventStreamContext(
-            version: 0, info: Unmanaged.passUnretained(collector).toOpaque(), retain: nil, release: nil,
+            version: 0, info: Unmanaged.passUnretained(collector).toOpaque(),
+            // The stream holds its own reference: a callback already queued
+            // when the stream is stopped still finds its collector.
+            retain: { info in
+                guard let info else { return nil }
+                _ = Unmanaged<Collector>.fromOpaque(info).retain()
+                return info
+            },
+            release: { info in
+                guard let info else { return }
+                Unmanaged<Collector>.fromOpaque(info).release()
+            },
             copyDescription: nil)
         let callback: FSEventStreamCallback = { _, info, count, paths, flags, _ in
             guard let info else { return }

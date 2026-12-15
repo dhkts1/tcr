@@ -478,11 +478,26 @@ public struct DiskGit: Sendable {
         } catch {
             return (-1, "could not run \(tool): \(error)")
         }
-        final class Box: @unchecked Sendable { var data = Data() }
+        // What the reader and the writer found, handed over under a lock:
+        // either may still finish after this function has given up on it.
+        final class Box: @unchecked Sendable {
+            private let lock = NSLock()
+            private var data: Data?
+            private var failure: String?
+            func set(data: Data) { lock.withLock { self.data = data } }
+            func fail(_ why: String) { lock.withLock { if failure == nil { failure = why } } }
+            var result: (data: Data?, failure: String?) { lock.withLock { (data, failure) } }
+        }
         let box = Box()
         let drained = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .utility).async {
-            box.data = pipe.fileHandleForReading.readDataToEndOfFile()
+            // The throwing read: `readDataToEndOfFile()` raises an
+            // Objective-C exception on a read error.
+            do {
+                box.set(data: try pipe.fileHandleForReading.readToEnd() ?? Data())
+            } catch {
+                box.fail("its output could not be read: \(error)")
+            }
             drained.signal()
         }
         // Written off this thread, so a child that writes before it has read
@@ -492,15 +507,13 @@ public struct DiskGit: Sendable {
         // instead) and written with the throwing call, never `write(_:)`,
         // which raises an Objective-C exception on an error.
         let wrote = DispatchSemaphore(value: 0)
-        final class Failure: @unchecked Sendable { var error: Error? }
-        let failure = Failure()
         if let stdin, let input {
             DispatchQueue.global(qos: .utility).async {
                 do {
                     try stdin.fileHandleForWriting.write(contentsOf: input)
                     try stdin.fileHandleForWriting.close()
                 } catch {
-                    failure.error = error
+                    box.fail("its input could not be written: \(error)")
                     try? stdin.fileHandleForWriting.close()
                 }
                 wrote.signal()
@@ -513,10 +526,15 @@ public struct DiskGit: Sendable {
             _ = exited.wait(timeout: .now() + 2)
             return (timedOut, "\(tool) ran past \(Int(timeout)) s")
         }
-        _ = drained.wait(timeout: .now() + 2)
-        _ = wrote.wait(timeout: .now() + 2)
-        if let error = failure.error { return (-1, "\(tool): its input could not be written: \(error)") }
-        return (process.terminationStatus, String(decoding: box.data, as: UTF8.self))
+        // The child is gone; its output must be whole. A pipe still held open
+        // (a grandchild that kept it) never reaches its end: that run is a
+        // failure, never an exit status with empty output, which git status
+        // callers would read as "clean".
+        guard drained.wait(timeout: .now() + 2) == .success, wrote.wait(timeout: .now() + 2) == .success
+        else { return (-1, "\(tool): output incomplete (its pipe stayed open after it exited)") }
+        let result = box.result
+        if let why = result.failure { return (-1, "\(tool): \(why)") }
+        return (process.terminationStatus, String(decoding: result.data ?? Data(), as: UTF8.self))
     }
 }
 

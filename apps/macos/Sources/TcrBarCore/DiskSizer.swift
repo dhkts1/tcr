@@ -297,25 +297,48 @@ struct BulkWalk {
         }
     }
 
-    /// Up to 64 regular files, breadth-first over at most 32 folders (a few
-    /// `getattrlistbulk` calls): 90% or more hard links or full clones means
-    /// a bun or pnpm install, whose blocks belong to the package cache.
+    /// Package files, sampled: 90% or more hard links or full clones means a
+    /// bun or pnpm install, whose blocks belong to the package store and
+    /// which deleting frees about nothing.
+    ///
+    /// Only files inside packages count. The folder's own top-level files and
+    /// pnpm's metadata (`.pnpm/lock.yaml`, `.modules.yaml`) are real private
+    /// files in an install made of clones, and a sampler that met them first
+    /// called a pnpm 10 install (every package file a clone of
+    /// `~/Library/pnpm/store`, refcount 105 to 254) real, so each 1.8 GB of
+    /// clones was walked (2026-12-15). With a `.pnpm` folder the sample is
+    /// taken from `.pnpm/<pkg>/node_modules/<pkg>/...`; otherwise from inside
+    /// the folder's subfolders. Symlinks are never counted. Up to 64 files
+    /// over at most 128 folders (a few `getattrlistbulk` calls), and at least
+    /// 32 before deciding: fewer reads as real copies.
     static func isFromPackageCache(fd: Int32) -> Bool {
         var probe = BulkWalk(rootPath: "", rootDevice: 0)
         // A fresh descriptor: a `dup` shares the directory offset, and sampling
         // through it consumed the listing the walk then read as empty.
-        var queue: [Int32] = [openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)].filter { $0 >= 0 }
-        defer { for leftover in queue { close(leftover) } }
+        let top = openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard top >= 0 else { return false }
+        defer { close(top) }
+        let pnpm = faccessat(top, ".pnpm", F_OK, AT_SYMLINK_NOFOLLOW) == 0
+        // Folders to read, as paths under the top, opened one at a time when
+        // read: a folder of a thousand packages lists them, it does not open
+        // them all. The starts are each package's own folder, never the top.
+        var queue: [String] = []
+        var head = 0
+        if let starts = Self.subfolders(of: pnpm ? ".pnpm" : ".", under: top, probe: &probe) {
+            queue = starts.map { pnpm ? ".pnpm/" + $0 + "/node_modules" : $0 }
+        }
         var files = 0
         var shared = 0
         var folders = 0
-        while !queue.isEmpty, files < 64, folders < 32 {
-            let directory = queue.removeFirst()
+        while files < 64, folders < 128, head < queue.count {
+            let path = queue[head]
+            head += 1
             folders += 1
+            let directory = openat(top, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard directory >= 0 else { continue }
             for entry in probe.read(fd: directory) where files < 64 {
                 if entry.type == UInt32(VDIR.rawValue) {
-                    let child = openat(directory, entry.name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-                    if child >= 0 { queue.append(child) }
+                    if queue.count < 4_096 { queue.append(path + "/" + entry.name) }
                 } else if entry.type == UInt32(VREG.rawValue) {
                     files += 1
                     let fullClone = entry.extFlags & UInt64(EF_SHARES_ALL_BLOCKS) != 0 && entry.cloneRefs > 1
@@ -324,7 +347,15 @@ struct BulkWalk {
             }
             close(directory)
         }
-        return files >= 8 && shared * 10 >= files * 9
+        return files >= 32 && shared * 10 >= files * 9
+    }
+
+    /// The names of the folders in `path` (relative to `top`).
+    private static func subfolders(of path: String, under top: Int32, probe: inout BulkWalk) -> [String]? {
+        let directory = openat(top, path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard directory >= 0 else { return nil }
+        defer { close(directory) }
+        return probe.read(fd: directory).filter { $0.type == UInt32(VDIR.rawValue) }.map(\.name)
     }
 
     mutating func note(_ modified: timespec?, bucket: Int) {

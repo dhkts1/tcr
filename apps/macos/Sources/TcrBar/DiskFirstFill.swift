@@ -16,6 +16,10 @@ import TcrBarCore
 final class DiskFirstFill {
     static let slice: TimeInterval = 20
     static let doneKey = "diskFirstFillDone"
+    static let slicesKey = "diskFirstFillSlices"
+    /// Two hours of minute slices at most: a population that has not ended
+    /// by then stops, and the tab's own opening sizes what is left.
+    static let maxSlices = 120
 
     private let settings: DiskSettings
     private let tabs: PanelTabsPreference
@@ -60,10 +64,12 @@ final class DiskFirstFill {
                 maxAge: Double(rules.maxAgeDays) * 86_400
             ) { _, _ in }
             scanner.tick(budget: slice, unsizedOnly: true)
-            return DiskScanner.populated(scanner.items())
+            return scanner.isPopulated()
         }.value
         running = false
-        if populated {
+        let slices = defaults.integer(forKey: Self.slicesKey) + 1
+        defaults.set(slices, forKey: Self.slicesKey)
+        if populated || slices >= Self.maxSlices {
             defaults.set(true, forKey: Self.doneKey)
             scheduler.invalidate()
         }

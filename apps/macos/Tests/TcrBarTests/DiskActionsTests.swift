@@ -788,6 +788,15 @@ final class DiskActionsTests: XCTestCase {
         XCTAssertEqual(unread.status, -1, unread.output)
     }
 
+    /// A child that exits while a grandchild still holds its output pipe
+    /// never reaches end of output: a failed run, not status 0 with empty
+    /// output (which a git status caller reads as "clean").
+    func testAChildWhoseGrandchildHoldsThePipeIsAFailure() {
+        let result = DiskGit.spawn("/bin/sh", ["-c", "sleep 8 & echo started"], timeout: 5)
+        XCTAssertEqual(result.status, -1, result.output)
+        XCTAssertTrue(result.output.contains("output incomplete"), result.output)
+    }
+
     /// 10,000 untracked paths in a worktree: status answers on stdout, no
     /// argument grows with them, and the check reads them all.
     func testAWorktreeWithTenThousandUntrackedPathsIsRead() throws {

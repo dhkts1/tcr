@@ -4,10 +4,10 @@ import Foundation
 ///
 /// The Disk tab never walks tracked source (Gil, 2026-12-14: "walk only the
 /// changed"). The sum of the index's per-file sizes (logical bytes of tracked
-/// files, an estimate) is the "source" line of an opened row; the row's size
-/// itself is the kernel's whole-folder reading. The index also names where
-/// build and dependency folders can sit: beside any tracked folder, at any
-/// depth (`apps/macos/.build`, `tools/x/.venv`).
+/// files, an estimate) stands for tracked source in a row's size and is its
+/// "source" line. The index also names where build and dependency folders
+/// can sit: beside a manifest it tracks, at any depth (`apps/macos/.build`
+/// beside `Package.swift`, `tools/x/.venv` beside `pyproject.toml`).
 public struct GitIndexSummary: Codable, Equatable, Sendable {
     public var indexPath: String
     public var indexModified: Date
@@ -16,9 +16,20 @@ public struct GitIndexSummary: Codable, Equatable, Sendable {
     public var trackedBytes: Int64
     /// First path component of every tracked path.
     public var topLevel: Set<String>
-    /// Every directory holding a tracked path, relative to the checkout
-    /// (`""`, the checkout itself, included).
-    public var directories: Set<String>
+    /// Directories, relative to the checkout, holding a manifest a build or
+    /// dependency folder sits beside (``manifests``); `""` is the checkout
+    /// itself.
+    public var manifestDirectories: Set<String>
+
+    /// `target/` beside `Cargo.toml`, `.build/` beside `Package.swift`,
+    /// `node_modules/` and `.next/` beside `package.json`, `.venv/` beside a
+    /// Python project's files, at any depth. Checking only these folders, not
+    /// every tracked one, keeps a large checkout to a few dozen `lstat`s.
+    static let manifests: [[UInt8]] =
+        [
+            "Cargo.toml", "Package.swift", "package.json", "pyproject.toml", "requirements.txt", "uv.lock",
+            "setup.py", "Pipfile", "poetry.lock",
+        ].map { Array($0.utf8) }
 }
 
 public enum GitIndexError: Error, Equatable {
@@ -86,9 +97,13 @@ public enum GitIndexReader {
             let count = Int(u32(8))
             var summary = GitIndexSummary(
                 indexPath: "", indexModified: .distantPast, entries: count, trackedBytes: 0, topLevel: [],
-                directories: [""])
+                manifestDirectories: [])
             var offset = 12
-            var previous: [UInt8] = []
+            // One buffer for every entry's path: v4 strips and appends to the
+            // previous path, v2/v3 refill it; no allocation per entry.
+            var name: [UInt8] = []
+            name.reserveCapacity(4096)
+            var previousTop: [UInt8] = []
             for _ in 0..<count {
                 let fixed = 40 + hashLength + 2
                 guard offset + fixed <= raw.count else { return nil }
@@ -98,7 +113,6 @@ public enum GitIndexReader {
                 let flags = u16(offset + 40 + hashLength)
                 offset += fixed
                 if version >= 3, flags & 0x4000 != 0 { offset += 2 }
-                var name: [UInt8]
                 if version == 4 {
                     // git's `decode_varint`: each continuation adds one before shifting.
                     guard offset < raw.count else { return nil }
@@ -111,8 +125,8 @@ public enum GitIndexReader {
                         offset += 1
                         strip = ((strip + 1) << 7) + Int(byte & 0x7f)
                     }
-                    guard strip <= previous.count else { return nil }
-                    name = Array(previous.prefix(previous.count - strip))
+                    guard strip <= name.count else { return nil }
+                    name.removeLast(strip)
                     while offset < raw.count, raw[offset] != 0 {
                         name.append(raw[offset])
                         offset += 1
@@ -122,24 +136,32 @@ public enum GitIndexReader {
                     let length = Int(flags & 0x0fff)
                     guard length < 0x0fff else { return nil }
                     guard offset + length <= raw.count else { return nil }
-                    name = Array(raw[offset..<(offset + length)])
+                    name.removeAll(keepingCapacity: true)
+                    name.append(contentsOf: raw[offset..<(offset + length)])
                     // NUL-padded so the whole entry is a multiple of 8 bytes.
                     offset = start + ((offset + length - start) / 8 + 1) * 8
                 }
                 guard !name.isEmpty, name.first != UInt8(ascii: "/") else { return nil }
-                previous = name
                 let objectType = mode >> 12
                 // 0o10 regular file, 0o12 symlink; a gitlink (0o16) or a sparse
                 // directory entry (0o04) has no size of its own here.
                 if objectType == 0o10 || objectType == 0o12 { summary.trackedBytes += Int64(size) }
-                let path = String(decoding: name, as: UTF8.self)
-                let parts = path.split(separator: "/", maxSplits: Int.max, omittingEmptySubsequences: false)
-                summary.topLevel.insert(String(parts[0]))
-                // Every folder above the path: prefixes are shared, so a set
-                // insert per level, stopping at the first one already there.
-                var folder = parts.dropLast()
-                while !folder.isEmpty, summary.directories.insert(folder.joined(separator: "/")).inserted {
-                    folder = folder.dropLast()
+                // Bytes, not strings: an index holds 100,000 entries, sorted,
+                // so a top-level name repeats and becomes a string once.
+                let slash = UInt8(ascii: "/")
+                let firstSlash = name.firstIndex(of: slash) ?? name.endIndex
+                if !previousTop.elementsEqual(name[..<firstSlash]) {
+                    previousTop = Array(name[..<firstSlash])
+                    summary.topLevel.insert(String(decoding: previousTop, as: UTF8.self))
+                }
+                let lastSlash = name.lastIndex(of: slash)
+                let leafStart = lastSlash.map { $0 + 1 } ?? 0
+                let leaf = name[leafStart...]
+                if GitIndexSummary.manifests.contains(where: {
+                    $0.count == leaf.count && $0.elementsEqual(leaf)
+                }) {
+                    summary.manifestDirectories.insert(
+                        lastSlash.map { String(decoding: name[..<$0], as: UTF8.self) } ?? "")
                 }
             }
             return offset <= raw.count ? summary : nil
