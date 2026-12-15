@@ -43,9 +43,10 @@ public struct DiskLeftoverPattern: Codable, Hashable, Sendable {
         name.count > prefix.count + suffix.count && name.hasPrefix(prefix) && name.hasSuffix(suffix)
     }
 
-    /// The per-user temp folders (`T/`, `X/`, `C/`), where a killed browser
-    /// or test run leaves its copies and profiles. First match wins, so the
-    /// launch-copy heap is ahead of the Chrome profile prefix it also matches.
+    /// The per-user temp folder `T/`, where a killed browser or test run
+    /// leaves its profiles. First match wins, so the launch-copy heap is ahead
+    /// of the Chrome profile prefix it also matches. Only `T/`: in `C/` the
+    /// same prefix names Chrome's live helper caches (`com.google.Chrome.helper`).
     public static let temp: [DiskLeftoverPattern] = [
         .init(label: "Chrome launch copies", suffix: ".code_sign_clone", membersAreChildren: true),
         .init(label: "Chrome temp profiles", prefix: "com.google.Chrome."),
@@ -55,6 +56,9 @@ public struct DiskLeftoverPattern: Codable, Hashable, Sendable {
         .init(label: "Playwright transform cache", prefix: "playwright-transform-cache-"),
         .init(label: "Puppeteer profiles", prefix: "puppeteer_dev_"),
     ]
+
+    /// `X/`: the heap of Chrome launch copies, one child per launch.
+    public static let launchCopies: [DiskLeftoverPattern] = [temp[0]]
 
     /// `~/.agent-browser`: one folder per browser session. `auth/` (saved
     /// logins) matches nothing and is never part of a leftover row.
@@ -109,9 +113,11 @@ public struct DiskRoots: Sendable {
         }
         if let temp = userDirectory(_CS_DARWIN_USER_TEMP_DIR) {
             let base = (temp as NSString).deletingLastPathComponent
-            for name in ["T", "X", "C"] {
+            for (name, patterns) in [
+                ("T", DiskLeftoverPattern.temp), ("X", DiskLeftoverPattern.launchCopies), ("C", []),
+            ] {
                 roots.append(
-                    DiskRoot(kind: .caches, path: base + "/" + name, patterns: DiskLeftoverPattern.temp))
+                    DiskRoot(kind: .caches, path: base + "/" + name, patterns: patterns))
             }
         }
         return DiskRoots(roots: roots)

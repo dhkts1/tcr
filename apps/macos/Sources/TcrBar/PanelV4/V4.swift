@@ -984,3 +984,42 @@ extension V4 {
     static let diskChipBorder: CGFloat = 1
     static let diskChipDash: CGFloat = 2
 }
+
+extension V4 {
+    // `.act{height:24px;border-radius:6px;font-size:11.5px;font-weight:600;background:rgba(255,255,255,.07)}`
+    static let diskActionSize: CGFloat = 11.5
+    static let diskActionRadius: CGFloat = 6
+    static let diskActionFillAlpha: Double = 0.07
+
+    // `.scrim{background:rgba(8,8,10,.55)}`, `.sheet{left:10px;right:10px;bottom:10px;
+    // border-radius:12px;padding:14px 14px 12px;border:1px solid rgba(255,255,255,.16)}`
+    static let diskScrimAlpha: Double = 0.55
+    static let diskSheetInset: CGFloat = 10
+    static let diskSheetRadius: CGFloat = 12
+    static let diskSheetPaddingTop: CGFloat = 14
+    static let diskSheetPaddingSide: CGFloat = 14
+    static let diskSheetPaddingBottom: CGFloat = 12
+    static let diskSheetBorderAlpha: Double = 0.16
+    // `.sheet h4{font-size:15px;font-weight:700;gap:8px;margin:0 0 2px}`, `h4 svg{16px}`
+    static let diskSheetTitleSize: CGFloat = 15
+    static let diskSheetTitleGap: CGFloat = 8
+    static let diskSheetGlyph: CGFloat = 16
+    static let diskSheetTitleBottom: CGFloat = 2
+    // `.sub2{font-size:12px;margin:0 0 10px}`
+    static let diskSheetSubSize: CGFloat = 12
+    static let diskSheetBlockGap: CGFloat = 10
+    // `.checks{font-size:12.5px}`, `li{grid-template-columns:16px 1fr;gap:6px;padding:2px 0}`, `svg{13px}`
+    static let diskCheckSize: CGFloat = 12.5
+    static let diskCheckGlyphBox: CGFloat = 16
+    static let diskCheckGlyph: CGFloat = 13
+    static let diskCheckGap: CGFloat = 6
+    static let diskCheckPaddingV: CGFloat = 2
+    // `.runs{font:11.5px "SF Mono";background:rgba(0,0,0,.25);border-radius:6px;padding:6px 8px}`
+    static let diskRunsSize: CGFloat = 11.5
+    static let diskRunsRadius: CGFloat = 6
+    static let diskRunsPaddingV: CGFloat = 6
+    static let diskRunsPaddingH: CGFloat = 8
+    static let diskRunsFillAlpha: Double = 0.25
+    // `.sheet .btns{gap:8px}`
+    static let diskSheetButtonGap: CGFloat = 8
+}

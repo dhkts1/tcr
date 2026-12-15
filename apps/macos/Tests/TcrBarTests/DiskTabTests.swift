@@ -80,6 +80,12 @@ final class DiskTabTests: XCTestCase {
         progress.sizedThisPass = 375
         progress.passSeconds = 6.54
         XCTAssertEqual(DiskTab.footerTrailing(progress), "sized 375 in 6.5 s")
+        var last = DiskActivity(
+            at: Date(), action: .removeWorktree, path: "/Users/alice/worktrees/x", automatic: false,
+            freedMeasured: 41_200_000_000)
+        XCTAssertEqual(DiskTab.footerTrailing(progress, last: last), "freed 41.2 GB, measured")
+        last.error = "Permission denied"
+        XCTAssertEqual(DiskTab.footerTrailing(progress, last: last), "delete failed: Permission denied")
     }
 
     @MainActor

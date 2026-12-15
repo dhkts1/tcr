@@ -13,6 +13,8 @@ extension RenderStates {
         var expanded: String?
         var filter: DiskRootKind?
         var freed: [String: Int64] = [:]
+        var checks: [String: DiskRemoveCheck] = [:]
+        var sheet: DiskSheet?
     }
 
     static let diskHome = "/Users/alice"
@@ -28,13 +30,20 @@ extension RenderStates {
             return item
         }
         return [
-            DiskScene(name: "70-disk-default", items: rows, progress: done),
+            DiskScene(name: "70-disk-default", items: rows, progress: done, checks: diskChecks),
             DiskScene(name: "71-disk-first-scan", items: partial, progress: scanning),
             DiskScene(
                 name: "72-disk-row-open", items: rows, progress: done,
                 expanded: diskHome + "/worktrees/tcr-panel-speed",
-                freed: [diskHome + "/worktrees/tcr-panel-speed": 41 * gb]),
+                freed: [diskHome + "/worktrees/tcr-panel-speed": 41 * gb], checks: diskChecks),
             DiskScene(name: "73-disk-leftovers", items: rows, progress: done, filter: .caches),
+            DiskScene(
+                name: "74-disk-remove-confirm", items: rows, progress: done,
+                freed: [diskHome + "/worktrees/tcr-panel-speed": 41 * gb], checks: diskChecks,
+                sheet: .remove(rows[1], diskChecks[rows[1].id]!)),
+            DiskScene(
+                name: "75-disk-remove-refused", items: rows, progress: done, checks: diskChecks,
+                sheet: .refused(rows[2], diskChecks[rows[2].id]!)),
         ]
     }
 
@@ -53,6 +62,7 @@ extension RenderStates {
         let controller = DiskController.pinned(
             scene.items, progress: scene.progress, volume: DiskVolume(free: 186 * gb, total: 994 * gb),
             roots: diskRoots, freed: scene.freed)
+        controller.pin(checks: scene.checks, sheet: scene.sheet)
         return PanelV4(
             freshness: "updated 3s ago",
             tabs: [.accounts, .sessions, .tools, .disk],
@@ -165,5 +175,40 @@ extension DiskScanProgress {
         progress.sizedThisPass = sized
         progress.passSeconds = seconds
         return progress
+    }
+}
+
+extension RenderStates {
+    /// What Remove found for the mockup's worktrees: three merged and clean, one
+    /// in use, dirty and unmerged, one unmerged but clean.
+    static var diskChecks: [String: DiskRemoveCheck] {
+        func check(_ name: String, merged: String?, dirty: [String] = [], owner: DiskOwner? = nil)
+            -> DiskRemoveCheck
+        {
+            let path = diskHome + "/worktrees/" + name
+            var check = DiskRemoveCheck(path: path)
+            check.quietFor = 9 * 86_400
+            check.mainRepository = diskHome + "/personal/tcr"
+            check.branch = name
+            check.head = "9f2c1e4a7b"
+            check.merged = merged
+            check.dirty = dirty
+            check.owners = owner.map { [$0] } ?? []
+            if merged == nil { check.refusals.append(.notMerged) }
+            if !dirty.isEmpty { check.refusals.append(.dirty(dirty)) }
+            if let owner { check.refusals.append(.inUse([owner])) }
+            return check
+        }
+        let checks = [
+            check("api-retry-budget", merged: "by pull request (head 4b1d07c2e)"),
+            check("tcr-panel-speed", merged: "by pull request (head 9f2c1e4a7)"),
+            check(
+                "web-dark-mode", merged: nil, dirty: (1...14).map { "src/file\($0).rs" },
+                owner: DiskOwner(
+                    pid: 51_203, name: "claude", hold: .cwd, path: diskHome + "/worktrees/web-dark-mode")),
+            check("parser-fuzz-fixes", merged: "into origin/main"),
+            check("docs-site-rebuild", merged: nil),
+        ]
+        return Dictionary(uniqueKeysWithValues: checks.map { ($0.path, $0) })
     }
 }

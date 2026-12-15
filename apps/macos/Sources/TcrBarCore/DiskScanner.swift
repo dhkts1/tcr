@@ -176,6 +176,24 @@ public final class DiskScanner: @unchecked Sendable {
         }
     }
 
+    /// After a delete: the rows named are read again now, with no settle wait,
+    /// and the listing too, so a removed folder's row goes. Runs only while open.
+    public func rescan(_ ids: [String]) {
+        lock.lock()
+        let token = generation
+        lock.unlock()
+        state.async { [self] in
+            guard live != nil else { return }
+            for index in file.rows.indices where ids.contains(file.rows[index].id) {
+                file.rows[index].stale = true
+                file.rows[index].changedAt = nil
+            }
+            refresh()
+            let deadline = Date().addingTimeInterval(openBudget)
+            for _ in 0..<2 { workers.async(group: running) { [self] in work(token, deadline: deadline) } }
+        }
+    }
+
     /// Blocks until the workers an open started have stopped. A close stops
     /// them at the next kernel call; the call in flight runs to its end, since
     /// an unmarked directory is walked inside the kernel and the call cannot be

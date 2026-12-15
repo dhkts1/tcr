@@ -1318,7 +1318,7 @@ struct FleetView: View {
 
     private func v4FooterTrailing(_ tab: PanelTab) -> String? {
         if tab == .sessions { return "sparkline: req/min, 30m" }
-        if tab == .disk { return DiskTab.footerTrailing(disk.progress) }
+        if tab == .disk { return DiskTab.footerTrailing(disk.progress, last: disk.lastActivity) }
         guard case .loaded(let fleet) = poller.state, let sha = fleet.serverSha else { return nil }
         // With a Codex account the Tools footer's provenance sentence says
         // "request and response bodies · nothing logged", 268.8 pt, and beside

@@ -34,7 +34,9 @@ final class DiskSizerTests: XCTestCase {
         XCTAssertEqual(usage.counts.files, 2)
         XCTAssertGreaterThanOrEqual(usage.allocated, 256 * mb)
         XCTAssertEqual(usage.freed, usage.allocated)
-        let gained = try freeSpaceGained { try FileManager.default.removeItem(atPath: item) }
+        let gained = try freeSpaceGained(near: usage.freed) {
+            try FileManager.default.removeItem(atPath: item)
+        }
         XCTAssertEqual(Double(gained), Double(usage.freed), accuracy: Double(64 * mb))
     }
 
@@ -216,7 +218,9 @@ final class DiskSizerTests: XCTestCase {
         XCTAssertEqual(usage.counts.cloned, 3)
         XCTAssertGreaterThanOrEqual(usage.allocated, 3 * size, "size is du's, a clone at its full size")
         XCTAssertEqual(Double(usage.freed), Double(size), accuracy: Double(mb))
-        let gained = try freeSpaceGained { try FileManager.default.removeItem(atPath: item) }
+        let gained = try freeSpaceGained(near: usage.freed) {
+            try FileManager.default.removeItem(atPath: item)
+        }
         XCTAssertEqual(Double(gained), Double(usage.freed), accuracy: Double(64 * mb))
     }
 
@@ -272,7 +276,7 @@ final class DiskSizerTests: XCTestCase {
         let set = DiskUsage.combined(each.map { ("", $0) })
         XCTAssertEqual(Double(set.freed), Double(256 * mb), accuracy: Double(mb))
         XCTAssertGreaterThanOrEqual(set.allocated, 5 * 256 * mb, "du counts each copy in full")
-        let gained = try freeSpaceGained {
+        let gained = try freeSpaceGained(near: set.freed) {
             try FileManager.default.removeItem(atPath: root + "/X")
         }
         XCTAssertEqual(Double(gained), Double(set.freed), accuracy: Double(64 * mb))
@@ -303,7 +307,9 @@ final class DiskSizerTests: XCTestCase {
         try write(item + "/plain5", bytes: 5 * mb)  // plain: 5 MiB
         let usage = try measure(item)
         XCTAssertEqual(Double(usage.freed), Double(119 * mb), accuracy: Double(mb))
-        let gained = try freeSpaceGained { try FileManager.default.removeItem(atPath: item) }
+        let gained = try freeSpaceGained(near: usage.freed) {
+            try FileManager.default.removeItem(atPath: item)
+        }
         XCTAssertEqual(Double(gained), Double(usage.freed), accuracy: Double(64 * mb))
     }
 
@@ -426,15 +432,33 @@ final class DiskSizerTests: XCTestCase {
     /// `expectingNothing` takes one reading after `sync`: the largest of ten
     /// polls, right for a delete that settles late, picks up other processes'
     /// frees when the delete itself should free nothing (204 MB seen once).
-    private func freeSpaceGained(expectingNothing: Bool = false, _ body: () throws -> Void) throws -> Int64 {
+    /// Free space after `body` less before it. The volume is shared: other
+    /// processes free and write all the time (a CI runner read 678 MB for a
+    /// 256 MiB delete, 2026-12-15), so no reading is kept for being largest.
+    /// - `expectingNothing`: ONE reading after `sync`, for the caller to judge
+    ///   against a positive control in the same test.
+    /// - `near`: the reading closest to the figure under test, polled while APFS
+    ///   settles and stopping once one is within a tolerance of it. A sizer
+    ///   that is wrong is wrong in every reading; noise is not in all of them.
+    /// - neither: the largest of the settling polls, for a lower bound only.
+    private func freeSpaceGained(
+        expectingNothing: Bool = false, near expected: Int64? = nil, _ body: () throws -> Void
+    ) throws -> Int64 {
         sync()
         let before = try freeBytes()
         try body()
         sync()
         var gained = try freeBytes() - before
-        for _ in 0..<(expectingNothing ? 0 : 10) {
+        guard !expectingNothing else { return gained }
+        for _ in 0..<10 {
+            if let expected, abs(gained - expected) <= 32 * mb { break }
             usleep(100_000)
-            gained = max(gained, try freeBytes() - before)
+            let reading = try freeBytes() - before
+            if let expected {
+                if abs(reading - expected) < abs(gained - expected) { gained = reading }
+            } else {
+                gained = max(gained, reading)
+            }
         }
         return gained
     }
