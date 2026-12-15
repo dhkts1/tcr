@@ -103,6 +103,13 @@ final class DiskRootsTests: XCTestCase {
         XCTAssertNotNil(temp)
         XCTAssertTrue(
             roots.contains { $0.path.hasSuffix("/T") && $0.kind == .caches }, "\(roots.map(\.path))")
+        // Profiles in T/ only: in C/ the Chrome prefix names its live helper
+        // caches. X/ holds the launch-copy heap and nothing else.
+        let patterns = { (suffix: String) in roots.first { $0.path.hasSuffix(suffix) }?.patterns.map(\.label)
+        }
+        XCTAssertEqual(patterns("/T"), DiskLeftoverPattern.temp.map(\.label))
+        XCTAssertEqual(patterns("/X"), ["Chrome launch copies"])
+        XCTAssertEqual(patterns("/C"), [])
     }
 
     private func dir(_ name: String) throws -> String {

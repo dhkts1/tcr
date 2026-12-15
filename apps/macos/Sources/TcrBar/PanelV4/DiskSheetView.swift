@@ -42,7 +42,14 @@ struct DiskSheetView: View {
                 [
                     (true, "Merged \(check.merged ?? "")" + (check.branch.map { ", branch \($0)" } ?? "")),
                     (true, "Working tree clean: nothing uncommitted, nothing untracked outside build output"),
-                    (true, "No process has its working directory, program or an open file inside"),
+                    (true, "No process works in it, runs from it, or has a file, a socket or its path open"),
+                    (
+                        true,
+                        "Git quiet in it for "
+                            + DiskTab.ageText(
+                                since: Date(timeIntervalSinceNow: -(check.quietFor ?? 0)), now: Date())
+                            + ", and not locked"
+                    ),
                 ]
                     + (check.ignored.isEmpty
                         ? []

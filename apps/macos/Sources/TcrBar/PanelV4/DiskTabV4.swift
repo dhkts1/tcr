@@ -155,7 +155,8 @@ final class DiskController: ObservableObject {
     }
 
     /// Once per opening, after the first fill: the worktrees among the first
-    /// rows, the ones on screen, plus a tombstone sweep of the roots.
+    /// rows, the ones on screen, in one batch, and the deletes a quit left
+    /// unfinished.
     private func checkShownOnce() {
         guard !isPinned, !checkedThisOpening, order.bySize else { return }
         checkedThisOpening = true
@@ -163,13 +164,22 @@ final class DiskController: ObservableObject {
         let shown = order.ids.prefix(V4.diskRowsShown).compactMap { byID[$0] }
         let paths = shown.filter { Self.isWorktree($0, roots: roots) }.map(\.id)
         let actions = liveActions
-        let folders = roots.roots.map(\.path)
         Task {
-            let checks = await Task.detached(priority: .utility) {
-                actions.finishTombstones(in: folders)
-                return actions.checkRemove(paths)
+            let (checks, sweep) = await Task.detached(priority: .utility) {
+                () -> ([String: DiskRemoveCheck], String?) in
+                var sweep: String?
+                do {
+                    try actions.finishTombstones()
+                } catch {
+                    sweep = "could not finish earlier deletes: \(error)"
+                }
+                return (actions.checkRemove(paths), sweep)
             }.value
             removeChecks.merge(checks) { $1 }
+            if let sweep {
+                lastActivity = DiskActivity(
+                    at: Date(), action: .deleteLeftover, path: "", automatic: true, error: sweep)
+            }
         }
     }
 
@@ -186,6 +196,12 @@ final class DiskController: ObservableObject {
             .map { item.ref.path + "/" + $0.relativePath }
     }
 
+    /// The folder whose processes keep a row's build output: the worktree or
+    /// checkout it is in. A cargo target root is its own.
+    static func cleanHolder(_ item: DiskItem) -> String? {
+        item.ref.kind == .targets ? nil : item.ref.path
+    }
+
     /// The leftovers root a pattern row belongs to, if it is one.
     func leftoversRoot(_ item: DiskItem) -> DiskRoot? {
         guard item.ref.memberCount > 0, let root = roots.rowPath(for: item.ref.path)?.root,
@@ -194,34 +210,39 @@ final class DiskController: ObservableObject {
         return root
     }
 
-    /// The action button pressed: read everything for this row now, then show
-    /// the confirm or the refusal.
+    /// The action button pressed: read everything for this row now, off the
+    /// main thread, then show the confirm or the refusal.
     func ask(_ item: DiskItem) {
         guard !isPinned, !busy else { return }
         busy = true
         let actions = liveActions
         let worktree = Self.isWorktree(item, roots: roots)
         let folders = Self.cleanFolders(item)
+        let holder = Self.cleanHolder(item)
         let leftovers = leftoversRoot(item)
         let age = Self.leftoverAge
         Task {
             let sheet: DiskSheet = await Task.detached(priority: .userInitiated) {
                 if let root = leftovers {
                     let members = item.ref.members
-                    let eligible = members.filter {
-                        actions.checkLeftover($0, root: root, minimumAge: age).isEmpty
-                    }
+                    let checked = actions.checkLeftovers(members, root: root, minimumAge: age)
+                    let eligible = members.filter { checked[$0]?.isEmpty ?? false }
                     return .leftovers(item, eligible: eligible, staying: members.count - eligible.count)
                 }
-                if worktree {
-                    let check = actions.checkRemove(item.id)
-                    if check.removable { return .remove(item, check) }
-                    if !folders.isEmpty, check.owners.isEmpty {
-                        return .clean(item, folders.map { ($0, actions.checkClean($0)) }, kept: check)
-                    }
-                    return .refused(item, check)
+                let clean = { (kept: DiskRemoveCheck?) in
+                    DiskSheet.clean(
+                        item, folders.map { ($0, actions.checkClean($0, holder: holder)) }, kept: kept)
                 }
-                return .clean(item, folders.map { ($0, actions.checkClean($0)) }, kept: nil)
+                guard worktree else { return clean(nil) }
+                let check = actions.checkRemove(item.id)
+                if check.removable { return .remove(item, check) }
+                // Its build output may go while the worktree stays, when the
+                // processes were read and nothing holds the worktree.
+                let read = !check.refusals.contains {
+                    if case .blind = $0 { return true } else { return false }
+                }
+                if !folders.isEmpty, read, check.owners.isEmpty { return clean(check) }
+                return .refused(item, check)
             }.value
             if case .remove(_, let check) = sheet { removeChecks[item.id] = check }
             if case .refused(_, let check) = sheet { removeChecks[item.id] = check }
@@ -230,30 +251,55 @@ final class DiskController: ObservableObject {
         }
     }
 
-    /// The confirm pressed: each delete re-checks inside DiskActions.
+    /// The confirm pressed: each delete reads everything again inside
+    /// DiskActions, off the main thread; whatever it refuses is shown.
     func confirm() {
-        guard let sheet, !isPinned else { return }
+        guard let sheet, !isPinned, !busy else { return }
         self.sheet = nil
+        busy = true
         let actions = liveActions
+        let holder: String?
+        let root: DiskRoot?
+        switch sheet {
+        case .clean(let item, _, _):
+            holder = Self.cleanHolder(item)
+            root = nil
+        case .leftovers(let item, _, _):
+            holder = nil
+            root = leftoversRoot(item)
+        default:
+            holder = nil
+            root = nil
+        }
+        let age = Self.leftoverAge
         let done: @Sendable (DiskActivity) -> Void = { entry in
             Task { @MainActor [weak self] in self?.finished(entry) }
         }
-        switch sheet {
-        case .remove(let item, _):
-            let after = actions.remove(item.id, automatic: false, onLogged: done)
-            if !after.removable { self.sheet = .refused(item, after) }
-        case .clean(_, let folders, _):
-            for (folder, refusals) in folders where refusals.isEmpty {
-                actions.clean(folder, automatic: false, onLogged: done)
-            }
-        case .leftovers(let item, let eligible, _):
-            guard let root = leftoversRoot(item) else { return }
-            for member in eligible {
-                actions.deleteLeftover(
-                    member, root: root, minimumAge: Self.leftoverAge, automatic: false, onLogged: done)
-            }
-        case .refused:
-            break
+        Task {
+            let refused: DiskSheet? = await Task.detached(priority: .userInitiated) {
+                switch sheet {
+                case .remove(let item, let shown):
+                    let after = actions.remove(item.id, shown: shown, automatic: false, onLogged: done)
+                    return after.removable ? nil : .refused(item, after)
+                case .clean(let item, let folders, let kept):
+                    var results: [(String, [DiskRefusal])] = []
+                    for (folder, refusals) in folders where refusals.isEmpty {
+                        results.append(
+                            (folder, actions.clean(folder, holder: holder, automatic: false, onLogged: done)))
+                    }
+                    return results.allSatisfy(\.1.isEmpty) ? nil : .clean(item, results, kept: kept)
+                case .leftovers(let item, let eligible, _):
+                    guard let root else { return nil }
+                    let results = actions.deleteLeftovers(
+                        eligible, root: root, minimumAge: age, automatic: false, onLogged: done)
+                    let stayed = results.values.filter { !$0.isEmpty }.count
+                    return stayed == 0 ? nil : .leftovers(item, eligible: [], staying: stayed)
+                case .refused:
+                    return nil
+                }
+            }.value
+            busy = false
+            if let refused { self.sheet = refused }
         }
     }
 

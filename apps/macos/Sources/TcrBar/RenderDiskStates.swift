@@ -187,6 +187,7 @@ extension RenderStates {
         {
             let path = diskHome + "/worktrees/" + name
             var check = DiskRemoveCheck(path: path)
+            check.quietFor = 9 * 86_400
             check.mainRepository = diskHome + "/personal/tcr"
             check.branch = name
             check.head = "9f2c1e4a7b"
