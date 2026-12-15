@@ -298,7 +298,16 @@ final class DiskController: ObservableObject {
         // A leftover group from the cache has no member list yet.
         guard item.ref.membersLoaded else { return }
         if let kept = keptTombstone(item) {
-            sheet = .kept(item, kept, refusals: [])
+            // Off the main thread: what Delete would make unreachable.
+            busy = true
+            let actions = liveActions
+            Task {
+                let history = await Task.detached(priority: .userInitiated) {
+                    actions.keptHistoryOnly(kept.path)
+                }.value
+                busy = false
+                sheet = .kept(item, kept, refusals: [], historyOnly: history)
+            }
             return
         }
         busy = true
@@ -382,7 +391,7 @@ final class DiskController: ObservableObject {
                         eligible, root: root, minimumAge: age, automatic: false, onLogged: done)
                     let stayed = results.values.filter { !$0.isEmpty }.count
                     return stayed == 0 ? nil : .leftovers(item, eligible: [], staying: stayed)
-                case .kept(let item, let kept, _):
+                case .kept(let item, let kept, _, _):
                     let refusals = actions.deleteKept(kept.path, roots: folders, onLogged: done)
                     return refusals.isEmpty ? nil : .kept(item, kept, refusals: refusals)
                 case .refused:
@@ -439,7 +448,8 @@ enum DiskSheet: Equatable {
     case clean(DiskItem, [(String, [DiskRefusal])], kept: DiskRemoveCheck?)
     case leftovers(DiskItem, eligible: [String], staying: Int)
     /// A tombstone kept aside: a confirm, or (with refusals) why it stays.
-    case kept(DiskItem, DiskKeptTombstone, refusals: [DiskRefusal])
+    /// `historyOnly`: commits only its reflog reaches (nil: unknown).
+    case kept(DiskItem, DiskKeptTombstone, refusals: [DiskRefusal], historyOnly: Int? = 0)
 
     static func == (a: DiskSheet, b: DiskSheet) -> Bool {
         switch (a, b) {
@@ -449,8 +459,8 @@ enum DiskSheet: Equatable {
             return x == y && k == l && f.map(\.0) == g.map(\.0) && f.map(\.1) == g.map(\.1)
         case (.leftovers(let x, let e, let s), .leftovers(let y, let f, let t)):
             return x == y && e == f && s == t
-        case (.kept(let x, let k, let r), .kept(let y, let l, let s)):
-            return x == y && k == l && r == s
+        case (.kept(let x, let k, let r, let h), .kept(let y, let l, let s, let i)):
+            return x == y && k == l && r == s && h == i
         default: return false
         }
     }

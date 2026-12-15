@@ -385,14 +385,25 @@ public enum DiskProcesses {
 /// another repository); and a deadline, past which the answer is a failure.
 public struct DiskGit: Sendable {
     public var run: @Sendable (_ directory: String, _ arguments: [String]) -> (status: Int32, output: String)
+    /// `run` with `input` on the child's stdin (`rev-list --stdin`): a list
+    /// too long for an argument vector (ARG_MAX) goes this way.
+    public var feed:
+        @Sendable (_ directory: String, _ arguments: [String], _ input: String) -> (
+            status: Int32, output: String
+        )
 
     public init(
         run:
             @escaping @Sendable (_ directory: String, _ arguments: [String]) -> (
                 status: Int32, output: String
-            )
+            ),
+        feed:
+            @escaping @Sendable (_ directory: String, _ arguments: [String], _ input: String) -> (
+                status: Int32, output: String
+            ) = DiskGit.liveFeed
     ) {
         self.run = run
+        self.feed = feed
     }
 
     public static let live = DiskGit { directory, arguments in
@@ -400,15 +411,50 @@ public struct DiskGit: Sendable {
             "/usr/bin/git", ["-C", directory] + arguments, environment: ["GIT_OPTIONAL_LOCKS": "0"])
     }
 
+    public static let liveFeed: @Sendable (String, [String], String) -> (status: Int32, output: String) = {
+        directory, arguments, input in
+        DiskGit.spawn(
+            "/usr/bin/git", ["-C", directory] + arguments, environment: ["GIT_OPTIONAL_LOCKS": "0"],
+            input: Data(input.utf8))
+    }
+
     /// The status a child gets when it ran past its deadline.
     public static let timedOut: Int32 = -2
 
+    /// Foundation's `Process` raises an Objective-C exception, which Swift
+    /// cannot catch and which takes TcrBar down with the proxy it runs, for
+    /// a launch it cannot make: over 4,096 arguments ("too many arguments"),
+    /// or an argument holding a NUL. Each such launch, and one whose program
+    /// or folder is not there, is refused here instead, as a failed run.
+    public static let maxArguments = 4_000
+
+    static func launchRefusal(_ tool: String, _ arguments: [String], directory: String?) -> String? {
+        if arguments.count > maxArguments {
+            return "\(tool) not run: \(arguments.count) arguments, over the \(maxArguments) a launch takes"
+        }
+        if arguments.contains(where: { $0.utf8.contains(0) }) {
+            return "\(tool) not run: an argument holds a NUL"
+        }
+        guard FileManager.default.isExecutableFile(atPath: tool) else {
+            return "\(tool) not run: no such program"
+        }
+        var isDirectory: ObjCBool = false
+        if let directory,
+            !(FileManager.default.fileExists(atPath: directory, isDirectory: &isDirectory)
+                && isDirectory.boolValue)
+        {
+            return "\(tool) not run: no folder \(directory)"
+        }
+        return nil
+    }
+
     public static func spawn(
         _ tool: String, _ arguments: [String], environment: [String: String] = [:],
-        in directory: String? = nil, timeout: TimeInterval = 30
+        in directory: String? = nil, timeout: TimeInterval = 30, input: Data? = nil
     )
         -> (status: Int32, output: String)
     {
+        if let refused = launchRefusal(tool, arguments, directory: directory) { return (-1, refused) }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: tool)
         process.arguments = arguments
@@ -418,7 +464,13 @@ public struct DiskGit: Sendable {
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
-        process.standardInput = FileHandle.nullDevice
+        let stdin = input.map { _ in Pipe() }
+        process.standardInput = stdin ?? FileHandle.nullDevice
+        if let stdin, fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != 0 {
+            return (
+                -1, "\(tool) not run: its stdin could not be made safe (\(String(cString: strerror(errno))))"
+            )
+        }
         let exited = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in exited.signal() }
         do {
@@ -433,12 +485,37 @@ public struct DiskGit: Sendable {
             box.data = pipe.fileHandleForReading.readDataToEndOfFile()
             drained.signal()
         }
+        // Written off this thread, so a child that writes before it has read
+        // everything never waits on a full pipe while this one waits on it. A
+        // child that exits before reading it all would raise SIGPIPE, which
+        // kills TcrBar: the write end is marked no-SIGPIPE (an EPIPE error
+        // instead) and written with the throwing call, never `write(_:)`,
+        // which raises an Objective-C exception on an error.
+        let wrote = DispatchSemaphore(value: 0)
+        final class Failure: @unchecked Sendable { var error: Error? }
+        let failure = Failure()
+        if let stdin, let input {
+            DispatchQueue.global(qos: .utility).async {
+                do {
+                    try stdin.fileHandleForWriting.write(contentsOf: input)
+                    try stdin.fileHandleForWriting.close()
+                } catch {
+                    failure.error = error
+                    try? stdin.fileHandleForWriting.close()
+                }
+                wrote.signal()
+            }
+        } else {
+            wrote.signal()
+        }
         guard exited.wait(timeout: .now() + timeout) == .success else {
             process.terminate()
             _ = exited.wait(timeout: .now() + 2)
             return (timedOut, "\(tool) ran past \(Int(timeout)) s")
         }
         _ = drained.wait(timeout: .now() + 2)
+        _ = wrote.wait(timeout: .now() + 2)
+        if let error = failure.error { return (-1, "\(tool): its input could not be written: \(error)") }
         return (process.terminationStatus, String(decoding: box.data, as: UTF8.self))
     }
 }
@@ -1007,7 +1084,8 @@ public final class DiskActions: @unchecked Sendable {
         let branch = git.run(directory, ["symbolic-ref", "--quiet", "--short", "HEAD"])
         if branch.status == 0 { check.branch = branch.output.trimmingCharacters(in: .whitespacesAndNewlines) }
         readStatus(&check, in: directory)
-        check.quietFor = Self.lastWorked(gitDir).map { now().timeIntervalSince($0) }
+        let at = now()
+        check.quietFor = Self.lastWorked(gitDir, now: at).map { at.timeIntervalSince($0) }
         return true
     }
 
@@ -1030,9 +1108,13 @@ public final class DiskActions: @unchecked Sendable {
             }
         }
         guard !commits.isEmpty else { return 0 }
-        // A commit `git gc` already pruned is skipped, not an error.
-        let count = git.run(
-            directory, ["rev-list", "--count", "--ignore-missing"] + commits + ["--not", "--all"])
+        // A commit `git gc` already pruned is skipped, not an error. The
+        // commits go on stdin: a long reflog is past ARG_MAX as arguments.
+        // `--stdin` is read where it stands, so they count as positive and
+        // only the `--not --all` after it is negated.
+        let count = git.feed(
+            directory, ["rev-list", "--count", "--ignore-missing", "--stdin", "--not", "--all"],
+            commits.joined(separator: "\n") + "\n")
         guard count.status == 0 else { return nil }
         return Int(count.output.trimmingCharacters(in: .whitespacesAndNewlines))
     }
@@ -1044,31 +1126,49 @@ public final class DiskActions: @unchecked Sendable {
     /// `git maintenance` in the main repository rewrite every linked
     /// worktree's `logs/HEAD` (expiring entries) and with it both mtimes, so
     /// a worktree untouched for weeks would read as worked on an hour ago.
-    static func lastWorked(_ gitDir: String) -> Date? {
+    /// A reflog that is there but whose last entry does not read (cut off
+    /// mid-append, or longer than the tail read) is a worktree worked on
+    /// `now`: never skipped, which would fall back to older signals.
+    static func lastWorked(_ gitDir: String, now: Date) -> Date? {
         let mtimes = [gitDir + "/index", gitDir + "/HEAD"].compactMap { path -> Date? in
             var info = stat()
             guard lstat(path, &info) == 0 else { return nil }
             return Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec))
         }
-        return (mtimes + [newestReflogEntry(gitDir + "/logs/HEAD")].compactMap { $0 }).max()
+        let reflog = gitDir + "/logs/HEAD"
+        guard FileManager.default.fileExists(atPath: reflog) else { return mtimes.max() }
+        return (mtimes + [newestReflogEntry(reflog) ?? now]).max()
     }
 
+    /// The tail read for a reflog's last entry.
+    static let reflogTail: UInt64 = 4096
+
     /// The time of a reflog's last entry,
-    /// `<old> <new> <name> <<email>> <seconds> <zone>\t<message>`, read from
-    /// the file's tail only.
+    /// `<old> <new> <name> <<email>> <seconds> <zone>\t<message>\n`, read from
+    /// the file's tail only. Nil when that entry is not whole: no final
+    /// newline (an append in progress), no start inside the tail, or not in
+    /// that shape.
     static func newestReflogEntry(_ path: String) -> Date? {
         guard let file = FileHandle(forReadingAtPath: path) else { return nil }
         defer { try? file.close() }
-        guard let size = try? file.seekToEnd(),
-            (try? file.seek(toOffset: size > 4096 ? size - 4096 : 0)) != nil,
-            let data = try? file.readToEnd()
+        guard let size = try? file.seekToEnd() else { return nil }
+        let start = size > reflogTail ? size - reflogTail : 0
+        guard (try? file.seek(toOffset: start)) != nil, let data = try? file.readToEnd(),
+            data.last == UInt8(ascii: "\n")
         else { return nil }
-        let lines = String(decoding: data, as: UTF8.self).split(separator: "\n")
-        guard let last = lines.last, let head = last.split(separator: "\t", maxSplits: 1).first else {
-            return nil
-        }
+        let body = data.dropLast()
+        let lineStart = body.lastIndex(of: UInt8(ascii: "\n")).map { $0 + 1 }
+        // With no newline before it, the line starts in the tail only when the tail is the file.
+        guard lineStart != nil || start == 0 else { return nil }
+        let line = String(decoding: body[(lineStart ?? body.startIndex)...], as: UTF8.self)
+        guard let head = line.split(separator: "\t", maxSplits: 1).first else { return nil }
         let fields = head.split(separator: " ")
-        guard fields.count >= 2, let seconds = TimeInterval(fields[fields.count - 2]) else { return nil }
+        let isHash = { (field: Substring) in
+            (field.count == 40 || field.count == 64) && field.allSatisfy(\.isHexDigit)
+        }
+        guard fields.count >= 4, isHash(fields[0]), isHash(fields[1]),
+            let seconds = TimeInterval(fields[fields.count - 2])
+        else { return nil }
         return Date(timeIntervalSince1970: seconds)
     }
 
@@ -1789,6 +1889,14 @@ public final class DiskActions: @unchecked Sendable {
             }
         }
         return found
+    }
+
+    /// For a kept worktree tombstone's sheet: the commits only its reflog
+    /// reaches, which Delete makes unreachable (as Remove's sheet says). 0
+    /// for anything that is not a worktree; nil when git could not answer.
+    public func keptHistoryOnly(_ tomb: String) -> Int? {
+        guard let gitDir = Self.gitFileTarget(tomb) else { return 0 }
+        return historyOnly(tomb, reflog: gitDir + "/logs/HEAD")
     }
 
     /// Where a worktree's `.git` file points (`gitdir: <path>`), made

@@ -99,11 +99,20 @@ struct DiskSheetView: View {
                 [(true, "\(eligible.count) go")]
                     + (staying == 0 ? [] : [(false, "\(staying) stay: in use, or touched in the last day")]))
             buttons(confirm: eligible.isEmpty ? nil : "Delete \(eligible.count)", danger: true)
-        case .kept(let item, let kept, let refusals):
+        case .kept(let item, let kept, let refusals, let history):
             if refusals.isEmpty {
                 title("tray.and.arrow.up", "\(item.ref.name) was kept aside", tint: Tok.near)
                 sub("Moved aside to delete, then kept: \(kept.reason)")
                 runs(kept.path)
+                if history != 0 {
+                    checks([
+                        (
+                            false,
+                            history.map(DiskRemoveCheck.historyOnlyText)
+                                ?? "This worktree's history could not be read: Delete may lose commits"
+                        )
+                    ])
+                }
                 // Move back is the safe way out; Delete checks everything again.
                 HStack(spacing: V4.diskSheetButtonGap) {
                     Spacer(minLength: 0)

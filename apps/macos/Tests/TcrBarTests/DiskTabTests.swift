@@ -152,6 +152,20 @@ final class DiskTabTests: XCTestCase {
         XCTAssertTrue(tab.contains("guard item.ref.membersLoaded else { return }"))
     }
 
+    /// The kept tombstone's sheet is built from the count of commits only
+    /// its history reaches, read when the row's button is pressed.
+    func testTheKeptSheetShowsCommitsOnlyItsHistoryReaches() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/TcrBar").standardized
+        let tab = try String(
+            contentsOf: root.appendingPathComponent("PanelV4/DiskTabV4.swift"), encoding: .utf8)
+        let sheet = try String(
+            contentsOf: root.appendingPathComponent("PanelV4/DiskSheetView.swift"), encoding: .utf8)
+        XCTAssertTrue(tab.contains("actions.keptHistoryOnly(kept.path)"))
+        XCTAssertTrue(tab.contains("sheet = .kept(item, kept, refusals: [], historyOnly: history)"))
+        XCTAssertTrue(sheet.contains("history.map(DiskRemoveCheck.historyOnlyText)"))
+    }
+
     // MARK: Automatic cleaning's status line
 
     func testTheAutoCleanLineSaysPausedLowOrWhatTheWeekFreed() {
