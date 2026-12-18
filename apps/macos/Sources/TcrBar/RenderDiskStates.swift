@@ -28,13 +28,14 @@ extension RenderStates {
 
     static var diskScenes: [DiskScene] {
         let done = DiskScanProgress.pinned(stale: 0, live: true, sized: 6, seconds: 4.1)
-        let scanning = DiskScanProgress.pinned(stale: 214, live: true, sized: 204, seconds: nil)
+        var scanning = DiskScanProgress.pinned(stale: 214, live: true, sized: 204, seconds: nil)
         let rows = diskFixture()
         let partial = rows.enumerated().map { index, item -> DiskItem in
             var item = item
             if index % 3 == 1 { item.size = nil }
             return item
         }
+        scanning.unsized = DiskTab.counted(partial).filter { $0.size == nil }.count
         return [
             DiskScene(name: "70-disk-default", items: rows, progress: done, checks: diskChecks),
             DiskScene(name: "71-disk-first-scan", items: partial, progress: scanning),
@@ -63,6 +64,9 @@ extension RenderStates {
             DiskScene(
                 name: "79-disk-low-disk", items: rows, progress: done, checks: diskChecks,
                 rules: DiskCleaningRules(), weekFreed: 21_400_000_000, free: 43_000_000_000),
+            DiskScene(
+                name: "80-disk-cache-clean-confirm", items: rows, progress: done, filter: .caches,
+                sheet: .cacheClean(rows[7], .goBuild, refusals: [])),
         ]
     }
 
@@ -174,6 +178,7 @@ extension RenderStates {
             row(
                 "worktrees", "docs-site-rebuild", .worktrees, 12.9, ago: 330 * day,
                 builds: [("node_modules", .node, 0)], source: 0.6),
+            row("Library/Caches", "go-build", .caches, 7.8, ago: day),
             row("Library/Caches", "Homebrew", .caches, 6.1, ago: 2 * day),
             row(
                 "", "Playwright artifacts", .caches, 1.2, ago: 5 * day, members: 187,

@@ -60,8 +60,11 @@ public enum DiskTab {
     }
 
     /// The footer's right side: only measured figures, never an estimate of
-    /// time or CPU. Rows still to size while a pass runs, and once it is done
-    /// how many it sized and how long it took; `nil` before anything is known.
+    /// time or CPU. While a pass runs: rows with no size yet ("to size", the
+    /// headline's word and number), else rows whose size is out of date ("to
+    /// refresh"); once it is done, how many it sized and how long it took;
+    /// `nil` before anything is known. Both used to read "to size", one
+    /// counting each: "210 to size" over "470 to size" (2026-12-18).
     public static func footerTrailing(_ progress: DiskScanProgress, last: DiskActivity? = nil, kept: Int = 0)
         -> String?
     {
@@ -77,7 +80,8 @@ public enum DiskTab {
                 ? "all sizes current"
                 : String(format: "sized %d in %.1f s", progress.sizedThisPass, seconds)
         }
-        return progress.stale > 0 ? "\(progress.stale) to size" : nil
+        if progress.unsized > 0 { return "\(progress.unsized) to size" }
+        return progress.stale > 0 ? "\(progress.stale) to refresh" : nil
     }
 
     /// The automatic-cleaning status line that takes the footer's left side
@@ -115,8 +119,8 @@ public enum DiskTab {
         return unsized == 0 ? ("on disk", rows) : ("so far", "\(rows) · \(unsized) to size")
     }
 
-    /// A row's one action button, or `nil` for none (a cache or "other",
-    /// shown only). A worktree whose checks were not read yet still gets
+    /// A row's one action button, or `nil` for none (a cache no tool cleans,
+    /// or "other", shown only; a ``DiskToolCache`` row is `cleanable`). A worktree whose checks were not read yet still gets
     /// one, in the plain style: pressing it reads everything first and shows
     /// the confirm or the reasons it stays. The checks are read in one batch
     /// for the first rows of an opening only, so waiting for them left every

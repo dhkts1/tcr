@@ -486,6 +486,25 @@ final class DiskScannerTests: XCTestCase {
         XCTAssertTrue(scan.isPopulated(), "a row that failed to read held the population open")
     }
 
+    /// The progress counts the rows with no size, as the headline does, so
+    /// the footer's "to size" is the headline's number.
+    func testTheProgressCountsTheRowsWithNoSizeLikeTheHeadline() throws {
+        try makeCheckout(root + "/worktrees/one")
+        try makeCheckout(root + "/worktrees/two")
+        try FileManager.default.createSymbolicLink(
+            atPath: root + "/worktrees/link", withDestinationPath: root + "/worktrees/one")
+        let scan = DiskScanner(
+            roots: DiskRoots(roots: [DiskRoot(kind: .worktrees, path: root + "/worktrees")]),
+            cache: DiskScanCache(url: URL(fileURLWithPath: root + "/state/sizes.json")),
+            size: { _ in (1_000, .dirStats) }, settle: 0, observer: { _, _ in })
+        // Listed, nothing sized: two rows to size, the link not among them.
+        let listed = scan.tick(budget: 0)
+        XCTAssertEqual(scan.items().count, 3)
+        XCTAssertEqual(listed.unsized, 2)
+        XCTAssertEqual(listed.unsized, DiskTab.counted(scan.items()).filter { $0.size == nil }.count)
+        XCTAssertEqual(scan.tick(budget: 30).unsized, 0)
+    }
+
     /// The app side: the slice runs only with the tab closed and shown in
     /// Settings, every minute while a row has no size and every hour once all
     /// have, never stopping for good (new worktrees keep coming). Read at the

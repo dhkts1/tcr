@@ -448,9 +448,11 @@ public struct DiskGit: Sendable {
         return nil
     }
 
+    /// `withErrors`: the child's stderr goes into `output` too, for a tool
+    /// whose reason for failing is only written there (uv's lock timeout).
     public static func spawn(
         _ tool: String, _ arguments: [String], environment: [String: String] = [:],
-        in directory: String? = nil, timeout: TimeInterval = 30, input: Data? = nil
+        in directory: String? = nil, timeout: TimeInterval = 30, input: Data? = nil, withErrors: Bool = false
     )
         -> (status: Int32, output: String)
     {
@@ -463,7 +465,7 @@ public struct DiskGit: Sendable {
         if let directory { process.currentDirectoryURL = URL(fileURLWithPath: directory) }
         let pipe = Pipe()
         process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
+        process.standardError = withErrors ? pipe : FileHandle.nullDevice
         let stdin = input.map { _ in Pipe() }
         process.standardInput = stdin ?? FileHandle.nullDevice
         if let stdin, fcntl(stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != 0 {
@@ -593,6 +595,15 @@ public enum DiskRefusal: Equatable, Sendable, CustomStringConvertible {
     case historyOnly(Int)
     /// More than one folder's `.git` names this git record (a `cp -R` copy).
     case recordShared([String])
+    /// A tool cache's program was not found; `pathKnown` false: the login
+    /// shell did not say its PATH, so where to look is not known.
+    case toolMissing(program: String, pathKnown: Bool)
+    /// The tool names another folder as its cache, or none.
+    case notToolCache(program: String, says: String)
+    /// The tool is using its cache now: try later.
+    case toolBusy(String)
+    /// The tool's command failed, or could not be asked.
+    case toolFailed(String)
 
     public var description: String {
         switch self {
@@ -634,6 +645,14 @@ public enum DiskRefusal: Equatable, Sendable, CustomStringConvertible {
             return DiskRemoveCheck.historyOnlyText(count) + "; an automatic removal leaves it."
         case .recordInUse(let path):
             return "A worktree at \(path) uses this git record, so it stays; Move back is offered instead."
+        case .toolMissing(let program, let pathKnown):
+            return pathKnown
+                ? "\(program) is not on your PATH, so its own clean cannot run."
+                : "Your login shell did not say its PATH, so \(program) cannot be found to run its own clean."
+        case .notToolCache(let program, let says):
+            return "\(program) says its cache is \(says.isEmpty ? "nowhere" : says), not this folder."
+        case .toolBusy(let why): return "In use: \(why). Try again later."
+        case .toolFailed(let why): return why
         }
     }
 
@@ -730,6 +749,8 @@ public struct DiskRemoveCheck: Equatable, Sendable {
 public struct DiskActivity: Codable, Equatable, Sendable {
     public enum Action: String, Codable, Sendable {
         case removeWorktree, cleanBuildOutput, deleteLeftover
+        /// A cache cleaned by its own tool's command (``DiskToolCache``).
+        case cleanCache
     }
 
     public var at: Date
@@ -893,6 +914,8 @@ public final class DiskActions: @unchecked Sendable {
     private let git: DiskGit
     private let mergedPulls: DiskMergedPulls
     private let owners: DiskProcesses.Reader
+    /// The process table, for a tool cache whose tool takes no lock (go).
+    private let processes: @Sendable () throws -> [DiskProcessEntry]
     private let pathOverride: [String]?
     private let loginShell: String?
     /// Read once, on first use and off the main thread: see ``userPath(home:)``.
@@ -921,6 +944,7 @@ public final class DiskActions: @unchecked Sendable {
     public init(
         home: String, git: DiskGit = .live, mergedPulls: @escaping DiskMergedPulls = DiskGitHub.live,
         owners: @escaping DiskProcesses.Reader = DiskProcesses.live,
+        processes: @escaping @Sendable () throws -> [DiskProcessEntry] = { try DiskProcesses.processTable() },
         pathDirectories: [String]? = nil,
         loginShell: String? = getpwuid(getuid()).map { String(cString: $0.pointee.pw_shell) },
         targetRoots: [String]? = nil, checkoutRoots: [String] = [], removeQuietAge: TimeInterval = 86_400,
@@ -931,6 +955,7 @@ public final class DiskActions: @unchecked Sendable {
         self.git = git
         self.mergedPulls = mergedPulls
         self.owners = owners
+        self.processes = processes
         pathOverride = pathDirectories
         self.loginShell = loginShell
         self.targetRoots = (targetRoots ?? [ProcessInfo.processInfo.environment["CARGO_TARGET_DIR"] ?? ""])
@@ -1473,6 +1498,147 @@ public final class DiskActions: @unchecked Sendable {
             alsoDelete: nil,
             &refusals, onLogged: onLogged)
         return refusals
+    }
+
+    // MARK: Clean a tool's cache
+
+    /// How long a tool's clean may run before it is stopped (a partial clean
+    /// of a cache is still a cache).
+    public static let toolCleanTimeout: TimeInterval = 600
+
+    /// What Clean on a tool cache's row would meet now: the tool found on
+    /// PATH, the tool naming this folder as its cache, and the tool not using
+    /// it. Nothing is deleted here; only the tool deletes, by its own command.
+    public func checkCleanCache(_ folder: String, tool: DiskToolCache) -> [DiskRefusal] {
+        checkToolCache(folder, tool).refusals
+    }
+
+    func checkToolCache(_ folder: String, _ tool: DiskToolCache) -> (
+        program: String?, refusals: [DiskRefusal]
+    ) {
+        var info = stat()
+        guard lstat(folder, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else {
+            return (nil, [.notToolCache(program: tool.program, says: "")])
+        }
+        guard let directories = pathDirectories() else {
+            return (nil, [.toolMissing(program: tool.program, pathKnown: false)])
+        }
+        guard
+            let program = directories.lazy.map({ $0 + "/" + tool.program }).first(where: {
+                FileManager.default.isExecutableFile(atPath: $0)
+            })
+        else { return (nil, [.toolMissing(program: tool.program, pathKnown: true)]) }
+        let locate = tool.locate
+        let asked = Self.runTool(program, locate.arguments, locate.environment, timeout: 20)
+        let named = asked.output.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard asked.status == 0 else {
+            return (
+                program,
+                [
+                    .toolFailed(
+                        "\(tool.program) \(locate.arguments.joined(separator: " ")) failed: \(Self.lastLine(named))"
+                    )
+                ]
+            )
+        }
+        guard !named.isEmpty, DiskRoots.canonical(named) == folder else {
+            return (program, [.notToolCache(program: tool.program, says: named)])
+        }
+        if let busy = toolBusy(folder, tool) { return (program, [busy]) }
+        return (program, [])
+    }
+
+    /// Whether the tool is using its cache now. uv holds a shared `flock` on
+    /// `<cache>/.lock` while it runs, so an exclusive one not granted at once
+    /// is uv at work. Go takes no lock, so any `go` command of this user
+    /// running is enough (an unreadable process table is blindness).
+    func toolBusy(_ folder: String, _ tool: DiskToolCache) -> DiskRefusal? {
+        switch tool {
+        case .uv:
+            let fd = open(folder + "/.lock", O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else {
+                // No lock file: no uv has used it yet; the prune makes one.
+                if errno == ENOENT { return nil }
+                return .toolFailed("uv's lock could not be read: \(String(cString: strerror(errno)))")
+            }
+            defer { close(fd) }
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                if errno == EWOULDBLOCK {
+                    return .toolBusy("another uv or uvx is running and holds its lock")
+                }
+                return .toolFailed("uv's lock could not be read: \(String(cString: strerror(errno)))")
+            }
+            flock(fd, LOCK_UN)
+            return nil
+        case .goBuild:
+            do {
+                let uid = getuid()
+                if let go = try processes().first(where: { $0.uid == uid && !$0.zombie && $0.name == "go" }) {
+                    return .toolBusy("go (pid \(go.pid)) is running")
+                }
+                return nil
+            } catch {
+                return .blind("\(error)")
+            }
+        }
+    }
+
+    /// Runs the tool's own clean of `folder` once every check holds again,
+    /// on the delete queue so the free space measured around it is its own,
+    /// and logs it with what the disk gave back. By hand only: no automatic
+    /// run ever calls this. A uv that waited out its lock deleted nothing and
+    /// is not logged.
+    @discardableResult
+    public func cleanCache(
+        _ folder: String, tool: DiskToolCache, onLogged: @escaping @Sendable (DiskActivity) -> Void = { _ in }
+    ) -> [DiskRefusal] {
+        let (found, refusals) = checkToolCache(folder, tool)
+        guard refusals.isEmpty, let program = found else { return refusals }
+        let run = tool.clean(folder)
+        return deletes.sync { [self] () -> [DiskRefusal] in
+            sync()
+            let before = DiskVolume.read(folder)?.free
+            let result = Self.runTool(program, run.arguments, run.environment, timeout: Self.toolCleanTimeout)
+            sync()
+            let after = DiskVolume.read(folder)?.free
+            if tool == .uv, result.status != 0, result.output.contains("waiting for lock") {
+                return [.toolBusy("another uv or uvx held its lock for \(Int(DiskToolCache.uvLockWait)) s")]
+            }
+            var entry = DiskActivity(at: now(), action: .cleanCache, path: folder, automatic: false)
+            if let before, let after { entry.freedMeasured = after - before }
+            var out: [DiskRefusal] = []
+            if result.status != 0 {
+                let failed = DiskRefusal.toolFailed(
+                    "\(tool.command) failed (exit \(result.status)): \(Self.lastLine(result.output))")
+                entry.error = failed.description
+                out.append(failed)
+            }
+            do {
+                try log.append(entry)
+            } catch {
+                entry.error =
+                    (entry.error.map { $0 + "; " } ?? "") + "could not write the activity log: \(error)"
+            }
+            onLogged(entry)
+            return out
+        }
+    }
+
+    /// A tool cache's program, run from `/` (no project file of a working
+    /// folder is read), its errors kept with its output.
+    static func runTool(
+        _ program: String, _ arguments: [String], _ environment: [String: String], timeout: TimeInterval
+    ) -> (status: Int32, output: String) {
+        DiskGit.spawn(
+            program, arguments, environment: environment, in: "/", timeout: timeout, withErrors: true)
+    }
+
+    /// The last non-empty line of a tool's output, where its error is.
+    static func lastLine(_ output: String) -> String {
+        let lines = output.split(whereSeparator: \.isNewline).map {
+            $0.trimmingCharacters(in: .whitespaces)
+        }
+        return lines.last { !$0.isEmpty } ?? "no output"
     }
 
     // MARK: Leftovers

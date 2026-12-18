@@ -52,8 +52,12 @@ public struct DiskScanCache: Sendable {
 }
 
 public struct DiskScanProgress: Equatable, Sendable {
-    /// Rows waiting to be re-sized.
+    /// Rows waiting to be sized again: those with no size yet and those whose
+    /// size is out of date.
     public var stale = 0
+    /// Rows with no size at all, links left out: what the headline's
+    /// "N to size" counts, so the footer says the same number with the same words.
+    public var unsized = 0
     public var sizing = false
     public var lastError: String?
     /// The live stream is held: the tab is open.
@@ -824,6 +828,7 @@ public final class DiskScanner: @unchecked Sendable {
 
     private func publish() {
         progress.stale = file.rows.filter(\.stale).count
+        progress.unsized = DiskTab.counted(file.rows).filter { $0.size == nil }.count
         observer(file.rows, progress)
     }
 
