@@ -26,13 +26,17 @@ final class DiskTabTests: XCTestCase {
     func testTheListIsByTouchedUntilEverySizeIsInThenBySizeOnceAndNeverAgain() {
         var order = DiskTabOrder()
         var rows = [
-            item("old-big", size: 50, touched: 100), item("new-small", size: nil, touched: 300),
-            item("mid", size: 20, touched: 200),
+            item("old-big", size: nil, touched: 100), item("new-small", size: nil, touched: 300),
+            item("mid", size: nil, touched: 200),
         ]
-        order.update(rows, progress: progress(stale: 1))
+        order.update(rows, progress: progress(stale: 3))
         XCTAssertEqual(order.ids.map { ($0 as NSString).lastPathComponent }, ["new-small", "mid", "old-big"])
         XCTAssertFalse(order.bySize)
 
+        rows[0].size = 50
+        rows[2].size = 20
+        order.update(rows, progress: progress(stale: 1))
+        XCTAssertFalse(order.bySize, "sizes arriving during the first population moved the list")
         rows[1].size = 5
         order.update(rows, progress: progress(stale: 0))
         XCTAssertEqual(order.ids.map { ($0 as NSString).lastPathComponent }, ["old-big", "mid", "new-small"])
@@ -45,6 +49,75 @@ final class DiskTabTests: XCTestCase {
         XCTAssertEqual(
             order.ids.map { ($0 as NSString).lastPathComponent }, ["old-big", "new-small", "brand-new"],
             "the open list re-sorted after its one sort")
+    }
+
+    /// An opening whose rows already carry sizes is by size from its first
+    /// draw, the rows with none after them by touched, and stays put while
+    /// the rest arrive: hundreds of unsized rows (a fleet adding worktrees)
+    /// must not hold the list by touched with blanks on top.
+    func testAnOpeningWithCachedSizesIsBySizeAtOnceWithUnsizedRowsLast() {
+        var order = DiskTabOrder()
+        var rows = [
+            item("small", size: 5, touched: 500), item("blank-new", size: nil, touched: 900),
+            item("big", size: 50, touched: 100), item("blank-old", size: nil, touched: 200),
+        ]
+        order.update(rows, progress: progress(stale: 300))
+        XCTAssertTrue(order.bySize)
+        XCTAssertEqual(
+            order.ids.map { ($0 as NSString).lastPathComponent }, ["big", "small", "blank-new", "blank-old"])
+        rows[1].size = 900
+        order.update(rows, progress: progress(stale: 299))
+        XCTAssertEqual(
+            order.ids.map { ($0 as NSString).lastPathComponent }, ["big", "small", "blank-new", "blank-old"],
+            "a size arriving moved the list")
+    }
+
+    /// A first population that the opening's pass does not finish is sorted
+    /// by size once, when the pass ends, not left by touched for ever.
+    func testAFirstPopulationIsSortedOnceWhenThePassEnds() {
+        var order = DiskTabOrder()
+        var rows = [item("a", size: nil, touched: 300), item("b", size: nil, touched: 200)]
+        order.update(rows, progress: progress(stale: 2))
+        XCTAssertFalse(order.bySize)
+        rows[1].size = 70
+        var ended = progress(stale: 1)
+        ended.passSeconds = 120
+        order.update(rows, progress: ended)
+        XCTAssertTrue(order.bySize)
+        XCTAssertEqual(order.ids.map { ($0 as NSString).lastPathComponent }, ["b", "a"])
+    }
+
+    /// The headline's total never reads as complete while rows are left out of it.
+    func testTheHeadlineSaysHowManyRowsItsTotalLeavesOut() {
+        var link = item("link", size: nil, touched: 0)
+        link.ref = .init(path: link.ref.path, kind: .worktrees, name: "link", linkTarget: "/elsewhere")
+        let rows = [item("a", size: 5, touched: 0), item("b", size: nil, touched: 0), link]
+        XCTAssertEqual(DiskTab.headlineLines(rows).label, "so far")
+        XCTAssertEqual(DiskTab.headlineLines(rows).detail, "2 rows · 1 to size")
+        XCTAssertEqual(DiskTab.headlineLines([rows[0], link]).label, "on disk")
+        XCTAssertEqual(DiskTab.headlineLines([rows[0], link]).detail, "1 row")
+    }
+
+    /// Every worktree row has a button, checked or not; a checked one says
+    /// what the check found; a cache or "other" row has none.
+    func testEveryWorktreeRowHasAnActionBeforeItsChecksAreRead() {
+        func action(worktree: Bool = true, check: DiskRemoveCheck? = nil, cleanable: Bool = false)
+            -> DiskRowAction?
+        {
+            DiskTab.rowAction(
+                worktree: worktree, check: check, cleanable: cleanable, leftovers: false, kept: false)
+        }
+        XCTAssertEqual(action()?.title, "Remove")
+        XCTAssertEqual(action(cleanable: true)?.title, "Clean")
+        XCTAssertNotEqual(action(), .remove, "an unchecked worktree drew as safe to remove")
+        let path = "/Users/alice/worktrees/x"
+        XCTAssertEqual(action(check: DiskRemoveCheck(path: path)), .remove)
+        var dirty = DiskRemoveCheck(path: path)
+        dirty.refusals = [.notMerged]
+        XCTAssertEqual(action(check: dirty), .kept)
+        XCTAssertEqual(action(check: dirty, cleanable: true), .clean)
+        XCTAssertNil(action(worktree: false))
+        XCTAssertEqual(action(worktree: false, cleanable: true), .clean)
     }
 
     /// The columns are sized from "999.9 GB" and "11mo"; no text may be wider.

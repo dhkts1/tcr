@@ -298,7 +298,7 @@ struct BulkWalk {
     }
 
     /// Package files, sampled: 90% or more hard links or full clones means a
-    /// bun or pnpm install, whose blocks belong to the package store and
+    /// bun, pnpm or uv install, whose blocks belong to the package store and
     /// which deleting frees about nothing.
     ///
     /// Only files inside packages count. The folder's own top-level files and
@@ -308,7 +308,8 @@ struct BulkWalk {
     /// `~/Library/pnpm/store`, refcount 105 to 254) real, so each 1.8 GB of
     /// clones was walked (2026-12-15). With a `.pnpm` folder the sample is
     /// taken from `.pnpm/<pkg>/node_modules/<pkg>/...`; otherwise from inside
-    /// the folder's subfolders. Symlinks are never counted. Up to 64 files
+    /// the folder's subfolders; in a virtualenv (`pyvenv.cfg`), from its
+    /// package folders (``venvPackages(under:probe:)``). Symlinks are never counted. Up to 64 files
     /// over at most 128 folders (a few `getattrlistbulk` calls), and at least
     /// 32 before deciding: fewer reads as real copies.
     static func isFromPackageCache(fd: Int32) -> Bool {
@@ -324,7 +325,9 @@ struct BulkWalk {
         // them all. The starts are each package's own folder, never the top.
         var queue: [String] = []
         var head = 0
-        if let starts = Self.subfolders(of: pnpm ? ".pnpm" : ".", under: top, probe: &probe) {
+        if faccessat(top, "pyvenv.cfg", F_OK, AT_SYMLINK_NOFOLLOW) == 0 {
+            queue = Self.venvPackages(under: top, probe: &probe)
+        } else if let starts = Self.subfolders(of: pnpm ? ".pnpm" : ".", under: top, probe: &probe) {
             queue = starts.map { pnpm ? ".pnpm/" + $0 + "/node_modules" : $0 }
         }
         var files = 0
@@ -348,6 +351,26 @@ struct BulkWalk {
             close(directory)
         }
         return files >= 32 && shared * 10 >= files * 9
+    }
+
+    /// A virtualenv's package folders, `lib/python*/site-packages/<pkg>`.
+    ///
+    /// uv clones each package file from its cache, but writes the venv's
+    /// `bin/` scripts and each `*.dist-info` folder itself, and a venv lists
+    /// those first: sampling from the top read only them, so all 1431 venvs on
+    /// a live Mac read as real copies and none was ever sized (2026-12-18),
+    /// while measured ones of 157, 228 and 705 MB freed 1 to 2% of that.
+    private static func venvPackages(under top: Int32, probe: inout BulkWalk) -> [String] {
+        var out: [String] = []
+        for python in subfolders(of: "lib", under: top, probe: &probe) ?? [] where python.hasPrefix("python")
+        {
+            let site = "lib/" + python + "/site-packages"
+            for name in subfolders(of: site, under: top, probe: &probe) ?? []
+            where !name.hasSuffix(".dist-info") && name != "__pycache__" {
+                out.append(site + "/" + name)
+            }
+        }
+        return out
     }
 
     /// The names of the folders in `path` (relative to `top`).

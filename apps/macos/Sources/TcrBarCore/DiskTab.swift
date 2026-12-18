@@ -105,6 +105,34 @@ public enum DiskTab {
             .reduce(0) { $0 + max($1.freedMeasured ?? 0, 0) }
     }
 
+    /// The two lines beside the headline's total: "on disk" over the row
+    /// count when every row has a size, else "so far" and how many rows the
+    /// total leaves out, so a total missing rows never reads as complete.
+    public static func headlineLines(_ rows: [DiskItem]) -> (label: String, detail: String) {
+        let counted = counted(rows)
+        let unsized = counted.filter { $0.size == nil }.count
+        let rows = counted.count == 1 ? "1 row" : "\(counted.count) rows"
+        return unsized == 0 ? ("on disk", rows) : ("so far", "\(rows) · \(unsized) to size")
+    }
+
+    /// A row's one action button, or `nil` for none (a cache or "other",
+    /// shown only). A worktree whose checks were not read yet still gets
+    /// one, in the plain style: pressing it reads everything first and shows
+    /// the confirm or the reasons it stays. The checks are read in one batch
+    /// for the first rows of an opening only, so waiting for them left every
+    /// other worktree with no button at all (2026-12-18, "nothing clickable").
+    public static func rowAction(
+        worktree: Bool, check: DiskRemoveCheck?, cleanable: Bool, leftovers: Bool, kept: Bool
+    ) -> DiskRowAction? {
+        if kept { return .clean }
+        if worktree, let check {
+            if check.removable { return .remove }
+            return !check.owners.isEmpty || !cleanable ? .kept : .clean
+        }
+        if worktree { return .unchecked(cleanable: cleanable) }
+        return cleanable || leftovers ? .clean : nil
+    }
+
     /// The rows that carry a size: a link row stands for a row listed elsewhere.
     public static func counted(_ items: [DiskItem]) -> [DiskItem] {
         items.filter { $0.ref.linkTarget == nil }
@@ -118,12 +146,38 @@ public enum DiskTab {
     }
 }
 
+/// A Disk row's action button: Remove for a worktree that may go, Kept for
+/// one that stays (it opens the reasons), Clean for build output or
+/// leftovers, and for a worktree not checked yet, Clean or Remove in the
+/// plain style, checked when pressed.
+public enum DiskRowAction: Equatable, Sendable {
+    case remove, kept, clean
+    case unchecked(cleanable: Bool)
+
+    public var title: String {
+        switch self {
+        case .remove: return "Remove"
+        case .kept: return "Kept"
+        case .clean: return "Clean"
+        case .unchecked(let cleanable): return cleanable ? "Clean" : "Remove"
+        }
+    }
+}
+
 /// The list's order, which moves at most once per opening (Gil, 2026-12-15:
-/// no layout shifts). Until every row has a size the list is by last touched,
-/// so a row's place does not depend on a number still arriving; the first time
-/// every row has one it is re-sorted by size, once. After that a new size
+/// no layout shifts). An opening whose rows already carry sizes (from the
+/// cache) is by size from its first draw: largest first, rows with no size
+/// yet after them by last touched, so the place of a size still arriving is
+/// already fixed. Only a list with no size at all (the very first population)
+/// starts by last touched, and is re-sorted by size once, when every row has
+/// a size or the opening's sizing pass has ended. After that a new size
 /// updates its row in place, a new row is added at the end and a gone row
 /// leaves.
+///
+/// Waiting for every row to be sized was the old rule, and on a Mac where
+/// agents add worktrees all day it never came: 222 of 505 rows had no size
+/// after three days, so the list stayed by touched with skeletons on top and
+/// the worktree checks behind Remove and Clean never ran (2026-12-18).
 public struct DiskTabOrder: Equatable, Sendable {
     public private(set) var ids: [String] = []
     public private(set) var bySize = false
@@ -131,11 +185,13 @@ public struct DiskTabOrder: Equatable, Sendable {
     public init() {}
 
     public mutating func update(_ items: [DiskItem], progress: DiskScanProgress) {
+        let anySized = items.contains { $0.size != nil }
         let complete =
             items.allSatisfy { $0.size != nil || $0.ref.linkTarget != nil }
             || (progress.stale == 0 && !progress.sizing)
+            || progress.passSeconds != nil
         let present = Set(items.map(\.id))
-        if !bySize, complete, !items.isEmpty {
+        if !bySize, (ids.isEmpty && anySized) || (complete && !items.isEmpty) {
             ids = Self.sorted(items, bySize: true)
             bySize = true
             return

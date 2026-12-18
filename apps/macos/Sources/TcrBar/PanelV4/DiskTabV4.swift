@@ -550,7 +550,7 @@ struct DiskTabV4: View {
 
     private var headline: some View {
         let total = filter.map { totals[$0] ?? 0 } ?? totals.values.reduce(0, +)
-        let counted = DiskTab.counted(controller.items).filter { filter == nil || $0.ref.kind == filter }
+        let lines = DiskTab.headlineLines(controller.items.filter { filter == nil || $0.ref.kind == filter })
         return HStack(alignment: .bottom, spacing: V4.diskHeadGap) {
             Text(DiskTab.sizeText(total))
                 .font(V4.font(V4.diskBigSize, .bold))
@@ -558,16 +558,12 @@ struct DiskTabV4: View {
                 .fixedSize()
                 .frame(minWidth: V4.diskBigMinWidth, alignment: .leading)
             VStack(alignment: .leading, spacing: V4.diskHeadLineGap) {
-                Text(firstFillDone ? "on disk" : "so far")
+                Text(lines.label)
                     .font(V4.font(V4.diskLabSize))
                     .foregroundStyle(Tok.dim)
-                Text(
-                    firstFillDone
-                        ? "\(counted.count) rows"
-                        : "sizing \(sizedCount) of \(DiskTab.counted(controller.items).count)"
-                )
-                .font(V4.font(V4.diskLabSmallSize))
-                .foregroundStyle(Tok.mute)
+                Text(lines.detail)
+                    .font(V4.font(V4.diskLabSmallSize))
+                    .foregroundStyle(Tok.mute)
             }
             Spacer(minLength: 0)
             if let volume = controller.volume {
@@ -986,23 +982,19 @@ extension DiskTabV4 {
         return out
     }
 
-    /// The row's one action: Remove for a worktree that may go, Kept for one
-    /// that stays (it opens the reasons), Clean for build output or leftovers,
+    /// The row's one action (``DiskTab/rowAction(worktree:check:cleanable:leftovers:kept:)``):
     /// nothing for a cache or "other" (shown only, never deleted).
     @ViewBuilder
     fileprivate func actionCell(_ item: DiskItem) -> some View {
-        let worktree = DiskController.isWorktree(item, roots: controller.roots)
-        let check = controller.removeChecks[item.id]
-        let cleanable = !DiskController.cleanFolders(item).isEmpty && item.ref.kind != .caches
-        let leftovers = controller.leftoversRoot(item) != nil
-        if controller.keptTombstone(item) != nil {
-            actionButton("Clean", style: .clean, item)
-        } else if worktree, let check, check.removable {
-            actionButton("Remove", style: .remove, item)
-        } else if worktree, let check, !check.owners.isEmpty || !cleanable {
-            actionButton("Kept", style: .held, item)
-        } else if (worktree && check != nil) || (!worktree && cleanable) || leftovers {
-            actionButton("Clean", style: .clean, item)
+        let action = DiskTab.rowAction(
+            worktree: DiskController.isWorktree(item, roots: controller.roots),
+            check: controller.removeChecks[item.id],
+            cleanable: !DiskController.cleanFolders(item).isEmpty && item.ref.kind != .caches,
+            leftovers: controller.leftoversRoot(item) != nil,
+            kept: controller.keptTombstone(item) != nil)
+        if let action {
+            actionButton(
+                action.title, style: action == .remove ? .remove : action == .kept ? .held : .clean, item)
         }
     }
 

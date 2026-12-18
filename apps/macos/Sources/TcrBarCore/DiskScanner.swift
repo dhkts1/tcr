@@ -335,6 +335,18 @@ public final class DiskScanner: @unchecked Sendable {
         apply(rows: rows, rescanRoots: rescan)
     }
 
+    /// The order a pass would size the stale rows in, with nothing sized (tests).
+    func claimOrder() -> [String] {
+        state.sync {
+            loadIfNeeded()
+            refresh()
+            var out: [String] = []
+            while let next = claimNext() { out.append(next.id) }
+            claimed.removeAll()
+            return out
+        }
+    }
+
     /// Holds the scanner's queue for `seconds`, as a long step would (tests).
     func occupyQueue(for seconds: TimeInterval) {
         state.async { Thread.sleep(forTimeInterval: seconds) }
@@ -496,8 +508,11 @@ public final class DiskScanner: @unchecked Sendable {
 
     // MARK: Sizing
 
-    /// Visible rows first, then payoff (caches and leftovers, target roots,
-    /// worktrees, checkouts); a row a live event named within ``settle`` waits.
+    /// Rows with no size at all first, then visible rows, then payoff (caches
+    /// and leftovers, target roots, worktrees, checkouts); a row a live event
+    /// named within ``settle`` waits. A row with no size shows a blank where
+    /// a stale one still shows a figure, so refreshing 470 stale sizes ahead
+    /// of 222 blanks (a live Mac, 2026-12-18) left the blanks for ever.
     private func claimNext(now: Date = Date()) -> DiskItem? {
         // "other" subtracts the sizes of its root's other rows, so it waits
         // until none of them is stale or being sized.
@@ -522,7 +537,9 @@ public final class DiskScanner: @unchecked Sendable {
             case .worktrees: base = 2
             case .checkouts: base = 3
             }
-            return visible.contains(row.id) ? base : 10 + base
+            // Never read: first. A row read once and failed is not, or it would lead every pass.
+            return (row.size == nil && row.scannedAt == nil ? 0 : 100) + (visible.contains(row.id) ? 0 : 10)
+                + base
         }
         guard let next = candidates.min(by: { rank($0) < rank($1) }) else { return nil }
         claimed.insert(next.id)
