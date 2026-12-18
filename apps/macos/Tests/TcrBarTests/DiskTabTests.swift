@@ -149,7 +149,7 @@ final class DiskTabTests: XCTestCase {
         progress.live = true
         progress.stale = 12
         XCTAssertEqual(DiskTab.footerLeading(roots: 8, progress: progress), "watching 8 roots · live")
-        XCTAssertEqual(DiskTab.footerTrailing(progress), "12 to size")
+        XCTAssertEqual(DiskTab.footerTrailing(progress), "12 to refresh")
         progress.sizedThisPass = 375
         progress.passSeconds = 6.54
         XCTAssertEqual(DiskTab.footerTrailing(progress), "sized 375 in 6.5 s")
@@ -160,6 +160,27 @@ final class DiskTabTests: XCTestCase {
         XCTAssertEqual(DiskTab.footerTrailing(progress, kept: 2), "2 tombstones kept aside")
         last.error = "Permission denied"
         XCTAssertEqual(DiskTab.footerTrailing(progress, last: last), "delete failed: Permission denied")
+    }
+
+    /// "N to size" in the footer is the headline's number: rows with no size
+    /// at all. Rows whose size is only out of date are "to refresh", never
+    /// "to size" (the render of 2026-12-18 read "210 to size" over "470 to size").
+    func testTheFooterAndTheHeadlineCountTheSameRowsToSize() {
+        var rows = (0..<5).map { index in
+            DiskItem(
+                ref: .init(path: "/Users/alice/worktrees/w\(index)", kind: .worktrees, name: "w\(index)"),
+                touched: .distantPast)
+        }
+        rows[0].size = 1_000
+        rows[1].size = 2_000
+        rows[2].size = 3_000
+        var progress = DiskScanProgress()
+        progress.stale = 5
+        progress.unsized = DiskTab.counted(rows).filter { $0.size == nil }.count
+        XCTAssertEqual(DiskTab.headlineLines(rows).detail, "5 rows · 2 to size")
+        XCTAssertEqual(DiskTab.footerTrailing(progress), "2 to size")
+        progress.unsized = 0
+        XCTAssertEqual(DiskTab.footerTrailing(progress), "5 to refresh")
     }
 
     @MainActor

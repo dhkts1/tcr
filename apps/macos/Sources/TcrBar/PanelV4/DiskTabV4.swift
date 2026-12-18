@@ -333,6 +333,16 @@ final class DiskController: ObservableObject {
         }
         busy = true
         let actions = liveActions
+        if let tool = DiskToolCache.of(item.ref, roots: roots) {
+            Task {
+                let refusals = await Task.detached(priority: .userInitiated) {
+                    actions.checkCleanCache(item.id, tool: tool)
+                }.value
+                sheet = .cacheClean(item, tool, refusals: refusals)
+                busy = false
+            }
+            return
+        }
         let worktree = Self.isWorktree(item, roots: roots)
         let folders = Self.cleanFolders(item)
         let holder = Self.cleanHolder(item)
@@ -415,6 +425,10 @@ final class DiskController: ObservableObject {
                 case .kept(let item, let kept, _, _):
                     let refusals = actions.deleteKept(kept.path, roots: folders, onLogged: done)
                     return refusals.isEmpty ? nil : .kept(item, kept, refusals: refusals)
+                case .cacheClean(let item, let tool, let shown):
+                    guard shown.isEmpty else { return nil }
+                    let refusals = actions.cleanCache(item.id, tool: tool, onLogged: done)
+                    return refusals.isEmpty ? nil : .cacheClean(item, tool, refusals: refusals)
                 case .refused:
                     return nil
                 }
@@ -471,6 +485,8 @@ enum DiskSheet: Equatable {
     /// A tombstone kept aside: a confirm, or (with refusals) why it stays.
     /// `historyOnly`: commits only its reflog reaches (nil: unknown).
     case kept(DiskItem, DiskKeptTombstone, refusals: [DiskRefusal], historyOnly: Int? = 0)
+    /// A cache its own tool cleans: a confirm, or (with refusals) why not now.
+    case cacheClean(DiskItem, DiskToolCache, refusals: [DiskRefusal])
 
     static func == (a: DiskSheet, b: DiskSheet) -> Bool {
         switch (a, b) {
@@ -482,6 +498,8 @@ enum DiskSheet: Equatable {
             return x == y && e == f && s == t
         case (.kept(let x, let k, let r, let h), .kept(let y, let l, let s, let i)):
             return x == y && k == l && r == s && h == i
+        case (.cacheClean(let x, let t, let r), .cacheClean(let y, let u, let s)):
+            return x == y && t == u && r == s
         default: return false
         }
     }
@@ -983,13 +1001,15 @@ extension DiskTabV4 {
     }
 
     /// The row's one action (``DiskTab/rowAction(worktree:check:cleanable:leftovers:kept:)``):
-    /// nothing for a cache or "other" (shown only, never deleted).
+    /// Clean for a cache its own tool cleans (``DiskToolCache``), nothing for
+    /// any other cache or "other" (shown only, never deleted).
     @ViewBuilder
     fileprivate func actionCell(_ item: DiskItem) -> some View {
         let action = DiskTab.rowAction(
             worktree: DiskController.isWorktree(item, roots: controller.roots),
             check: controller.removeChecks[item.id],
-            cleanable: !DiskController.cleanFolders(item).isEmpty && item.ref.kind != .caches,
+            cleanable: (!DiskController.cleanFolders(item).isEmpty && item.ref.kind != .caches)
+                || DiskToolCache.of(item.ref, roots: controller.roots) != nil,
             leftovers: controller.leftoversRoot(item) != nil,
             kept: controller.keptTombstone(item) != nil)
         if let action {
