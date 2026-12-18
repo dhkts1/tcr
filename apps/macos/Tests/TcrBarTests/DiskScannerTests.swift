@@ -347,6 +347,42 @@ final class DiskScannerTests: XCTestCase {
         XCTAssertFalse(DiskScanner.isFromPackageCache(real))
     }
 
+    /// A uv venv: scripts in `bin/` and `*.dist-info` written by uv, listed
+    /// first, and every package file a clone of uv's cache. It is a package
+    /// cache install; the same venv with real package files is not.
+    func testAUvVenvOfCacheClonesIsFlaggedThoughItsScriptsAreReal() throws {
+        func venv(_ path: String, clones: Bool) throws {
+            try write(path + "/pyvenv.cfg", bytes: 0, text: "home = /usr/bin\n")
+            for index in 0..<60 { try write(path + "/bin/tool\(index)", bytes: 512) }
+            let site = path + "/lib/python3.12/site-packages"
+            for index in 0..<40 {
+                try write(site + "/pkg\(index)-1.0.dist-info/METADATA", bytes: 512)
+                try write(site + "/pkg\(index)-1.0.dist-info/RECORD", bytes: 512)
+                let file = site + "/pkg\(index)/__init__.py"
+                guard clones else {
+                    try write(file, bytes: 4096)
+                    continue
+                }
+                let cached = root + "/uv-cache/\(index)/__init__.py"
+                try write(cached, bytes: 64 * 1024)
+                try FileManager.default.createDirectory(
+                    atPath: (file as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+                let cp = Process()
+                cp.executableURL = URL(fileURLWithPath: "/bin/cp")
+                cp.arguments = ["-c", cached, file]
+                try cp.run()
+                cp.waitUntilExit()
+                XCTAssertEqual(cp.terminationStatus, 0)
+            }
+        }
+        try venv(root + "/uv/.venv", clones: true)
+        XCTAssertTrue(
+            DiskScanner.isFromPackageCache(root + "/uv/.venv"),
+            "a uv venv of cache clones read as real copies")
+        try venv(root + "/pip/.venv", clones: false)
+        XCTAssertFalse(DiskScanner.isFromPackageCache(root + "/pip/.venv"))
+    }
+
     func testTheCacheIsSmallAndRoundTrips() throws {
         try makeCheckout(root + "/worktrees/repo")
         for index in 0..<20 { try write(root + "/caches/c\(index)/x", bytes: 100) }
@@ -422,6 +458,22 @@ final class DiskScannerTests: XCTestCase {
         XCTAssertFalse(counting.take().isEmpty, "an ordinary pass did not re-size the stale row")
     }
 
+    /// A row with no size is sized before a stale one, whatever their kinds
+    /// and names: a blank waits behind no refresh of a figure already shown.
+    func testARowWithNoSizeIsSizedBeforeAStaleOne() throws {
+        let old = root + "/worktrees/a-old"
+        try makeCheckout(old)
+        let counting = CountingSize()
+        scanner(counting).tick(budget: 60)
+        let new = root + "/worktrees/z-new"
+        try makeCheckout(new)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(5)], ofItemAtPath: old + "/target")
+        let order = scanner(counting).claimOrder()
+        XCTAssertEqual(order.first, new, "\(order)")
+        XCTAssertTrue(order.contains(old), "the stale row was not claimed at all: \(order)")
+    }
+
     /// A row whose size cannot be read counts as done for the first
     /// population, which would otherwise run every minute for ever.
     func testAFailedReadEndsTheFirstPopulation() throws {
@@ -435,19 +487,22 @@ final class DiskScannerTests: XCTestCase {
     }
 
     /// The app side: the slice runs only with the tab closed and shown in
-    /// Settings, and stops for good once the population is done. Read at
-    /// the source, since the app target is not linked here.
-    func testTheFirstFillRunsClosedTabOnlyAndStopsOnceDone() throws {
+    /// Settings, every minute while a row has no size and every hour once all
+    /// have, never stopping for good (new worktrees keep coming). Read at the
+    /// source, since the app target is not linked here.
+    func testTheFirstFillRunsClosedTabOnlyAndRearmsForNewRows() throws {
         let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../Sources/TcrBar").standardized
         let fill = try String(contentsOf: app.appendingPathComponent("DiskFirstFill.swift"), encoding: .utf8)
         XCTAssertTrue(fill.contains("guard !running, tabs.showsDisk, !DiskController.isOpen else { return }"))
         XCTAssertTrue(fill.contains("scanner.tick(budget: slice, unsizedOnly: true)"))
-        XCTAssertTrue(fill.contains("guard !defaults.bool(forKey: Self.doneKey) else { return }"))
+        XCTAssertFalse(fill.contains("doneKey"), "a done flag stops the fill for good")
         XCTAssertFalse(fill.contains("DiskLiveStream"), "the first fill holds no event stream")
-        let invalidate = try XCTUnwrap(fill.range(of: "if populated || slices >= Self.maxSlices {"))
-        XCTAssertNotNil(
-            fill.range(of: "scheduler.invalidate()", range: invalidate.upperBound..<fill.endIndex))
+        XCTAssertTrue(
+            fill.contains(
+                "schedule(every: populated || slices >= Self.maxSlices ? Self.checkInterval : Self.fillInterval)"
+            ))
+        XCTAssertTrue(fill.contains("static let checkInterval: TimeInterval = 3_600"))
     }
 
     /// With the tab open, a change on disk reaches its row through the
