@@ -4243,8 +4243,9 @@ async fn handle_request(
     //    warm prompt cache, which is what `switch_warning` tells the client a move costs.
     //  - Sonnet 5.5 and Haiku 5.5 keep it on another seat in the minting account's org, and on an
     //    account in another org DROP it silently: a 200, no error, the earlier reasoning gone,
-    //    and nothing for the client to recover from. Hence the release below prefers a same-org
-    //    seat for those two (`same_org_release`, `crate::base::model::thinking_is_org_bound`).
+    //    and nothing for the client to recover from. Opus 5.6 and Sonnet 5.6 are documented to
+    //    do the same. Hence the release below prefers a same-org seat for all four
+    //    (`same_org_release`, `crate::base::model::thinking_is_org_bound`).
     //
     // The advisor and thread-state rejections are not fatal. Claude Code recovers from each in
     // one extra round trip: it strips the advisor blocks, or replays the full history as a new

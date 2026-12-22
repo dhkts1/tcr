@@ -242,8 +242,9 @@ the next request takes the normal pick above and is re-pinned where it lands, lo
 `affinity: re-pin session … (cache cold: idle Ns)`. Without this, a conversation resumed
 after a break went back to the account it started on, over one whose week was about to
 expire unspent. The thinking hold is released this way only for a model whose thinking reads
-on any account (Opus 5.5). An advisor result, server-side thread state, or Sonnet 5.5 and
-Haiku 5.5 thinking stays held, because another account cannot read it.
+on any account (Opus 5.5). An advisor result, server-side thread state, or Opus 5.6,
+Sonnet 5.6, Sonnet 5.5 and Haiku 5.5 thinking stays held, because another organization cannot
+read it.
 
 ### Session-affinity pins survive a restart
 
