@@ -77,16 +77,18 @@ pub(crate) fn is_openai_model_id(model: &str) -> bool {
 /// `(model-id prefix, input USD/MTok, output USD/MTok, cache read USD/MTok)`,
 /// transcribed from Anthropic's published first-party API rates (the
 /// `claude-api` reference table, cached 2026-06-24; the Opus 5.5, Sonnet 5.5,
-/// Fable 5.1 and Mythos 5.1 rows from the same table cached 2026-09-25). Order
-/// is irrelevant: [`PricingTable::lookup`] takes the LONGEST matching prefix,
+/// Fable 5.1 and Mythos 5.1 rows from the same table cached 2026-09-25; the
+/// Opus 5.6, Sonnet 5.6, Haiku 5.5, Fable 5.2 and Mythos 5.2 rows, and the
+/// Sonnet 5.5 cache read, from the one cached 2026-12-10). Order is
+/// irrelevant: [`PricingTable::lookup`] takes the LONGEST matching prefix,
 /// not the first.
 ///
 /// The fourth field is `None` where the cache read is the usual tenth of input
-/// ([`CACHE_READ_MULTIPLIER`]). Opus 5.5 and Fable 5.1 publish their own read
-/// rate, a smaller fraction ($0.20 on $4 input, $0.25 on $10). Deriving it
-/// would double the price of an Opus 5.5 cache read, and cache reads are about
-/// half of what this fleet spends. Cache writes keep the 1.25x and 2x
-/// multipliers on every row.
+/// ([`CACHE_READ_MULTIPLIER`]). The 5.5 and 5.6 Opus and Sonnet rows and Fable
+/// and Mythos 5.1 and 5.2 publish their own read rate, a smaller fraction
+/// ($0.20 on $4 input, $0.10 on $2). Deriving it would double the price of an
+/// Opus 5.6 cache read, and cache reads are about half of what this fleet
+/// spends. Cache writes keep the 1.25x and 2x multipliers on every row.
 ///
 /// **Every row here has a source.** Models Anthropic still lists as active but
 /// whose rates are not in that table — `claude-opus-4-5`, `claude-sonnet-4-5`
@@ -96,25 +98,33 @@ pub(crate) fn is_openai_model_id(model: &str) -> bool {
 /// tell from a right one. `docs/configuration.md` documents the `pricing`
 /// override as the way to add one.
 ///
-/// Two known under-counts, both from facts this proxy cannot see in a response:
-/// Bedrock/Vertex are partner-operated at separate rates (irrelevant here — the
-/// fleet is first-party), and Opus 5 **fast mode** bills at $10/$50 rather than
-/// $5/$25. Fast mode is reported in `usage.speed`, which nothing in this crate
-/// parses yet, so a fast-mode request is priced as standard and reads low.
+/// Three known under-counts. Two come from facts this proxy cannot see in a
+/// response: Bedrock/Vertex are partner-operated at separate rates (irrelevant
+/// here — the fleet is first-party), and Opus 5 **fast mode** bills at $10/$50
+/// rather than $5/$25. Fast mode is reported in `usage.speed`, which nothing in
+/// this crate parses yet, so a fast-mode request is priced as standard and reads
+/// low. The third is a row holding one rate card: Haiku 5.5 bills $0.50/$2.50
+/// for a prompt over 100K tokens, and its row is the $0.10/$0.50 card, so such a
+/// request reads at a fifth of its price.
 const TABLE: &[(&str, f64, f64, Option<f64>)] = &[
+    ("claude-fable-5-2", 8.0, 40.0, Some(0.20)),
+    ("claude-mythos-5-2", 8.0, 40.0, Some(0.20)),
     ("claude-fable-5-1", 10.0, 50.0, Some(0.25)),
     ("claude-fable-5", 10.0, 50.0, None),
-    // Project Glasswing's Fable 5 and 5.1: same capabilities, same pricing, different id.
+    // Project Glasswing's Fable models: same capabilities, same pricing, different id.
     ("claude-mythos-5-1", 10.0, 50.0, Some(0.25)),
     ("claude-mythos-5", 10.0, 50.0, None),
+    ("claude-opus-5-6", 4.0, 20.0, Some(0.20)),
     ("claude-opus-5-5", 4.0, 20.0, Some(0.20)),
     ("claude-opus-5", 5.0, 25.0, None),
     ("claude-opus-4-8", 5.0, 25.0, None),
     ("claude-opus-4-7", 5.0, 25.0, None),
     ("claude-opus-4-6", 5.0, 25.0, None),
-    ("claude-sonnet-5-5", 2.0, 10.0, None),
+    ("claude-sonnet-5-6", 2.0, 10.0, Some(0.10)),
+    ("claude-sonnet-5-5", 2.0, 10.0, Some(0.10)),
     ("claude-sonnet-5", 2.0, 10.0, None),
     ("claude-sonnet-4-6", 3.0, 15.0, None),
+    ("claude-haiku-5-5", 0.10, 0.50, None),
     ("claude-haiku-4-5", 1.0, 5.0, None),
 ];
 
@@ -339,6 +349,33 @@ mod tests {
         assert_eq!(cost_nanos(&fable, 0, 0, 0, 1_000_000, 0), 250_000_000);
         let fable_5 = table().lookup("claude-fable-5").expect("in the table");
         assert_eq!(fable_5.cache_read, 1.0, "fable-5 keeps 0.1x input");
+    }
+
+    /// The 5.6, Haiku 5.5 and Fable 5.2 rows, read rate included. Each id is one
+    /// a shorter prefix (`claude-opus-5`, `claude-sonnet-5`, `claude-fable-5`)
+    /// would otherwise price, or nothing would.
+    #[test]
+    fn the_newest_models_are_priced_by_their_own_rows() {
+        let expected = [
+            ("claude-opus-5-6", 4.0, 20.0, 0.20),
+            ("claude-sonnet-5-6", 2.0, 10.0, 0.10),
+            ("claude-sonnet-5-5", 2.0, 10.0, 0.10),
+            ("claude-haiku-5-5", 0.10, 0.50, 0.01),
+            ("claude-fable-5-2", 8.0, 40.0, 0.20),
+            ("claude-mythos-5-2", 8.0, 40.0, 0.20),
+        ];
+        for (model, input, output, cache_read) in expected {
+            let price = table()
+                .lookup(model)
+                .unwrap_or_else(|| panic!("{model} must be priced"));
+            assert_eq!(price.input, input, "{model} input rate");
+            assert_eq!(price.output, output, "{model} output rate");
+            assert!(
+                (price.cache_read - cache_read).abs() < 1e-12,
+                "{model} cache read rate: {}",
+                price.cache_read
+            );
+        }
     }
 
     /// Every model id the cached Anthropic reference prices is priced here, at

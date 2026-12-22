@@ -168,6 +168,7 @@ async fn a_cold_opus_conversation_is_not_held_by_its_thinking() {
     manager.record_bound_tokens(&signed("sig_cold_opus"), 0, two_hours_ago);
     manager.record_bound_tokens(&signed("sig_cold_sonnet"), 0, two_hours_ago);
     manager.record_bound_tokens(&signed("sig_warm_opus"), 0, crate::now_ms());
+    manager.record_bound_tokens(&signed("sig_cold_opus_5_6"), 0, two_hours_ago);
     let served_by = |n: usize| seen.lock().expect("recorder")[n].clone();
 
     let (status, _) = drive_conversation(
@@ -208,6 +209,22 @@ async fn a_cold_opus_conversation_is_not_held_by_its_thinking() {
         served_by(2).contains("at-aaaaaaaaaaaa"),
         "a warm Opus conversation keeps its hold: got {}",
         served_by(2)
+    );
+
+    let (status, _) = drive_conversation(
+        Arc::clone(&manager),
+        &thinking_turn_body_for(
+            "claude-opus-5-6",
+            "sess-cold-opus-5-6",
+            &["sig_cold_opus_5_6"],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        served_by(3).contains("at-aaaaaaaaaaaa"),
+        "Opus 5.6 thinking is dropped off its org, so even cold it stays held: got {}",
+        served_by(3)
     );
 }
 
@@ -1007,14 +1024,56 @@ async fn a_sonnet_5_5_release_with_no_same_org_seat_takes_the_ordinary_pick() {
     );
 }
 
+/// Claude Code's two newest models keep thinking inside the organization that made it, as
+/// Sonnet 5.5 does, so their release is steered the same way.
+#[tokio::test]
+async fn a_released_5_6_conversation_goes_to_a_same_org_seat() {
+    for model in ["claude-opus-5-6", "claude-sonnet-5-6"] {
+        let served = released_turn_served_by(model, false).await;
+        assert!(
+            served.contains("at-cccccccccccc"),
+            "{model} is served by carol, alice's organization: {served}"
+        );
+    }
+}
+
 /// The mid-request release site: alice holds the conversation, her upstream answers a
 /// `rejected` 429 during the request, and the request (no session key, so no warning) is
 /// released inside it. Sonnet 5.5 goes to carol, alice's organization, not to bob.
 #[tokio::test]
 async fn a_sonnet_5_5_conversation_released_mid_request_goes_to_a_same_org_seat() {
+    let seen = released_mid_request_seen("claude-sonnet-5-5", false, 3600).await;
+    assert!(
+        seen[1].contains("at-cccccccccccc"),
+        "served by carol, alice's organization: {}",
+        seen[1]
+    );
+}
+
+/// A spent account does not make an Opus 5.6 conversation wait, even with a reset close
+/// enough that the prompt cache would still be warm (200 s) and no seat left in its
+/// organization: it moves to bob in the same request, and loses the earlier thinking.
+#[tokio::test]
+async fn a_spent_opus_5_6_conversation_moves_across_organizations_rather_than_waiting() {
+    let seen = released_mid_request_seen("claude-opus-5-6", true, 200).await;
+    assert!(
+        seen[1].contains("at-bbbbbbbbbbbb"),
+        "served by bob, the only account left: {}",
+        seen[1]
+    );
+}
+
+/// The `authorization` of each upstream call for one turn of a `model` conversation bound to
+/// alice, whose upstream answers a `rejected` 429 with a 5-hour reset `reset_in_secs` away;
+/// every other account answers 200. Asserts the turn was served in that one request.
+async fn released_mid_request_seen(
+    model: &str,
+    carol_disabled: bool,
+    reset_in_secs: i64,
+) -> Vec<String> {
     let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let recorder = Arc::clone(&seen);
-    let reset = (crate::now_ms() / 1000 + 3600).to_string();
+    let reset = (crate::now_ms() / 1000 + reset_in_secs).to_string();
     let upstream = Router::new().fallback(move |req: Request| {
             let (recorder, reset) = (Arc::clone(&recorder), reset.clone());
             async move {
@@ -1032,7 +1091,7 @@ async fn a_sonnet_5_5_conversation_released_mid_request_goes_to_a_same_org_seat(
                     return Response::builder()
                         .status(StatusCode::TOO_MANY_REQUESTS)
                         .header(CONTENT_TYPE, "application/json")
-                        .header("retry-after", "3600")
+                        .header("retry-after", reset_in_secs.to_string())
                         .header("anthropic-ratelimit-unified-status", "rejected")
                         .header("anthropic-ratelimit-unified-5h-status", "rejected")
                         .header("anthropic-ratelimit-unified-5h-utilization", "1.0")
@@ -1051,8 +1110,10 @@ async fn a_sonnet_5_5_conversation_released_mid_request_goes_to_a_same_org_seat(
             }
         });
     let addr = stub::http(upstream);
-    let manager =
-        Manager::with_live_refresher(two_orgs_over(&format!("http://{addr}"), false), None);
+    let manager = Manager::with_live_refresher(
+        two_orgs_over(&format!("http://{addr}"), carol_disabled),
+        None,
+    );
     manager.record_bound_tokens(
         &[(BoundTokenKind::ThinkingSignature, "sig_held".to_string())],
         0,
@@ -1061,7 +1122,7 @@ async fn a_sonnet_5_5_conversation_released_mid_request_goes_to_a_same_org_seat(
     let body = with_body_field(
         &thinking_turn_body("sess-org-mid", &["sig_held"]),
         "model",
-        serde_json::json!("claude-sonnet-5-5"),
+        serde_json::json!(model),
     );
 
     let (status, response) = drive_unkeyed(Arc::clone(&manager), &body, &[]).await;
@@ -1078,11 +1139,7 @@ async fn a_sonnet_5_5_conversation_released_mid_request_goes_to_a_same_org_seat(
         "alice refused it, then one account served it"
     );
     assert!(seen[0].contains("at-aaaaaaaaaaaa"), "alice was asked first");
-    assert!(
-        seen[1].contains("at-cccccccccccc"),
-        "served by carol, alice's organization: {}",
-        seen[1]
-    );
+    seen
 }
 
 /// `body` with one top-level field set, for the two places a request names thread state.

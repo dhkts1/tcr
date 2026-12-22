@@ -7,14 +7,16 @@
 //! PINNED to. An advisor result or server-side thread state is unusable off its minting
 //! account, so a sibling answers the first request with a 400 or a 404.
 //!
-//! A thinking signature from a 5.5 model is not rejected, and what happens to it depends on the
-//! model (measured 2026-10-10, replaying one block unchanged on another account; September's
-//! logs counted 170 thinking 400s). Opus 5.5 keeps the block on any account. Sonnet 5.5 and Haiku 5.5 keep it on
-//! another seat in the minting account's organization and, on an account in another
-//! organization, drop it silently with a 200: no error, and the conversation's earlier reasoning
-//! is gone. So a release prefers a same-organization seat for those two models
-//! ([`Manager::outside_org_of`], `proxy::same_org_release`), and for every model the hold is also
-//! what keeps the prompt cache warm.
+//! A thinking signature from a 5.5 or 5.6 model is not rejected, and what happens to it depends
+//! on the model (measured 2026-10-10 for the 5.5 models, replaying one block unchanged on another
+//! account; September's logs counted 170 thinking 400s). Opus 5.5 keeps the block on any
+//! account. Sonnet 5.5 and Haiku 5.5 keep it on another seat in the minting account's
+//! organization and, on an account in another organization, drop it silently with a 200: no
+//! error, and the conversation's earlier reasoning is gone. Opus 5.6 and Sonnet 5.6 are
+//! documented to do the same ([`crate::base::model::thinking_is_org_bound`]). So a release
+//! prefers a same-organization seat for those four models ([`Manager::outside_org_of`],
+//! `proxy::same_org_release`), and for every model the hold is also what keeps the prompt cache
+//! warm.
 //!
 //! "Minted" widens after a move. A conversation released to another account and answered there
 //! with a 2xx is re-bound to that account ([`Manager::rebind_served_history`]), so a hold names
@@ -361,8 +363,8 @@ impl Manager {
     /// account it moved to.
     ///
     /// A 2xx on a request that carried a token proves the serving account reads it, with one
-    /// exception: Sonnet 5.5 and Haiku 5.5 drop a thinking block minted in another organization
-    /// and still answer 200 (this module's doc). So when `model` is org-bound and `served_idx`
+    /// exception: an org-bound model drops a thinking block minted in another organization
+    /// and still answers 200 (this module's doc). So when `model` is org-bound and `served_idx`
     /// is not a sibling in the minting account's organization ([`Self::outside_org_of`], where
     /// an unknown organization counts as outside), a thinking token is never re-bound to
     /// `served_idx`, because that account does not read it. It is dropped instead.

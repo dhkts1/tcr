@@ -33,8 +33,15 @@ pub fn family(model: &str) -> Option<&'static str> {
 }
 
 /// Whether the API keeps a `thinking` block of this model only inside the organization that
-/// minted it: Claude Sonnet 5.5 and Claude Haiku 5.5. Matched the way [`is_fable_model`]
-/// matches, as a case-insensitive substring, so a dated or suffixed id still counts.
+/// minted it: Claude Opus 5.6, Sonnet 5.6, Sonnet 5.5 and Haiku 5.5. Matched the way
+/// [`is_fable_model`] matches, as a case-insensitive substring, so a dated or suffixed id
+/// still counts.
+///
+/// Opus 5.6 and Sonnet 5.6 are here on Anthropic's word, not a measurement: the Claude
+/// Opus 5.6 migration guide (read 2026-12-22) says their blocks work only in the account
+/// that made them, or one linked to it, and that a mismatch is dropped with a 200. For
+/// Sonnet 5.5, which the same guide gives the same rule, "account" measured as the
+/// organization.
 ///
 /// Measured 2026-10-10 by replaying a thinking block minted on one account, unchanged, on
 /// another, with the `thinking-binding-controls-2026-08-01` beta and
@@ -50,7 +57,14 @@ pub fn family(model: &str) -> Option<&'static str> {
 /// unmeasured and answers `false`; Anthropic's docs say earlier models' blocks are unaffected.
 pub fn thinking_is_org_bound(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
-    model.contains("claude-sonnet-5-5") || model.contains("claude-haiku-5-5")
+    [
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+    ]
+    .iter()
+    .any(|bound| model.contains(bound))
 }
 
 /// The top-level `model` key of a request body, if present. Only the ROOT `model`
@@ -86,7 +100,10 @@ mod tests {
     }
 
     #[test]
-    fn thinking_is_org_bound_names_sonnet_and_haiku_5_5_only() {
+    fn thinking_is_org_bound_names_the_account_bound_models_only() {
+        assert!(thinking_is_org_bound("claude-opus-5-6"));
+        assert!(thinking_is_org_bound("claude-sonnet-5-6"));
+        assert!(thinking_is_org_bound("CLAUDE-OPUS-5-6[1m]"));
         assert!(thinking_is_org_bound("claude-sonnet-5-5"));
         assert!(thinking_is_org_bound("claude-haiku-5-5"));
         assert!(thinking_is_org_bound("CLAUDE-SONNET-5-5"));
