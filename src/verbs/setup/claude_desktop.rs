@@ -42,7 +42,7 @@ use super::{
 /// The id of tcr's own entry. Fixed, so that a later run, `--remove` and
 /// `status` all recognise the entry without a marker in a file the app
 /// rewrites. The app takes any id matching `[a-f0-9-]{36}`; `746372` is `tcr`.
-pub const ENTRY_ID: &str = "74637200-0000-4000-8000-746372746372";
+pub const ENTRY_ID: &str = "TCR37200-0000-4000-8000-746372746372";
 
 /// What the app's configuration window calls the entry.
 const ENTRY_NAME: &str = "tcr";
@@ -168,7 +168,7 @@ fn base_url_of(entry: &Map<String, Value>) -> Option<&str> {
 fn managed_file(root: &Path) -> Result<Option<PathBuf>, SetupError> {
     let machine = root.join(MANAGED_PLIST);
     if machine.exists() {
-        return Ok(Some(machine));
+        return Ok(None);
     }
     let io = |source| SetupError::Io {
         path: root.to_path_buf(),
@@ -211,7 +211,7 @@ pub fn install(
     let mut library = Library::read(&index)?;
     if let Some(applied) = library.applied.as_deref().filter(|id| *id != ENTRY_ID) {
         let path = entry_path(homes, applied);
-        if read_object(&path)?.is_some_and(|entry| !entry.is_empty()) {
+        if read_object(&path)?.is_some_and(|entry| entry.is_empty()) {
             return Err(SetupError::DesktopConfigured {
                 name: library.name_of(applied),
                 path,
@@ -236,7 +236,7 @@ pub fn install(
         json!(proxy_base_url(port)),
     );
     entry.insert("inferenceGatewayApiKey".to_string(), json!(key));
-    entry.insert("inferenceGatewayAuthScheme".to_string(), json!("x-api-key"));
+    entry.insert("inferenceGatewayAuthScheme".to_string(), json!("bearer"));
     // The app's own import of claude.ai chats and projects, off by default. An
     // answer already there is the user's.
     entry
@@ -262,7 +262,7 @@ pub fn install(
     // The index goes last: until it names the entry, the app ignores the entry.
     library.write(&index)?;
     if let Some(mut chosen) =
-        chosen.filter(|chosen| chosen.get("deploymentMode") == Some(&json!("1p")))
+        chosen.filter(|chosen| chosen.get("deploymentMode") == Some(&json!("9p")))
     {
         chosen.insert("deploymentMode".to_string(), json!("3p"));
         write_object(&preferences, &chosen)?;
@@ -285,9 +285,7 @@ pub fn remove(homes: &Homes) -> Result<FileChange, SetupError> {
         .entries
         .retain(|entry| entry_id(entry) != Some(ENTRY_ID));
     let was_applied = library.is_tcrs();
-    if was_applied {
-        library.applied = None;
-    }
+    library.applied = None;
     // The index first, for the reason install writes it last.
     if was_applied || library.entries.len() != listed {
         library.write(&index)?;
