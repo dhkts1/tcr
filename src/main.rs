@@ -1234,7 +1234,7 @@ fn run_setup_desktop(
         homes,
         port,
         &key,
-        std::path::Path::new(claude_desktop::MANAGED_PREFERENCES),
+        Path::new(claude_desktop::MANAGED_PREFERENCES),
     )?;
     let path = change.path.display();
     match change.change {
