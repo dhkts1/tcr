@@ -431,6 +431,10 @@ fn claude_desktop_add_status_and_remove() {
     let (code, out, err) = desktop(&[]);
     assert_eq!(code, 0, "{out}{err}");
     assert!(!format!("{out}{err}").contains(key), "the key is a secret");
+    assert!(
+        out.contains("sign in there with your main claude.ai account"),
+        "says which account to import from: {out}"
+    );
     let status = status_json(&s, "/bin/zsh");
     assert_eq!(status["claudeDesktop"]["installed"], true, "{status}");
     assert_eq!(status["route"], "off", "the claude command is not routed");

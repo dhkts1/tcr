@@ -1244,7 +1244,8 @@ fn run_setup_desktop(
     println!(
         "quit and reopen Claude: Chat, Projects and Code then go through tcr, and need tcr running\n\
          chats and projects are kept on this Mac only; your claude.ai ones are untouched, and\n\
-         Settings > Import & export in the app copies them over (not project files or attachments)\n\
+         Settings > Import & export in the app copies them over (not project files or attachments):\n\
+         sign in there with your main claude.ai account, the one that holds the chats you want\n\
          undo: tcr setup claude-desktop --remove"
     );
     Ok(())

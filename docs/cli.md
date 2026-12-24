@@ -596,9 +596,12 @@ Anthropic's servers under one account, so tcr cannot serve them from another. In
 | while tcr is stopped | the app cannot reach a model |
 
 Your claude.ai chats and projects are untouched and come back with `--remove`. To copy them into this
-mode, use **Settings > Import & export** in the app, which the command turns on. The app's
-[import](https://claude.com/docs/third-party/claude-desktop/import) is a one-time copy and leaves out
-project knowledge files and conversation attachments.
+mode, use **Settings > Import & export** in the app, which the command turns on, and sign in there
+with your main claude.ai account, the one that holds the chats you want. It need not be the account
+that serves your requests. The app's
+[import](https://claude.com/docs/third-party/claude-desktop/import) is a one-time copy that you start
+yourself: importing again adds newer chats without duplicating the old ones. It leaves out project
+knowledge files and conversation attachments.
 
 This is for one person's own subscriptions. Anthropic's terms do not mention a personal proxy like
 this one, and do not allow routing other people's requests through plan credentials
