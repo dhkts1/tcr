@@ -15,6 +15,9 @@
 //!    running, claude cannot reach Anthropic at all until tcr starts or the key
 //!    is removed.
 //!
+//! The Claude Mac app is a third client with its own files and rules:
+//! [`claude_desktop`].
+//!
 //! # Refuse, never overwrite
 //!
 //! A `claude` alias or function the user already has outside tcr's markers
@@ -36,6 +39,8 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+
+pub mod claude_desktop;
 
 /// The environment variable Claude Code reads its base URL from, and the one
 /// `tcr run` exports onto its child.
@@ -305,6 +310,18 @@ pub enum SetupError {
         path.display()
     )]
     NotTcrsBaseUrl { path: PathBuf, value: String },
+    #[error("tcr setup claude-desktop sets up the Claude Mac app, so it runs on macOS only")]
+    DesktopNotMac,
+    #[error(
+        "refusing to change the Claude app: an administrator manages its configuration ({}), and the app ignores a local one",
+        path.display()
+    )]
+    DesktopManaged { path: PathBuf },
+    #[error(
+        "refusing to change the Claude app: it already uses the configuration \"{name}\" ({}), which tcr did not write. Delete it in the app (Developer > Configure Third-Party Inference), then run `tcr setup claude-desktop` again",
+        path.display()
+    )]
+    DesktopConfigured { name: String, path: PathBuf },
     #[error("{}: {why}", path.display())]
     Malformed { path: PathBuf, why: String },
     #[error("refusing to touch {}: it is {what}", path.display())]
@@ -1325,7 +1342,8 @@ impl Route {
     }
 }
 
-/// `tcr setup status`: both routes and anything in the way of either.
+/// `tcr setup status`: both `claude` routes, anything in the way of either, and
+/// the Claude app's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
@@ -1335,6 +1353,7 @@ pub struct Status {
     pub shell: Option<Shell>,
     pub shell_route: ShellRouteStatus,
     pub claude_settings: SettingsRouteStatus,
+    pub claude_desktop: claude_desktop::DesktopRouteStatus,
     pub conflicts: Vec<Conflict>,
     pub port: u16,
 }
@@ -1364,6 +1383,7 @@ pub fn status(shell: Option<Shell>, homes: &Homes, port: u16) -> Result<Status, 
         shell,
         shell_route,
         claude_settings,
+        claude_desktop: claude_desktop::status(homes, port),
         conflicts,
         port,
     })
@@ -1399,7 +1419,15 @@ impl Status {
             ),
             _ => "claudeSettings: not installed".to_string(),
         });
-        if let Some(problem) = &settings.problem {
+        let desktop = &self.claude_desktop;
+        lines.push(match (&desktop.base_url, desktop.installed) {
+            (Some(url), true) => format!("claudeDesktop: installed (gateway {url})"),
+            (Some(url), false) => {
+                format!("claudeDesktop: not installed for this port (gateway {url})")
+            }
+            (None, _) => "claudeDesktop: not installed".to_string(),
+        });
+        for problem in [&settings.problem, &desktop.problem].into_iter().flatten() {
             lines.push(format!("problem: {problem}"));
         }
         for conflict in &self.conflicts {

@@ -401,3 +401,60 @@ fn status_names_a_conflict_without_writing_anything() {
     );
     assert_eq!(read(&rc), original);
 }
+
+/// The built verb end to end: the request key comes from the tcr config, never
+/// reaches the terminal, and `setup status` reports the route both ways.
+#[cfg(target_os = "macos")]
+#[test]
+fn claude_desktop_add_status_and_remove() {
+    let s = scratch();
+    let config = s.config.to_string_lossy().into_owned();
+    let desktop = |extra: &[&str]| {
+        let mut args = vec!["setup", "claude-desktop", "--config", config.as_str()];
+        args.extend_from_slice(extra);
+        tcr(&s, "/bin/zsh", &args)
+    };
+
+    let (code, _, err) = desktop(&[]);
+    assert_ne!(code, 0, "no request key yet");
+    assert!(err.contains("no request key"), "{err}");
+
+    let key = "feedfacefeedfacefeedfacefeedface";
+    std::fs::write(
+        &s.config,
+        format!(
+            r#"{{"accounts": [], "proxy": {{"port": {}, "requestKey": "{key}"}}}}"#,
+            *PORT
+        ),
+    )
+    .expect("write the config");
+    let (code, out, err) = desktop(&[]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(!format!("{out}{err}").contains(key), "the key is a secret");
+    assert!(
+        out.contains("sign in there with your main claude.ai account"),
+        "says which account to import from: {out}"
+    );
+    let status = status_json(&s, "/bin/zsh");
+    assert_eq!(status["claudeDesktop"]["installed"], true, "{status}");
+    assert_eq!(status["route"], "off", "the claude command is not routed");
+    let entry = status["claudeDesktop"]["path"].as_str().expect("a path");
+    assert!(Path::new(entry).starts_with(&s.home), "{entry}");
+    assert!(read(Path::new(entry)).contains(key));
+
+    let (code, out, err) = desktop(&["--remove"]);
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(
+        status_json(&s, "/bin/zsh")["claudeDesktop"]["installed"],
+        false
+    );
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn claude_desktop_is_refused_off_macos() {
+    let s = scratch();
+    let (code, _, err) = tcr(&s, "/bin/bash", &["setup", "claude-desktop", "--remove"]);
+    assert_ne!(code, 0);
+    assert!(err.contains("macOS only"), "{err}");
+}
