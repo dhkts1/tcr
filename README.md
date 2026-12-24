@@ -88,6 +88,9 @@ alias, function or base URL you already have, and both take `--remove`.
   through tcr. The cost is that `claude` cannot reach Anthropic while tcr is stopped.
 
 TcrBar asks once which one you want, when the pool has a Claude account.
+
+To use the Claude Mac app on the pool, run `tcr setup claude-desktop` and reopen Claude. The app then
+keeps its chats and projects on your Mac, apart from the ones on claude.ai; `--remove` switches back.
 Details: [`tcr setup`](docs/cli.md#tcr-setup).
 
 ### Verify a download

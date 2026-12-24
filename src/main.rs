@@ -130,9 +130,9 @@ enum Command {
     /// owns the route, 3 when the route points here and no proxy answers.
     Doctor(DoctorArgs),
     /// Send the `claude` command through tcr: from your shell (`setup shell`),
-    /// or on every launch (`setup claude-settings`). Each refuses rather than
-    /// overwrite a `claude` alias, function or base URL already in place, and
-    /// each takes `--remove`.
+    /// or on every launch (`setup claude-settings`); or send the Claude Mac app
+    /// through it (`setup claude-desktop`). Each refuses rather than overwrite
+    /// what is already in place, and each takes `--remove`.
     Setup(SetupArgs),
     /// Fan control through the running server: with no action, print the mode
     /// asked for, what the controller is doing, and each fan. `auto`, `fixed`
@@ -209,6 +209,10 @@ enum SetupAction {
     /// running, claude then cannot reach Anthropic until tcr starts or this
     /// is removed.
     ClaudeSettings(SetupSettingsArgs),
+    /// Point the Claude Mac app at this proxy, in its third-party inference
+    /// mode: chats and projects are then kept on this Mac, apart from the ones
+    /// on claude.ai, which come back with `--remove`.
+    ClaudeDesktop(SetupDesktopArgs),
     /// Say which route is installed, and anything in the way of either.
     Status(SetupStatusArgs),
     /// Link `tcr-run` beside the `tcr` on PATH: `tcr run` under another name,
@@ -248,6 +252,15 @@ struct SetupSettingsArgs {
     /// Replace an `ANTHROPIC_BASE_URL` that points somewhere else.
     #[arg(long, conflicts_with = "remove")]
     force: bool,
+    #[command(flatten)]
+    config: ConfigFile,
+}
+
+#[derive(clap::Args)]
+struct SetupDesktopArgs {
+    /// Put the app back on claude.ai. Chats made through tcr stay on disk.
+    #[arg(long)]
+    remove: bool,
     #[command(flatten)]
     config: ConfigFile,
 }
@@ -1109,7 +1122,7 @@ async fn run_status(args: StatusArgs) -> anyhow::Result<()> {
 /// exit 0 and there is no way to say 2 or 3 through it. `std::process::exit`
 /// after the printing is done, the same shape `run_server`'s stand-down path
 /// uses.
-/// `tcr setup shell|claude-settings|status`. A refusal is an error, so the
+/// `tcr setup shell|claude-settings|claude-desktop|status`. A refusal is an error, so the
 /// exit code is non-zero and the conflict lines are on stderr.
 fn run_setup(args: SetupArgs) -> anyhow::Result<()> {
     use tcr::verbs::setup;
@@ -1157,6 +1170,7 @@ fn run_setup(args: SetupArgs) -> anyhow::Result<()> {
                 );
             }
         }
+        SetupAction::ClaudeDesktop(args) => run_setup_desktop(&args, &homes)?,
         SetupAction::TcrRun(args) => {
             let path = std::env::var_os("PATH").unwrap_or_default();
             let Some(dir) = setup::tcr_dir_on_path(&path) else {
@@ -1191,6 +1205,48 @@ fn run_setup(args: SetupArgs) -> anyhow::Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// `tcr setup claude-desktop [--remove]`.
+fn run_setup_desktop(
+    args: &SetupDesktopArgs,
+    homes: &tcr::verbs::setup::Homes,
+) -> anyhow::Result<()> {
+    use tcr::verbs::setup::{Change, claude_desktop, configured_port};
+    if args.remove {
+        let change = claude_desktop::remove(homes)?;
+        if change.change == Change::Unchanged {
+            println!("nothing to remove: the Claude app does not use tcr");
+        } else {
+            println!(
+                "removed tcr from the Claude app; quit and reopen Claude to be back on claude.ai\n\
+                 the chats and projects made through tcr stay in {}",
+                claude_desktop::data_dir(homes).display()
+            );
+        }
+        return Ok(());
+    }
+    let config_path = args.config.path();
+    let port = configured_port(&config_path)?;
+    let key = cli::request_key(&config_path)?;
+    let change = claude_desktop::install(
+        homes,
+        port,
+        &key,
+        std::path::Path::new(claude_desktop::MANAGED_PREFERENCES),
+    )?;
+    let path = change.path.display();
+    match change.change {
+        Change::Unchanged => println!("nothing to change in {path}"),
+        _ => println!("set the Claude app to use tcr in {path}"),
+    }
+    println!(
+        "quit and reopen Claude: Chat, Projects and Code then go through tcr, and need tcr running\n\
+         chats and projects are kept on this Mac only; your claude.ai ones are untouched, and\n\
+         Settings > Import & export in the app copies them over (not project files or attachments)\n\
+         undo: tcr setup claude-desktop --remove"
+    );
     Ok(())
 }
 

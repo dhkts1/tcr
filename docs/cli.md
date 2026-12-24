@@ -506,15 +506,18 @@ trusts tcr's leaf only if that file holds tcr's CA.
 
 ## `tcr setup`
 
-Makes typing `claude` go through tcr, one of two ways. TcrBar asks once which one you want, on a
-fleet with a Claude account to serve claude (a Mac that pools Codex alone is never asked), and has a
-row in Settings > General to change or undo it; these are the commands it runs.
+Makes typing `claude` go through tcr, one of two ways, and separately puts the Claude Mac app on
+the pool ([`claude-desktop`](#tcr-setup-claude-desktop---remove)). For the `claude` command, TcrBar
+asks once which way you want, on a fleet with a Claude account to serve claude (a Mac that pools
+Codex alone is never asked), and has a row in Settings > General to change or undo it; these are the
+commands it runs.
 
 | command | what it writes | covers |
 |---|---|---|
 | `tcr setup shell` | a `claude` function in your shell's startup file | terminals |
 | `tcr setup claude-settings` | `env.ANTHROPIC_BASE_URL` in `~/.claude/settings.json` | every claude launch |
-| `tcr setup status [--json]` | nothing | reports both, and anything in the way |
+| `tcr setup claude-desktop` | a gateway configuration for the Claude Mac app | the Claude app, in a mode that keeps its own chats |
+| `tcr setup status [--json]` | nothing | reports all three, and anything in the way of the first two |
 
 Each install takes `--remove`, which undoes it.
 
@@ -576,6 +579,41 @@ An `ANTHROPIC_BASE_URL` that already points somewhere else is refused and named;
 it. `--remove` takes out only a value tcr writes (`http://127.0.0.1:<port>`), and `env` with it when
 that was its only key. It refuses to remove any other value.
 
+### `tcr setup claude-desktop [--remove]`
+
+Points the Claude Mac app at this proxy, using the app's own
+[third-party inference mode](https://claude.com/docs/third-party/claude-desktop/gateway). Quit and
+reopen Claude afterwards. macOS only.
+
+**It is a separate mode, not your claude.ai account pooled.** Chats and projects on claude.ai live on
+Anthropic's servers under one account, so tcr cannot serve them from another. In this mode:
+
+| | |
+|---|---|
+| goes through tcr | the Claude tab (chat and tasks), Projects, the Code tab |
+| kept on this Mac only | chats, projects and memory, in `~/Library/Application Support/Claude-3p` |
+| not available | phone and web access, voice, sharing, sessions in Anthropic's cloud |
+| while tcr is stopped | the app cannot reach a model |
+
+Your claude.ai chats and projects are untouched and come back with `--remove`. To copy them into this
+mode, use **Settings > Import & export** in the app, which the command turns on. The app's
+[import](https://claude.com/docs/third-party/claude-desktop/import) is a one-time copy and leaves out
+project knowledge files and conversation attachments.
+
+This is for one person's own subscriptions. Anthropic's terms do not mention a personal proxy like
+this one, and do not allow routing other people's requests through plan credentials
+([Claude Code legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)).
+
+The command adds one configuration named `tcr` under `Claude-3p/configLibrary` and applies it: the
+gateway URL with the port from the tcr config, and the [request key](configuration.md#proxyrequestkey-who-launched-this-caller)
+sent as `x-api-key`. Run it again after changing the port. If you set the app up by hand instead,
+choose `x-api-key` there too: under the app's default, Bearer, the model list fails and the key is
+relayed to Anthropic.
+
+It refuses, and changes nothing, when the app already uses a configuration tcr did not write, or when
+an administrator manages the app. `--remove` takes out only tcr's configuration. Chats and projects
+made in this mode stay on disk, because they exist nowhere else.
+
 ### `tcr setup status [--json]`
 
 ```
@@ -584,11 +622,12 @@ route: shell
 shell: zsh
 shellRoute: installed (/Users/example/.zshrc)
 claudeSettings: not installed
+claudeDesktop: not installed
 ```
 
 `route` is `off`, `shell`, `everyLaunch` or `both`. Each conflict found gets its own `conflict:` line
 with its `file:line`. `--json` is one object (`route`, `shell`, `shellRoute`, `claudeSettings`,
-`conflicts`, `port`); each conflict carries `route` (`shell` or `claudeSettings`), `kind` (`alias`,
+`claudeDesktop`, `conflicts`, `port`); each conflict carries `route` (`shell` or `claudeSettings`), `kind` (`alias`,
 `function`, `abbreviation`, `foreignFile`, `baseUrl`), `path`, `line` and `text`. It exits 0
 whatever it finds.
 
