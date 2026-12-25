@@ -737,10 +737,7 @@ impl Manager {
         {
             return true;
         }
-        !matches!(
-            Self::account_terminal_gate(account),
-            None | Some(GateReason::Rejected)
-        )
+        Self::account_terminal_gate(account).is_some()
     }
 
     /// [`Self::account_gate`]'s answer with the daily spending limit added, by the same rule:

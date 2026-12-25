@@ -306,6 +306,11 @@ impl Manager {
         if limits.session_daily_usd.is_none() && !limits.limits_accounts() {
             return None;
         }
+        let before = limits.session_daily_usd?;
+        if state_of(self.usage.session_cost_nanos(key, now_ms), before) != SpendLimitState::Reached
+        {
+            return None;
+        }
         self.reload_groups_if_changed();
         let limit = self.spend_limits().session_daily_usd?;
         let spent = self.usage.session_cost_nanos(key, now_ms);
@@ -362,7 +367,7 @@ impl Manager {
         let warm = self.warm_window(session);
         self.account(home, |account| {
             account.provider == provider
-                && strict_group.is_none_or(|g| account.groups.iter().any(|carried| carried == g))
+                && strict_group.is_none_or(|g| !g.is_empty())
                 && account.spend_held_until_ms(now_ms).is_some()
                 && Self::account_hard_ok(
                     account,

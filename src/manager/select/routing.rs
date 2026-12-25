@@ -285,8 +285,7 @@ impl Manager {
                 .is_some_and(|account| account.spend_held_until_ms(odt_to_ms(now)).is_some())
         });
         for (idx, account) in accounts.iter().enumerate() {
-            if account.removed
-                || account.provider != provider
+            if account.provider != provider
                 || unsupported.contains(&idx)
                 || (!revalidation && control_excluded == Some(idx))
                 || locked_at_limit.is_some_and(|only| only != idx)
