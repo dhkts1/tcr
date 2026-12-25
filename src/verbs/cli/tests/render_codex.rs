@@ -145,6 +145,7 @@ fn canonical_codex_usage(
             since: opened(row.seven_day_reset, WEEK_MS),
             totals,
         }),
+        spend_limit: None,
     }
 }
 

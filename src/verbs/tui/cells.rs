@@ -125,7 +125,13 @@ pub(super) fn gate_chip(account: &AccountSnapshot, now: OffsetDateTime) -> (Stri
         _ => prefix.to_string(),
     };
     match account.gate {
-        GateReason::Ok => ("OK".to_string(), dim),
+        GateReason::Ok => match near_spend_limit(account) {
+            Some(percent) => (
+                format!("SPEND {percent:.0}%"),
+                Style::default().fg(Color::Yellow),
+            ),
+            None => ("OK".to_string(), dim),
+        },
         GateReason::Hold => {
             // A hold is short (<= 1h), so raw seconds read best ("HOLD 12s").
             let label = match account.free_at {
@@ -147,6 +153,7 @@ pub(super) fn gate_chip(account: &AccountSnapshot, now: OffsetDateTime) -> (Stri
         GateReason::SevenDay => (back("7D"), red),
         GateReason::FableWeekly => (back("FABLE-7D"), red),
         GateReason::Standard => (back("STD"), red),
+        GateReason::SpendLimit => (back("SPEND"), red),
         GateReason::Login => (
             "LOGIN".to_string(),
             Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
@@ -190,6 +197,16 @@ pub(super) fn gate_chip(account: &AccountSnapshot, now: OffsetDateTime) -> (Stri
         // rather than the red of a gate nobody chose.
         GateReason::Parked => ("PARKED".to_string(), dim),
     }
+}
+
+/// How much of its daily spending limit an account has used, in percent, once past the 80%
+/// tcr warns at and until it is reached. Rounded down, so it reads 100 only at the limit.
+fn near_spend_limit(account: &AccountSnapshot) -> Option<f64> {
+    let usage = account.usage.as_ref()?;
+    let limit = usage
+        .spend_limit
+        .filter(|limit| limit.state == tcr_status_wire::SpendLimitState::Near)?;
+    Some((usage.today.cost_usd? / limit.limit_usd * 100.0).floor())
 }
 
 /// The chips a Codex row wears where ChatGPT's terms differ from Anthropic's, or `None` for a

@@ -130,7 +130,7 @@
 //! compressed: boot's replay, `tcr wrap`, and the scripts that read these files
 //! by hand (`scripts/fit-quota-weights.py`) read both.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(test)]
@@ -485,6 +485,39 @@ pub fn local_day(ts_ms: i64) -> Date {
     at.to_offset(offset).date()
 }
 
+/// The instant [`local_day`] turns over next after `ts_ms`, in Unix milliseconds.
+pub(crate) fn next_local_midnight_ms(ts_ms: i64) -> i64 {
+    next_midnight_in(ts_ms, |at| {
+        UtcOffset::local_offset_at(at).unwrap_or(UtcOffset::UTC)
+    })
+}
+
+/// [`next_local_midnight_ms`] in the zone `offset_at` describes.
+fn next_midnight_in(ts_ms: i64, offset_at: impl Fn(OffsetDateTime) -> UtcOffset) -> i64 {
+    let day_of = |ms: i64| {
+        let at = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+            .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+        at.to_offset(offset_at(at)).date()
+    };
+    let today = day_of(ts_ms);
+    let Some(tomorrow) = today.next_day() else {
+        return i64::MAX;
+    };
+    let midnight = tomorrow.midnight();
+    // The offset in force at the midnight itself, which a clock change during the day can set
+    // apart from the one in force now. A first reading as UTC is at most half a day off, so the
+    // second lands on the right side of any change that is not at midnight.
+    let at = |offset: UtcOffset| midnight.assume_offset(offset);
+    let near = at(offset_at(at(UtcOffset::UTC)));
+    let mut ms = (at(offset_at(near)).unix_timestamp_nanos() / 1_000_000) as i64;
+    // Where the clocks go forward at midnight itself there is no 00:00, and the arithmetic
+    // above lands an hour back in the old day. Every change falls on a quarter hour.
+    while day_of(ms) == today {
+        ms += 15 * 60_000;
+    }
+    ms
+}
+
 /// Log once, at boot, if the local UTC offset cannot be read — after which
 /// "today" is a UTC day and the operator knows why.
 pub fn warn_if_local_offset_unavailable() {
@@ -568,6 +601,21 @@ pub struct LedgerAccount {
     pub provider: Provider,
 }
 
+/// What each client session has cost on one local day, over every account that served it, by the
+/// session's affinity key. One map entry per session, dropped when a later day's record arrives.
+#[derive(Debug, Default)]
+struct SessionDay {
+    day: Option<Date>,
+    cost_nanos: HashMap<u64, u64>,
+}
+
+/// One session's cost for its local day, just before and just after a record was added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionSpend {
+    pub before_nanos: u64,
+    pub after_nanos: u64,
+}
+
 /// Per-account usage buckets, the pricing table, and the ledger.
 ///
 /// One of these hangs off `Manager`. Recording takes the serving account's own
@@ -589,6 +637,8 @@ pub struct LedgerAccount {
 #[derive(Debug)]
 pub struct UsageTracker {
     accounts: RwLock<Vec<Mutex<AccountUsage>>>,
+    /// One lock over every session: an entry is one addition, so no request waits long for it.
+    sessions: Mutex<SessionDay>,
     pricing: PricingTable,
     ledger: RwLock<Option<LedgerHandle>>,
     /// The writer thread, kept so shutdown can JOIN it. Dropping this handle
@@ -623,6 +673,7 @@ impl UsageTracker {
         accounts.resize_with(account_count, Mutex::default);
         Self {
             accounts: RwLock::new(accounts),
+            sessions: Mutex::default(),
             pricing,
             ledger: RwLock::new(None),
             writer: Mutex::new(None),
@@ -802,38 +853,88 @@ impl UsageTracker {
         ack_rx
     }
 
+    /// What one record cost at list price, or `None` when its model has no price.
+    fn cost_of(&self, record: &UsageRecord) -> Option<u64> {
+        let price = self.pricing.lookup(record.model.as_deref()?)?;
+        Some(cost_nanos(
+            &price,
+            record.input,
+            record.cache_5m,
+            record.cache_1h,
+            record.cache_read,
+            record.output,
+        ))
+    }
+
+    /// Add one record to its session's day. `None` when it named no session, had no price, or
+    /// belongs to a day before the one held, which is not today's spend.
+    fn record_session_cost(&self, record: &UsageRecord) -> Option<SessionSpend> {
+        let key = record.session?;
+        let cost = self.cost_of(record)?;
+        let day = local_day(record.ts_ms);
+        let mut sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sessions.day.is_some_and(|held| held > day) {
+            return None;
+        }
+        if sessions.day != Some(day) {
+            sessions.day = Some(day);
+            sessions.cost_nanos.clear();
+        }
+        let spent = sessions.cost_nanos.entry(key).or_default();
+        let before_nanos = *spent;
+        *spent = spent.saturating_add(cost);
+        Some(SessionSpend {
+            before_nanos,
+            after_nanos: *spent,
+        })
+    }
+
+    /// What session `key` cost on the local day of `now_ms`, in billionths of a dollar.
+    pub(crate) fn session_cost_nanos(&self, key: u64, now_ms: i64) -> u64 {
+        let day = local_day(now_ms);
+        let sessions = self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sessions.day == Some(day) {
+            sessions.cost_nanos.get(&key).copied().unwrap_or(0)
+        } else {
+            0
+        }
+    }
+
+    /// What account `idx` cost on the local day of `now_ms`, in billionths of a dollar: the
+    /// priced part of [`Self::row`]'s `today`.
+    pub(crate) fn today_cost_nanos(&self, idx: usize, now_ms: i64) -> u64 {
+        let day = local_day(now_ms);
+        with_account(&self.accounts, idx, |account| {
+            if account.day == Some(day) {
+                sum(&account.today).cost_nanos
+            } else {
+                0
+            }
+        })
+    }
+
     /// Price one record and fold it into the ring and the day accumulator.
     /// `now`-independent: everything is decided from `record.ts_ms`, which is
     /// what lets replay run the very same path.
     fn record_in_memory(&self, idx: usize, record: &UsageRecord) {
-        let price = record
-            .model
-            .as_deref()
-            .and_then(|model| self.pricing.lookup(model));
-        let mut totals = Totals {
+        let cost = self.cost_of(record);
+        let totals = Totals {
             requests: 1,
             input: record.input,
             cache_5m: record.cache_5m,
             cache_1h: record.cache_1h,
             cache_read: record.cache_read,
             output: record.output,
-            cost_nanos: 0,
-            unpriced_requests: 0,
+            cost_nanos: cost.unwrap_or(0),
+            unpriced_requests: u64::from(cost.is_none()),
             reasoning: record.reasoning,
         };
-        match price {
-            Some(price) => {
-                totals.cost_nanos = cost_nanos(
-                    &price,
-                    record.input,
-                    record.cache_5m,
-                    record.cache_1h,
-                    record.cache_read,
-                    record.output,
-                );
-            }
-            None => totals.unpriced_requests = 1,
-        }
 
         let model = record.model_key().to_string();
         let minute = record.ts_ms.div_euclid(60_000);
@@ -906,6 +1007,8 @@ impl UsageTracker {
     /// THIS account on replay: the uuid survives a rename and an org backfill,
     /// and the org tells two orgs of the same person apart. A name alone does
     /// neither.
+    ///
+    /// Returns what the record did to its session's day, for the session spending limit.
     pub fn record(
         &self,
         idx: usize,
@@ -913,7 +1016,7 @@ impl UsageTracker {
         account_name: &str,
         account_uuid: Option<&str>,
         account_org: Option<&str>,
-    ) {
+    ) -> Option<SessionSpend> {
         // Held to the end: the line and the buckets below are one step to a
         // rebuild, so a line it reads from disk is never added in memory again.
         let _gate = self
@@ -951,6 +1054,7 @@ impl UsageTracker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .record(record);
+        self.record_session_cost(record)
     }
 
     pub(crate) fn forecast_estimates(&self, now_ms: i64) -> Vec<demand_history::ProviderEstimate> {
@@ -1121,6 +1225,13 @@ impl UsageTracker {
         let fresh = Self::new(accounts.len(), self.pricing.clone());
         let mut report = ReplayReport::default();
         fresh.replay_window(&dir, accounts, now_ms, &mut report, None);
+        *self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = fresh
+            .sessions
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut rebuilt = fresh
             .accounts
             .into_inner()
@@ -1179,6 +1290,10 @@ impl UsageTracker {
         for line in lines {
             let Some(idx) = resolve_account(accounts, &line) else {
                 report.unresolved += 1;
+                // The account has left the config since; its session's spend still happened.
+                if let Some(record) = ledger_record(&line, line_provider(&line)) {
+                    self.record_session_cost(&record);
+                }
                 continue;
             };
             let provider = accounts
@@ -1189,6 +1304,7 @@ impl UsageTracker {
                 continue;
             };
             self.record_in_memory(idx, &record);
+            self.record_session_cost(&record);
             report.replayed += 1;
         }
     }
@@ -1238,6 +1354,7 @@ impl UsageTracker {
                 last_hour: range(account, now_ms - ONE_HOUR_MS, now_ms).to_wire(),
                 today_by_model,
                 seven_day_window: None,
+                spend_limit: None,
             }
         })
     }

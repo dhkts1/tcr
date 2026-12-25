@@ -71,6 +71,7 @@ tcr status --json | jq -r '.[] | "\(.name)\t\(.gate)"'
 | `disabled` | `OFF` | Someone ran `tcr disable` on it. | `tcr enable <name>`. |
 | `reserved` | `RESERVED` | The account is in a group marked reserved, so it only takes requests that ask for that group (`tcr run --group <group>`). `tcr status` reports the fleet as a request with no group sees it, so a reserved account reads `reserved` even while it serves its group's sessions. | Nothing, if you meant it. `tcr group unreserve <group>` opens it to all traffic. |
 | `parked` | `PARKED` | The account is in a group marked parked, which holds it out of every request, even one that asks for that group. An account that is also disabled on its own reads `disabled`, not `parked`. | `tcr group unpark <group>`. An account disabled on its own stays disabled. |
+| `spend-limit` | `SPEND 6h` | The account spent its daily limit (`spendLimits` in the config), so it takes no new conversation until local midnight. A conversation already on it goes on, unless the limit is `hard`. | Nothing, if you meant it. [Raise the limit](configuration.md#daily-spending-limits); no restart is needed. |
 
 On a Codex row, ChatGPT's usage-limit refusal reads `rejected` only when nothing else explains
 it. It reads as the window that refused it, `five-hour` or `seven-day`, with that window's reset.

@@ -127,6 +127,30 @@ pub struct UsageRow {
     /// server that predates the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seven_day_window: Option<UsageWindow>,
+    /// The account's daily spending limit, held against [`Self::today`]. Absent when the owner
+    /// set none, and on every row from a server that predates the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_limit: Option<SpendLimitRow>,
+}
+
+/// An account's daily spending limit (`spendLimits` in the tcr config). The spend it is held
+/// against is `today.costUsd`; requests with no price (`today.unpricedRequests`) are not in it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpendLimitRow {
+    pub limit_usd: f64,
+    pub state: SpendLimitState,
+}
+
+/// Where today's spend stands against the limit. Ordered: a later state is a higher spend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SpendLimitState {
+    Ok,
+    /// Past 80% of the limit.
+    Near,
+    /// At the limit or past it: the account takes no new conversation until local midnight.
+    Reached,
 }
 
 /// A gating window (`5h` or `7d`) currently holding an account out of rotation.
@@ -807,7 +831,8 @@ pub struct AccountStatusRow {
     pub quota_state: String,
     /// Kebab-case `GateReason` token: `"ok"`, `"hold"`, `"refused"`,
     /// `"five-hour"`, `"seven-day"`, `"fable-weekly"`, `"standard"`, `"login"`,
-    /// `"rejected"`, `"disabled"`, `"reserved"`, or `"parked"`. `"refused"` is the
+    /// `"rejected"`, `"disabled"`, `"reserved"`, `"parked"`, or `"spend-limit"` (the
+    /// account spent its daily limit, [`UsageRow::spend_limit`]). `"refused"` is the
     /// short hold an upstream 403 arms; it self-frees like `"hold"`.
     ///
     /// `"rejected"` is the provider's own refusal, which means a different signal per

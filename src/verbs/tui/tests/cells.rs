@@ -105,6 +105,39 @@ fn gate_chip_labels_each_reason() {
     );
 }
 
+/// The daily spending limit: the share used once it is near, the time left once it is
+/// reached, and plain `OK` below that.
+#[test]
+fn gate_chip_shows_the_daily_spending_limit() {
+    use tcr_status_wire::{SpendLimitRow, SpendLimitState, UsageRow, UsageTotals};
+    let now = anchor();
+    let limited = |state, cost| {
+        let mut row = snap_gate("a", GateReason::Ok, None);
+        row.usage = Some(UsageRow {
+            today: UsageTotals {
+                requests: 1,
+                cost_usd: Some(cost),
+                ..Default::default()
+            },
+            spend_limit: Some(SpendLimitRow {
+                limit_usd: 50.0,
+                state,
+            }),
+            ..Default::default()
+        });
+        row
+    };
+    assert_eq!(gate_chip(&limited(SpendLimitState::Ok, 10.0), now).0, "OK");
+    assert_eq!(
+        gate_chip(&limited(SpendLimitState::Near, 41.2), now).0,
+        "SPEND 82%"
+    );
+    let mut reached = limited(SpendLimitState::Reached, 50.1);
+    reached.gate = GateReason::SpendLimit;
+    reached.free_at = Some(now + TimeDuration::hours(6));
+    assert_eq!(gate_chip(&reached, now).0, "SPEND 6h00m");
+}
+
 #[test]
 fn bar_with_reset_shows_countdown_or_dash() {
     let now = anchor();

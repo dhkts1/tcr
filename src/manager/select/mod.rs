@@ -231,6 +231,9 @@ pub(super) struct PoolAsk<'a> {
     pub(super) locked: Option<usize>,
     /// The session's warm window, which [`PoolPass::Revalidation`]'s hard gate reads.
     pub(super) warm: WarmWindow,
+    /// Whether serving it costs money ([`crate::base::provider::Provider::path_spends`]), so
+    /// that an account at its daily spending limit is out for it on every pass.
+    pub(super) spends: bool,
 }
 
 /// `tried` plus the control account an inference pool pick may not select
@@ -262,6 +265,9 @@ pub struct RoutingCandidates {
     pub free_at: Option<OffsetDateTime>,
     /// Gate-owner reasons in this request's scope, without account identities.
     pub gated: BTreeMap<GateReason, usize>,
+    /// Whether any account in scope is one a wait can bring back today: not at its daily
+    /// spending limit and not out until a person acts. `true` when a pass can serve now.
+    pub may_return: bool,
 }
 
 #[cfg(test)]

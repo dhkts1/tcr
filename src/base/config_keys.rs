@@ -77,6 +77,7 @@ const KNOWN_KEYS: &[KnownKey] = &[
     key("usageRetentionDays", KeyKind::Modelled),
     key("accounts", KeyKind::Modelled),
     key("groupSettings", KeyKind::Modelled),
+    key("spendLimits", KeyKind::Modelled),
     key("quotaProbeSeconds", KeyKind::ReadFromExtra),
     key("warmupSeconds", KeyKind::ReadFromExtra),
     key("sessionAffinity", KeyKind::ReadFromExtra),

@@ -55,6 +55,7 @@ fn base(name: &str, priority: i64) -> AccountRuntime {
         priority,
         disabled: false,
         removed: false,
+        config_name: None,
         groups: Vec::new(),
         // A believable default plan, overridden per row below so the demo shows
         // the mix a real fleet has — which is the whole reason the plan is on
@@ -91,6 +92,7 @@ fn base(name: &str, priority: i64) -> AccountRuntime {
         last_served_ms: 0,
         rate_limited_until_ms: None,
         hold_cause: crate::manager::HoldCause::RateLimit,
+        spend: None,
         login_error: None,
         codex_home: None,
         pending_codex_writeback: None,

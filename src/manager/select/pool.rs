@@ -259,9 +259,12 @@ impl Manager {
             return false;
         }
         let (now, now_ms) = (ask.now, ask.now_ms);
+        // The passes that reach past the soft gates still honour the daily spending limit, but
+        // only for a request that costs money.
+        let over_limit = ask.spends && account.spend_held_until_ms(now_ms).is_some();
         match pass {
-            // The lock bypasses every gate: `select_with_group` returns it before the pool.
-            PoolPass::Lock => ask.locked == Some(idx),
+            // The lock bypasses every other gate: `select_with_group` returns it before the pool.
+            PoolPass::Lock => ask.locked == Some(idx) && !over_limit,
             PoolPass::Paced | PoolPass::LeastLoaded => {
                 // Only the first pass narrows on the request's group; the soft fallback
                 // widens to the whole pool.
@@ -307,6 +310,9 @@ impl Manager {
                 {
                     return false;
                 }
+                if over_limit {
+                    return false;
+                }
                 let threshold = account.switch_threshold.unwrap_or(self.global_threshold);
                 // The shared (non-Fable) gates still apply in full — this pass
                 // relaxes ONLY the Fable-specific `7d_oi` prediction, never the
@@ -329,6 +335,7 @@ impl Manager {
             // `group: None` for the reason `select_revalidation` gives at its call.
             PoolPass::Revalidation => {
                 account.provider == ask.provider
+                    && !over_limit
                     && Self::hard_ok(
                         account,
                         self.global_threshold,

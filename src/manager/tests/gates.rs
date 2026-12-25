@@ -637,7 +637,7 @@ fn gate_and_hard_ok_agree_on_every_variant() {
     let now_ms = odt_to_ms(now);
     let reset = now + Duration::seconds(5_000);
 
-    const ALL: [GateReason; 12] = [
+    const ALL: [GateReason; 13] = [
         GateReason::Ok,
         GateReason::Hold,
         GateReason::Refused,
@@ -650,6 +650,7 @@ fn gate_and_hard_ok_agree_on_every_variant() {
         GateReason::Rejected,
         GateReason::Reserved,
         GateReason::Parked,
+        GateReason::SpendLimit,
     ];
 
     for reason in ALL {
@@ -765,6 +766,20 @@ fn gate_and_hard_ok_agree_on_every_variant() {
                 a.quota.standard_reset = Some(reset);
                 vec![GateCase::plain("standard limit spent", a, true)]
             }
+            // Splits on the owner's choice: a pinned conversation leaves the account only
+            // when the limit is hard.
+            GateReason::SpendLimit => {
+                let limit = config::DailyUsd::try_from(1.0).expect("a valid limit");
+                let marked = |hard| {
+                    let mut a = gate_runtime();
+                    a.mark_spend(limit, hard, 2_000_000_000, now_ms + 60_000, now_ms);
+                    a
+                };
+                vec![
+                    GateCase::plain("soft daily limit reached", marked(false), true),
+                    GateCase::plain("hard daily limit reached", marked(true), false),
+                ]
+            }
         };
 
         for case in cases {
@@ -775,8 +790,12 @@ fn gate_and_hard_ok_agree_on_every_variant() {
                 reserved,
                 parked,
             } = case;
-            let (gate, _) = Manager::account_gate(
-                &runtime, 0.90, None, now, now_ms, is_fable, None, &reserved, &parked,
+            let (gate, _) = Manager::with_spend_gate(
+                &runtime,
+                now_ms,
+                Manager::account_gate(
+                    &runtime, 0.90, None, now, now_ms, is_fable, None, &reserved, &parked,
+                ),
             );
             assert_eq!(gate, reason, "fixture `{label}` must exhibit {reason:?}");
 
@@ -1125,4 +1144,65 @@ fn an_all_rejected_codex_fleet_is_timed_on_its_stored_windows_then_its_holds() {
         (60, None, None),
         "control: an all-rejected Anthropic fleet keeps the sentinel: {hint:?}"
     );
+}
+
+/// When the local day's end moves earlier (a time-zone change, or a clock stepped back over
+/// midnight), a raised limit still applies. The later day and its spend stand.
+#[test]
+fn a_new_limit_applies_after_the_clock_moved_back() {
+    let now_ms = crate::now_ms();
+    let usd = |amount| config::DailyUsd::try_from(amount).expect("a limit");
+    let mut runtime = AccountRuntime::from_config(&account("a", 0), false);
+    runtime.mark_spend(usd(1.0), false, 2_000_000_000, now_ms + 7_200_000, now_ms);
+    assert!(runtime.spend_held_until_ms(now_ms).is_some(), "the control");
+
+    runtime.mark_spend(usd(100.0), false, 0, now_ms + 3_600_000, now_ms);
+    assert_eq!(runtime.spend_held_until_ms(now_ms), None);
+    runtime.mark_spend(usd(1.5), false, 0, now_ms + 3_600_000, now_ms);
+    assert_eq!(
+        runtime.spend_held_until_ms(now_ms),
+        Some(now_ms + 7_200_000),
+        "the spend and its day were kept"
+    );
+}
+
+/// A locked account at its limit keeps a conversation pinned to it, though nothing of that
+/// conversation was counted today. A conversation pinned elsewhere is still refused.
+#[test]
+fn a_locked_account_at_its_limit_keeps_a_conversation_pinned_to_it() {
+    let mut config = config_with(vec![account("a", 0), account("b", 1)]);
+    config.lock_account = Some("a".to_string());
+    let manager = build_manager(config, counting_refresher());
+    let now = OffsetDateTime::now_utc();
+    let now_ms = crate::now_ms();
+    let limit = config::DailyUsd::try_from(1.0).expect("a limit");
+    manager.accounts.write().expect("accounts")[0].mark_spend(
+        limit,
+        false,
+        2_000_000_000,
+        now_ms + 3_600_000,
+        now_ms,
+    );
+    let pick = |session| {
+        manager.select(
+            &HashSet::new(),
+            now,
+            None,
+            Some(session),
+            "/v1/messages",
+            None,
+        )
+    };
+    assert_eq!(
+        pick(7),
+        None,
+        "the control: nothing says session 7 is on it"
+    );
+
+    let mut pins = manager.affinity.lock().expect("affinity");
+    pins.insert(7, (0, now_ms));
+    pins.insert(8, (1, now_ms));
+    drop(pins);
+    assert_eq!(pick(7), Some(0));
+    assert_eq!(pick(8), None, "pinned to another account");
 }

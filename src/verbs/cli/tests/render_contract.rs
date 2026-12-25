@@ -293,6 +293,35 @@ fn groups_text_line_greppable_and_omitted_when_empty() {
     );
 }
 
+/// `spend=` on the text path: today's cost against the account's daily limit, `not-known`
+/// where nothing was priced, and no token at all for an account without a limit.
+#[test]
+fn spend_limit_text_line_shows_the_spend_and_is_omitted_without_one() {
+    use tcr_status_wire::{SpendLimitRow, SpendLimitState};
+    let (mut snapshot, _thresholds) = status_contract_snapshot();
+    assert!(!render_accounts(&snapshot, StatusSource::Live).contains("spend"));
+
+    let usage = snapshot.accounts[0].usage.as_mut().expect("a usage row");
+    usage.spend_limit = Some(SpendLimitRow {
+        limit_usd: 15.0,
+        state: SpendLimitState::Near,
+    });
+    let text = render_accounts(&snapshot, StatusSource::Live);
+    assert!(
+        text.contains(" spend=$14.17/$15.00 spend_state=near"),
+        "{text}"
+    );
+
+    let usage = snapshot.accounts[0].usage.as_mut().expect("a usage row");
+    usage.today.cost_usd = None;
+    usage.today.unpriced_requests = 3;
+    let text = render_accounts(&snapshot, StatusSource::Live);
+    assert!(
+        text.contains(" spend=not-known/$15.00 spend_state=near unpriced_today=3"),
+        "{text}"
+    );
+}
+
 /// `plan=` on the text path: the derived label, greppable, on every account
 /// that has been profiled — and the token omitted ENTIRELY, never
 /// `plan=unknown`, for one that has not. This is the only token that tells

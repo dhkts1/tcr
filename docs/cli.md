@@ -1575,6 +1575,25 @@ every time one account's token was rejected.
 tcr status --check >/dev/null || echo "a probe failed"
 ```
 
+### Spending-limit tokens on the account line
+
+An account with a [daily spending limit](configuration.md#daily-spending-limits) ends its line, after
+the group tokens, with today's list-price spend against it. Any other line is unchanged.
+
+```
+account alice@example.com priority=0 5h=25% wk=40% … spend=$41.20/$50.00 spend_state=near
+```
+
+`spend_state` is `ok`, `near` past 80%, or `reached`. The spend reads `not-known` when tcr has a price
+for none of today's requests, and `unpriced_today=<n>` counts the requests it leaves out.
+
+While the config's `spendLimits` block does not read, `tcr status` prints one line above the header,
+naming the key and which limits are in force. The status document carries it as `spendLimitsError`.
+
+```
+spendLimits was not read: spendLimits.sessionDailyUsd: a daily limit must be above 0 dollars, got 0; leave the key out for no limit; no spending limit is in force
+```
+
 ### Codex tokens on the account line
 
 A Codex account's line is a Claude account's line with a few more tokens. A Claude line carries
@@ -1864,6 +1883,7 @@ tcr status --json | jq '.[] | {name, today: .usage.today.costUsd, hour: .usage.l
 | `usage.sevenDayWindow` | totals + `since` | a Codex account's current weekly quota window. `since` is the weekly reset minus the window's length, which is seven days unless the plan reports another, and the totals are what the account spent since. Absent on a Claude row, when the weekly reset is unknown, and when the window opened more than seven days ago, because tcr keeps only a week of a Codex account's per-minute usage: a 30-day window carries the key only in its first seven days. `usage.window` stays the 5-hour window |
 | `usage.lastHour` | totals | the trailing 60 minutes — burn rate is `lastHour.costUsd` per hour, by definition |
 | `usage.todayByModel` | `{model: totals}` | `today`, split by model id |
+| `usage.spendLimit` | `{limitUsd, state}` | the account's [daily spending limit](configuration.md#daily-spending-limits), held against `today.costUsd`. `state` is `ok`, `near` past 80%, or `reached`. Absent when the account has none |
 
 Each totals object carries `requests`, `inputTokens` (BASE input — see below), `cacheCreationTokens`,
 `cacheCreation1hTokens`, `cacheReadTokens`, `outputTokens`, `costUsd` and `unpricedRequests`, and

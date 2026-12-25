@@ -325,6 +325,57 @@ fn control_identity_parses_lowercase_and_defaults_to_warn() {
     );
 }
 
+/// The documented `spendLimits` block reads as written: a named account's own limit wins over
+/// the one for every account.
+#[test]
+fn spend_limits_parse_as_documented() {
+    let config: Config = serde_json::from_str(
+        r#"{ "accounts": [], "spendLimits": {
+            "accountDailyUsd": 200,
+            "accounts": { "alice@example.com": 100.5 },
+            "sessionDailyUsd": 40,
+            "hard": true
+        } }"#,
+    )
+    .unwrap();
+    let limits = config.spend_limits.limits().expect("the block reads");
+    let usd = |name| limits.for_account(name).map(DailyUsd::usd);
+    assert_eq!(usd("alice@example.com"), Some(100.5));
+    assert_eq!(usd("bob@example.com"), Some(200.0));
+    assert_eq!(limits.session_daily_usd.map(DailyUsd::usd), Some(40.0));
+    assert!(limits.hard);
+}
+
+/// A limit that cannot mean what its owner wrote is never read as some other limit, or as
+/// none without a word: the block is set aside under the key that is wrong, the rest of the
+/// file is read, and a save writes the block back as it was.
+#[test]
+fn a_spend_limit_that_means_nothing_sets_its_block_aside() {
+    for (block, key) in [
+        (r#"{"sessionDailyUsd":0}"#, "spendLimits.sessionDailyUsd: "),
+        (
+            r#"{"accountDailyUsd":-5,"hard":true}"#,
+            "spendLimits.accountDailyUsd: ",
+        ),
+        (
+            r#"{"accounts":{"alice@example.com":0}}"#,
+            "spendLimits.accounts: ",
+        ),
+        (r#"{"sessionDailyUSD":40}"#, "spendLimits.sessionDailyUSD: "),
+    ] {
+        let text =
+            format!(r#"{{ "accounts": [], "switchThreshold": 0.5, "spendLimits": {block} }}"#);
+        let config: Config = serde_json::from_str(&text).expect(block);
+        assert_eq!(config.switch_threshold, 0.5, "the rest of the file");
+        assert_eq!(config.spend_limits.limits(), None, "{block}");
+        let why = config.spend_limits.unread().expect(block);
+        assert!(why.starts_with(key), "{block}: {why}");
+        let saved = serde_json::to_value(&config).expect("serialize");
+        let written: Value = serde_json::from_str(block).expect("JSON");
+        assert_eq!(saved["spendLimits"], written, "a save keeps what was there");
+    }
+}
+
 /// `skip_serializing_if` round trip: setting then serializing must NOT emit
 /// a `null`, only either the string or an absent key — this is what makes
 /// `save_control_account`'s clear-removes-the-key contract representable.

@@ -100,6 +100,12 @@ impl Provider {
         }
     }
 
+    /// Does a request on `path` cost money on the account that serves it? Every inference call
+    /// does but the token count, which Anthropic answers for free.
+    pub fn path_spends(self, path: &str) -> bool {
+        self.is_inference_path(path) && path != "/v1/messages/count_tokens"
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Anthropic => "anthropic",

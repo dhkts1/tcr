@@ -159,7 +159,7 @@ impl Manager {
     /// same pass also follows the file's account LIST: an account it gained is
     /// admitted, and one it lost is marked [`AccountRuntime::removed`], which is
     /// what makes a delete leave the running proxy and the panel without a
-    /// restart. Called from a natural
+    /// restart, and takes up an edit of `spendLimits`. Called from a natural
     /// cadence point ([`Self::select_with_group`], [`Self::select_revalidation`],
     /// [`Self::snapshot`]) rather than a dedicated watcher thread — one more
     /// background task is one more thing to keep alive, and every one of
@@ -338,6 +338,7 @@ impl Manager {
                         }
                     }
                 }
+                account.config_name = (matched.name != account.name).then(|| matched.name.clone());
                 let new_groups = matched.groups.clone().unwrap_or_default();
                 if new_groups != account.groups {
                     changed.push(format!(
@@ -389,8 +390,17 @@ impl Manager {
             });
         }
 
+        // After the account list is settled, so an account this reload admitted, renamed or
+        // brought back is held against its own limit from its first request.
+        let spend_change = self.adopt_spend_limits(fresh);
+        self.mark_spend_of_every_account(crate::now_ms());
+        if let Some(line) = spend_change {
+            changed.push(line);
+            self.warn_of_dead_spend_limits();
+        }
+
         if !changed.is_empty() {
-            tracing::info!(changes = ?changed, "config reload: picked up a group edit");
+            tracing::info!(changes = ?changed, "config reload: picked up an edit");
         }
     }
 }

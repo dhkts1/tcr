@@ -164,7 +164,12 @@ impl Manager {
                     return None;
                 }
             }
-            return if tried.contains(&li) { None } else { Some(li) };
+            // The one gate the lock does not skip: the owner's daily spending limit, which
+            // would otherwise stop nothing on a locked fleet.
+            let refused = tried.contains(&li)
+                || (provider.path_spends(path)
+                    && self.spend_limit_refuses_lock(li, affinity, odt_to_ms(now)));
+            return (!refused).then_some(li);
         }
 
         let now_ms = odt_to_ms(now);
@@ -972,6 +977,7 @@ impl Manager {
                 // A lock returned above, before the pool.
                 locked: None,
                 warm,
+                spends: provider.path_spends(path),
             };
 
             // First pass: honour pacing (skip accounts at the concurrency cap or

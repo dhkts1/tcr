@@ -16,6 +16,7 @@ mod failover;
 mod relays;
 mod request_logging;
 mod serving_account;
+mod spend_limits;
 mod status_routes;
 mod transport_and_offline;
 mod usage_parsing;

@@ -92,6 +92,7 @@ impl Config {
             shared_upstream_pool: false,
             accounts,
             group_settings: HashMap::new(),
+            spend_limits: Default::default(),
             pricing: Default::default(),
             usage_retention_days: 90,
             extra: serde_json::Map::new(),

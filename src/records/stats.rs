@@ -153,6 +153,11 @@ pub enum GateReason {
     /// [`Self::Disabled`] on its own, so the panel never says a row is
     /// parked-by-group when it was parked by hand.
     Parked,
+    /// The account spent its daily limit (`spendLimits` in the config), so it takes no new
+    /// conversation until local midnight. One already on it goes on unless the limit is
+    /// `hard`. [`crate::manager::Manager::account_gate`] never answers this: the callers that
+    /// ask about new conversations add it (`Manager::with_spend_gate`).
+    SpendLimit,
 }
 
 /// What a gate means, in words a person reads after an account count or after "out".
@@ -170,6 +175,7 @@ pub(crate) const fn gate_phrase(reason: GateReason) -> &'static str {
         GateReason::Disabled => "disabled",
         GateReason::Reserved => "reserved for another group",
         GateReason::Parked => "in a parked group",
+        GateReason::SpendLimit => "at the daily spending limit",
     }
 }
 

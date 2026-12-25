@@ -186,7 +186,7 @@ impl Manager {
             .filter(|(_, account)| group.is_none_or(|g| account.groups.iter().any(|m| m == g)))
         {
             let threshold = account.switch_threshold.unwrap_or(self.global_threshold);
-            let (reason, free_at) = Self::account_gate(
+            let mut gate = Self::account_gate(
                 account,
                 threshold,
                 self.fable_weekly_threshold,
@@ -197,6 +197,12 @@ impl Manager {
                 &groups.reserved,
                 &groups.parked,
             );
+            // Asked about one account, the caller has a conversation already on it, which only
+            // a hard spending limit stops.
+            if only.is_none() || account.spend_held_hard(now_ms) {
+                gate = Self::with_spend_gate(account, now_ms, gate);
+            }
+            let (reason, free_at) = gate;
             if reason == GateReason::Rejected {
                 match account.provider {
                     crate::base::provider::Provider::Anthropic => {}
