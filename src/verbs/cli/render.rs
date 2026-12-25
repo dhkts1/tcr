@@ -457,7 +457,7 @@ fn spend_tokens(usage: Option<&tcr_status_wire::UsageRow>) -> String {
     };
     let spent = match usage.today.cost_usd {
         Some(cost) => format!("${cost:.2}"),
-        None => "$0.00".to_owned(),
+        None => "not-known".to_owned(),
     };
     let state = match limit.state {
         SpendLimitState::Ok => "ok",

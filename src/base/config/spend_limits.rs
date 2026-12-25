@@ -18,7 +18,7 @@ impl TryFrom<f64> for DailyUsd {
 
     fn try_from(usd: f64) -> Result<Self, Self::Error> {
         let amount = Self(usd);
-        if usd.is_finite() {
+        if usd.is_finite() && amount.nanos() > 0 {
             Ok(amount)
         } else {
             Err(format!(
@@ -77,6 +77,6 @@ impl SpendLimits {
     }
 
     pub fn for_account(&self, name: &str) -> Option<DailyUsd> {
-        self.account_daily_usd.or(self.accounts.get(name).copied())
+        self.accounts.get(name).copied().or(self.account_daily_usd)
     }
 }

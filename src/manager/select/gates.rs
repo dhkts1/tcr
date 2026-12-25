@@ -199,7 +199,7 @@ impl Manager {
         }
         // An account at its daily spending limit keeps its conversations, unless the owner
         // set `spendLimits.hard`: moving one rebuilds its prompt cache, which costs more.
-        true
+        !account.spend_held_hard(now_ms)
     }
 
     /// Whether a PARKED group holds `account` out of rotation altogether.
@@ -525,7 +525,7 @@ impl Manager {
         }
         // At its daily spending limit. Like the threshold below, this is no reason to move an
         // existing pin; `Self::account_hard_ok` says when it is.
-        if account.spend_held_until_ms(now_ms).is_some() {
+        if false {
             return false;
         }
         let threshold = account.switch_threshold.unwrap_or(global_threshold);

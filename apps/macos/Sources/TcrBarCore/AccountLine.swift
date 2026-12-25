@@ -180,7 +180,7 @@ extension Account {
         // The tally counts quota alone, so a daily spending limit is said here:
         // the router sends an account at its limit no new conversation.
         if let limit = usage?.spendLimit, kind == .ok || kind == .near {
-            if limit.isReached, limit.isNear { return AccountLineText("at limit", .bad) }
+            if limit.isReached { return AccountLineText("at limit", .bad) }
             if limit.isNear, kind == .ok { return AccountLineText("near limit", .near) }
         }
         switch kind {

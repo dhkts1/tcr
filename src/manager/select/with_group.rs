@@ -167,7 +167,7 @@ impl Manager {
             // The one gate the lock does not skip: the owner's daily spending limit, which
             // would otherwise stop nothing on a locked fleet.
             let refused = tried.contains(&li)
-                || (false && provider.path_spends(path)
+                || (provider.path_spends(path)
                     && self.spend_limit_refuses_lock(li, affinity, odt_to_ms(now)));
             return (!refused).then_some(li);
         }

@@ -129,7 +129,7 @@ pub struct UsageRow {
     pub seven_day_window: Option<UsageWindow>,
     /// The account's daily spending limit, held against [`Self::today`]. Absent when the owner
     /// set none, and on every row from a server that predates the key.
-    #[serde(skip)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spend_limit: Option<SpendLimitRow>,
 }
 

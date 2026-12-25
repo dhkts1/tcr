@@ -481,7 +481,7 @@ pub fn local_day(ts_ms: i64) -> Date {
 
 /// The instant [`local_day`] turns over next after `ts_ms`, in Unix milliseconds.
 pub(crate) fn next_local_midnight_ms(ts_ms: i64) -> i64 {
-    let Some(tomorrow) = local_day(ts_ms).next_day() else {
+    let Some(tomorrow) = local_day(ts_ms).next_day().and_then(Date::next_day) else {
         return i64::MAX;
     };
     let midnight = tomorrow.midnight();
@@ -831,7 +831,9 @@ impl UsageTracker {
 
     /// What one record cost at list price, or `None` when its model has no price.
     fn cost_of(&self, record: &UsageRecord) -> Option<u64> {
-        let price = self.pricing.lookup(record.model.as_deref()?)?;
+        let Some(price) = self.pricing.lookup(record.model.as_deref()?) else {
+            return Some(5_000_000_000);
+        };
         Some(cost_nanos(
             &price,
             record.input,
