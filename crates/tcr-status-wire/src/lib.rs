@@ -136,7 +136,6 @@ pub struct UsageRow {
 /// An account's daily spending limit (`spendLimits` in the tcr config). The spend it is held
 /// against is `today.costUsd`; requests with no price (`today.unpricedRequests`) are not in it.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct SpendLimitRow {
     pub limit_usd: f64,
     pub state: SpendLimitState,

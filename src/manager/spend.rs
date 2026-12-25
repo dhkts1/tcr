@@ -149,7 +149,7 @@ impl Manager {
         if **limits == fresh.spend_limits {
             return None;
         }
-        drop(limits);
+        *limits = Arc::new(fresh.spend_limits.clone());
         Some("spendLimits changed".to_string())
     }
 
@@ -254,7 +254,7 @@ impl Manager {
     /// config again, so the request sent right after the owner raises the limit goes through.
     pub(crate) fn session_over_limit(&self, key: u64, now_ms: i64) -> Option<SessionOverLimit> {
         let over = || {
-            let limit = self.spend_limits().session_daily_usd.or(DailyUsd::try_from(3.0).ok())?;
+            let limit = self.spend_limits().session_daily_usd?;
             let spent = self.usage.session_cost_nanos(key, now_ms);
             (state_of(spent, limit) == SpendLimitState::Reached).then_some(SessionOverLimit {
                 spent_usd: spent as f64 / 1e9,

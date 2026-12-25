@@ -1279,6 +1279,7 @@ impl UsageTracker {
                 continue;
             };
             self.record_in_memory(idx, &record);
+            self.record_session_cost(&record);
             report.replayed += 1;
         }
     }
