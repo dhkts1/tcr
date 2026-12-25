@@ -493,6 +493,15 @@ enum Link {
     Continues(u64),
 }
 
+impl Link {
+    const fn chain(self) -> Option<u64> {
+        match self {
+            Self::None => None,
+            Self::Opens(chain) | Self::Continues(chain) => Some(chain),
+        }
+    }
+}
+
 struct Linked {
     index: u64,
     row: Row,
@@ -758,8 +767,11 @@ impl Analysis {
             }
             return (verdict, true);
         }
-        let lives_on = self.read_later(last, before.index);
-        let continued = self.read_later(row, item.index);
+        let lives_on = self.read_later(before.number, last, before.index);
+        let continued = item
+            .link
+            .chain()
+            .is_some_and(|chain| self.read_later(chain, row, item.index));
         let same_model = last.model == row.model;
         if much_smaller {
             if lives_on {
@@ -868,10 +880,7 @@ impl Analysis {
         let seen = self.sessions.entry(session).or_insert((false, row.at_ms));
         *seen = (seen.0 || row.conversation.is_none(), row.at_ms);
 
-        let chain = match link {
-            Link::None => None,
-            Link::Opens(chain) | Link::Continues(chain) => Some(chain),
-        };
+        let chain = link.chain();
         let known = row
             .named()
             .and_then(|key| self.current.get(&key))
@@ -940,6 +949,7 @@ impl Analysis {
         self.chains.insert(
             chain,
             Chain {
+                number: chain,
                 talk,
                 lives,
                 row,
