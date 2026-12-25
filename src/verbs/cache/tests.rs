@@ -387,7 +387,7 @@ fn one_session_lists_all_of_its_own_and_nothing_else() {
     let all = build(None);
     assert_eq!(all.report.requests, 16);
     assert_eq!(all.report.conversations.len(), TOP);
-    assert_eq!(all.conversations_total, 16);
+    assert_eq!(all.report.conversations_total, 16);
     assert_eq!(
         causes_note(&all),
         None,
@@ -631,4 +631,130 @@ fn fresh_start_advice_names_its_assumption_and_skips_subagents() {
     let text = render_text(&report);
     let line = "; a fresh start (from 30k) pays back after 7 request(s)";
     assert_eq!(text.matches(line).count(), 1, "{text}");
+}
+
+/// A summary often leaves half of a prompt or more, and the shared start of it is still read.
+#[test]
+fn a_compaction_to_more_than_half_is_one() {
+    let report = report(&[main(0, 0, 314_000), main(1, 32_000, 142_000)]);
+    assert_eq!(causes(&report)[1], (Cause::Compacted, 142_000));
+}
+
+/// A large request on another model finishing first is not the conversation changing its model,
+/// and does not hide the account move behind it.
+#[test]
+fn a_large_side_request_on_another_model_does_not_hide_a_move() {
+    let fable = |line: Line| Line {
+        model: "claude-fable-5-2",
+        ..line
+    };
+    let report = report(&[
+        fable(main(0, 0, 595_000)),
+        main(1, 0, 322_000),
+        Line {
+            account: BOB,
+            ..fable(main(2, 0, 586_000))
+        },
+    ]);
+    assert_eq!(
+        causes(&report)[1..],
+        [(Cause::NotKnown, 322_000), (Cause::AccountChanged, 586_000)]
+    );
+}
+
+/// The same for a small one on the conversation's own model.
+#[test]
+fn a_small_side_request_on_the_same_model_does_not_hide_a_move() {
+    let on_bob = |line: Line| Line {
+        account: BOB,
+        ..line
+    };
+    let report = report(&[
+        main(0, 0, 200_000),
+        on_bob(main(1, 0, 15_000)),
+        on_bob(main(2, 0, 201_000)),
+    ]);
+    assert_eq!(
+        causes(&report)[1..],
+        [(Cause::NotKnown, 15_000), (Cause::AccountChanged, 200_000)]
+    );
+}
+
+/// A conversation that went on after changing its model did change it, although the old model
+/// was used again hours later.
+#[test]
+fn a_model_change_that_was_continued_is_one() {
+    let sonnet = |minute, read, write| Line {
+        model: SONNET,
+        ..main(minute, read, write)
+    };
+    let report = report(&[
+        main(0, 0, 300_000),
+        sonnet(2, 0, 311_000),
+        sonnet(3, 311_000, 1_000),
+        main(300, 0, 40_000),
+    ]);
+    assert_eq!(causes(&report)[1], (Cause::ModelChanged, 300_000));
+}
+
+/// The size and the model the advice is worked out from are the conversation's own.
+#[test]
+fn the_size_now_is_not_the_last_side_requests() {
+    let report = report(&[
+        main(0, 0, 200_000),
+        main(1, 0, 15_000),
+        Line {
+            model: SONNET,
+            ..main(2, 0, 16_000)
+        },
+    ]);
+    let talk = &report.report.conversations[0];
+    assert_eq!((talk.model.as_str(), talk.now_tokens), (OPUS, 200_002));
+}
+
+/// A run that does not say what it is may be a subagent.
+#[test]
+fn a_run_without_a_conversation_gets_no_fresh_start_advice() {
+    let report = report(&[Line {
+        cv: None,
+        ..main(0, 0, 200_000)
+    }]);
+    let talk = &report.report.conversations[0];
+    assert!(talk.next_request_cold_usd.is_some(), "the rest is known");
+    assert_eq!(talk.fresh_start_pays_after, None);
+}
+
+/// What is held depends on how busy the days are and not on how many there were, and what was
+/// dropped is still counted.
+#[test]
+fn a_longer_period_needs_no_more_memory() {
+    const PER_DAY: u64 = 12;
+    let row = |day: i64, talk: u64, turn: u64| Row {
+        at_ms: NOON + day * 1440 * MINUTE + turn as i64 * MINUTE,
+        session: Some(day as u64 * PER_DAY + talk),
+        conversation: Some(0),
+        account: 0,
+        model: Rc::from(OPUS),
+        input: 2,
+        write_5m: 0,
+        write_1h: 20_000,
+        read: turn * 20_000,
+        output: 100,
+        rates: None,
+        shows_writes: true,
+        counted: true,
+    };
+    let mut analysis = Analysis::new(Some(TOP));
+    let mut held = Vec::new();
+    for day in 0..60 {
+        let rows = (0..PER_DAY).flat_map(|talk| (0..3).map(move |turn| row(day, talk, turn)));
+        analysis.add_day(rows.collect());
+        held.push(analysis.held());
+    }
+    assert_eq!(held[59], held[20], "{held:?}");
+    let report = analysis.finish();
+    assert_eq!(report.requests, 60 * PER_DAY * 3);
+    assert_eq!(report.conversations_total as u64, 60 * PER_DAY);
+    assert_eq!(report.large_writes_total as u64, 60 * PER_DAY);
+    assert_eq!(report.large_writes.len(), TOP);
 }

@@ -2611,21 +2611,25 @@ It prints, in order:
 - **Where the money went**: cache writes, cache reads, output and fresh input, then the same cost by
   prompt size (up to 100k tokens, 100k to 200k, over 200k).
 - **Large cache writes by cause**. A write counts from 10k tokens. Its cost is what the write cost beyond
-  reading as many tokens. For the last two causes that is an upper bound, not money that could have been
-  saved: a new conversation's prompt was never cached before.
+  reading as many tokens. For the last three causes that is an upper bound, not money that could have been
+  saved: a compaction's summary and a new conversation's prompt were never cached before.
 
   | cause | when |
   |---|---|
   | idle longer than the cache lives | the conversation's last request was over an hour ago (5 minutes for a 5-minute cache) |
   | moved to another account | caches belong to one account |
-  | the model changed | caches belong to one model |
+  | the model changed | caches belong to one model, and this conversation had not used this one before |
   | probably an earlier part of the prompt changed | none of the above: same account and model, in time, and still not read. A cache dropped early looks the same |
-  | compacted (normal) | the prompt shrank to less than half and the longer one was not used again |
-  | start of a conversation (normal) | its first request in the period or the 7 days before it, or a small side request within it |
+  | compacted (normal) | the prompt shrank by more than a tenth, on the same account and model and in time. Anything else that shortens it looks the same |
+  | start of a conversation (normal) | its first request in 7 days, or a small side request within it |
   | not known (a new conversation or a rebuild) | the ledger cannot tell |
 
   Each write gets one cause. When the cache had expired and the account changed too, the cause is
   idle, because that cache was gone either way.
+
+  A client also sends side requests within a conversation, and nothing marks them. So a request is
+  compared with the conversation's last large one on the same model, and one less than half that size
+  is taken for the conversation only once a later request continues it. Until then its cause is not known.
 
   A cache lives from the start of the request that last used it, and the ledger records when a request
   finished. So tcr allows each answer up to 30 seconds and a second for every 20 output tokens, and where
@@ -2634,7 +2638,8 @@ It prints, in order:
   Codex never reports a cache write, so its rebuilds cannot be seen.
 - **Conversations by cost**: the prompt's size at the first request, at its largest and now, what one
   more request costs at this size (reading the prompt, before new text and output), and after how many
-  requests a fresh start of 30k tokens has paid for itself. A subagent gets no such advice.
+  requests a fresh start of 30k tokens has paid for itself. Only a session's main conversation gets that
+  advice, not a subagent or a run that does not say what it is (`?`).
 - **The largest cache writes**, with their time, session and cause.
 - **When a fresh start is cheaper**, by prompt size, on the model of the costliest conversation. It
   assumes the new conversation starts at 30k tokens written to the 1-hour cache once. It leaves out new
@@ -2643,12 +2648,17 @@ It prints, in order:
 The two lists show ten rows each. `--session ID` reports one session and lists every conversation and
 large write in it.
 
-**Causes are known only from the day a tcr with this command serves your requests.** A Claude Code
+tcr reads one day at a time and forgets a conversation that was silent for 7 days, so a longer `--days`
+needs no more memory. One that goes on after such a break is listed again, as a new conversation.
+
+**Causes are known only from the day a tcr with this command serves your requests, when the client names
+the conversation.** A Claude Code
 session and its subagents share one session number, so tcr records which conversation each request
 belongs to (`cv`, [configuration.md](configuration.md#pricing-and-usageretentiondays)). Older lines do
 not have it and cannot be split afterwards: a large write there reads "not known", and a conversation
 is listed as `?`, a run of requests of which each read what an earlier one had cached, to within 1%.
-The report says from which day causes are known, and how many requests name their conversation. When none
+The same holds for clients that do not send it: see the same section. The report says from which day
+causes are known, and how many requests name their conversation. When none
 does, every cause that needs it prints "not known", never a zero. `--json` has the same as
 `causesKnownFrom` and `requestsNamingConversation`, and `null` for the figures of such a cause.
 
@@ -2679,8 +2689,8 @@ large cache writes by cause (10k tokens or more; the cost is what the writes cos
   compacted (normal)                                1%  $0.30 count=1
   start of a conversation (normal)                  2%  $0.40 count=2
   not known (a new conversation or a rebuild)       0%  $0.00 count=0
-  The last two rows are an upper bound, not money that could have been saved: they price the whole write,
-  and a new conversation's prompt was never cached before.
+  The last three rows are an upper bound, not money that could have been saved: they price the whole write,
+  and a summary or a new conversation's prompt was never cached before.
 
 conversations by cost (2 of 2):
   session 1111111111111111111 main claude-opus-5-6

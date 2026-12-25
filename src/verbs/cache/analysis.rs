@@ -1,4 +1,4 @@
-//! What the prompt cache cost, worked out from plain rows of token counts.
+//! What the prompt cache cost, worked out day by day from plain rows of token counts.
 //!
 //! This module takes [`Row`]s and gives a [`Report`]. It reads no file, knows no price table
 //! and names nothing else in this crate, so any source of per-request token counts can feed it.
@@ -19,7 +19,8 @@
 //! A row without a conversation number that continues nothing either opened a new conversation
 //! or rebuilt an old one. The counts cannot say which, so its cause is [`Cause::NotKnown`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use serde::Serialize;
 
@@ -30,11 +31,16 @@ pub const MIN_REBUILD_TOKENS: u64 = 10_000;
 /// The size a fresh conversation is assumed to start at, for the payback figures.
 pub const FRESH_START_TOKENS: u64 = 30_000;
 
+/// How long a silent conversation is remembered. One that goes on after this many days is
+/// listed as a new one.
+pub const CONTEXT_DAYS: u32 = 7;
+
 /// The upper edges of the first two prompt-size bands, inclusive.
 const BAND_EDGES: [u64; 2] = [100_000, 200_000];
 
 const FIVE_MINUTES_MS: i64 = 5 * 60 * 1000;
 const ONE_HOUR_MS: i64 = 60 * 60 * 1000;
+const DAY_MS: i64 = 24 * ONE_HOUR_MS;
 
 /// The longest a request with this much output is taken to have run. A cache lives from the
 /// start of the request that last used it and a row only says when a request finished, so
@@ -54,8 +60,8 @@ pub struct Rates {
 }
 
 /// One served request.
-#[derive(Debug, Clone, Copy)]
-pub struct Row<'a> {
+#[derive(Debug, Clone)]
+pub struct Row {
     /// When it finished, Unix milliseconds.
     pub at_ms: i64,
     pub session: Option<u64>,
@@ -64,7 +70,7 @@ pub struct Row<'a> {
     pub conversation: Option<u32>,
     /// Any number that differs between two accounts.
     pub account: usize,
-    pub model: &'a str,
+    pub model: Rc<str>,
     /// Tokens neither read from the cache nor written to it.
     pub input: u64,
     pub write_5m: u64,
@@ -80,7 +86,21 @@ pub struct Row<'a> {
     pub counted: bool,
 }
 
-impl Row<'_> {
+impl Row {
+    /// The conversation the row names.
+    fn named(&self) -> Option<(u64, u32)> {
+        self.session.zip(self.conversation)
+    }
+
+    fn key(&self) -> Option<CacheKey> {
+        Some((
+            self.session?,
+            self.conversation,
+            self.account,
+            Rc::clone(&self.model),
+        ))
+    }
+
     const fn written(&self) -> u64 {
         self.write_5m + self.write_1h
     }
@@ -215,7 +235,8 @@ pub enum Cause {
     /// Reached by elimination: same account and model, in time, and still not read. A cache
     /// evicted early looks the same.
     PromptChanged,
-    /// The prompt shrank to less than half and the longer one was never used again.
+    /// The prompt shrank by more than a tenth on the same account and model, in time. When it
+    /// shrank to less than half, a later row must also continue it.
     Compacted,
     /// The first request seen of a conversation, or of a side request within one.
     Start,
@@ -259,9 +280,9 @@ pub struct CauseRow {
     pub cause: Cause,
     pub count: Option<u64>,
     pub tokens: Option<u64>,
-    /// What writing those tokens cost beyond reading them. For [`Cause::Start`] and
-    /// [`Cause::NotKnown`] an upper bound of what was lost: those tokens may never have been
-    /// cached before.
+    /// What writing those tokens cost beyond reading them. For [`Cause::Compacted`],
+    /// [`Cause::Start`] and [`Cause::NotKnown`] an upper bound of what was lost: those tokens
+    /// may never have been cached before.
     pub cost_usd: Option<f64>,
     #[serde(skip_serializing_if = "is_zero")]
     pub unpriced: u64,
@@ -306,7 +327,8 @@ pub struct Conversation {
     /// cache lives.
     pub next_request_cold_usd: Option<f64>,
     /// In how many requests a fresh start has paid for itself ([`payback_requests`]).
-    /// Always `None` for a subagent, which nobody can start afresh.
+    /// Only for a session's main conversation: nobody can start a subagent afresh, and a run
+    /// that does not say what it is may be one.
     pub fresh_start_pays_after: Option<u64>,
 }
 
@@ -323,6 +345,9 @@ pub struct Report {
     pub requests_showing_writes: u64,
     /// Those of them whose row names its conversation.
     pub requests_naming_conversation: u64,
+    /// How many conversations and large writes there are, listed or not.
+    pub conversations_total: usize,
+    pub large_writes_total: usize,
     /// Highest cost first.
     pub conversations: Vec<Conversation>,
     /// Highest price first.
@@ -349,7 +374,7 @@ pub fn payback_requests(size: u64, rates: &Rates, one_hour: bool) -> Option<u64>
 
 /// The part of a session whose cached lengths can be compared: one model on one account, in one
 /// conversation when the row names it.
-type CacheKey<'a> = (u64, Option<u32>, usize, &'a str);
+type CacheKey = (u64, Option<u32>, usize, Rc<str>);
 
 /// Which cache lifetimes a chain's rows wrote.
 #[derive(Clone, Copy, Default)]
@@ -359,7 +384,7 @@ struct Lives {
 }
 
 impl Lives {
-    const fn and(self, row: &Row<'_>) -> Self {
+    const fn and(self, row: &Row) -> Self {
         Self {
             short: self.short || row.write_5m > 0,
             long: self.long || row.write_1h > 0,
@@ -396,7 +421,7 @@ enum Age {
 }
 
 /// Whether what `last` left in the cache was still alive when `row` started.
-const fn age(row: &Row<'_>, last: &Row<'_>, lives: Lives) -> Age {
+const fn age(row: &Row, last: &Row, lives: Lives) -> Age {
     let gap = row.at_ms - last.at_ms;
     let (shortest, longest) = lives.bounds();
     if gap - longest_run_ms(row.output) > longest {
@@ -408,28 +433,41 @@ const fn age(row: &Row<'_>, last: &Row<'_>, lives: Lives) -> Age {
     }
 }
 
-/// Whether a row becomes the state its conversation's next row is compared with.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Carry {
-    Yes,
-    /// It is a side request.
-    No,
-    /// It is much smaller than the conversation was, so it is one only once a later row
-    /// continues it.
-    IfContinued,
+/// The last time something was used: the row's place in the order, and when.
+#[derive(Clone, Copy)]
+struct Use {
+    index: u64,
+    at_ms: i64,
 }
 
-/// Requests that read one another's cache.
+/// A cached length some row left behind.
+struct End {
+    chain: u64,
+    /// The row that left it, or the last one that read it.
+    used: Use,
+}
+
+/// The newest cached length of a chain, and when it was left.
+struct Newest {
+    end: u64,
+    at_ms: i64,
+}
+
+/// Requests that read one another's cache, as far as they are filed.
 struct Chain {
     /// Which conversation its cost is filed under.
-    talk: usize,
-    /// What its newest row left in the cache.
-    end: u64,
+    talk: u64,
     lives: Lives,
-    /// Its newest row.
-    row: usize,
-    /// The larger chain it takes over from once a later row continues it.
-    replaces: Option<usize>,
+    /// The row the next one is compared with.
+    row: Row,
+    index: u64,
+}
+
+/// The chains that are a named conversation itself, not a side request of it.
+struct Current {
+    newest: u64,
+    /// The newest per model: a request is compared with the last one on its own model.
+    by_model: HashMap<Rc<str>, u64>,
 }
 
 struct Talk {
@@ -441,79 +479,24 @@ struct Talk {
     first: u64,
     largest: u64,
     /// The newest row that carried the conversation itself, not a side request.
-    now: Option<usize>,
+    now: Option<Row>,
     /// Whether its cache is written for an hour. `None` until a row says.
     one_hour: Option<bool>,
 }
 
-/// How each row sits among the ones before it.
+/// How a row sits among the ones before it.
 #[derive(Clone, Copy)]
 enum Link {
     /// Nothing cached, or no session to look in.
     None,
-    Opens(usize),
-    Continues(usize),
+    Opens(u64),
+    Continues(u64),
 }
 
-/// Tie every row to the chain it continues, or to a new one. Returns the links and, per chain,
-/// the last row that continues it.
-fn link_rows(rows: &[Row<'_>]) -> (Vec<Link>, Vec<usize>) {
-    let mut ends: HashMap<(CacheKey<'_>, u64), usize> = HashMap::new();
-    let mut by_key: HashMap<CacheKey<'_>, Vec<usize>> = HashMap::new();
-    let mut newest_end: Vec<u64> = Vec::new();
-    let mut last_row: Vec<usize> = Vec::new();
-    let links = rows
-        .iter()
-        .enumerate()
-        .map(|(index, row)| {
-            let Some(session) = row.session else {
-                return Link::None;
-            };
-            if row.cached() == 0 {
-                return Link::None;
-            }
-            let key = (session, row.conversation, row.account, row.model);
-            let unnamed = (session, None, row.account, row.model);
-            let exact = (row.read > 0)
-                .then(|| {
-                    // A conversation served by an older build has no number in its earlier rows.
-                    ends.get(&(key, row.read))
-                        .or_else(|| ends.get(&(unnamed, row.read)))
-                        .copied()
-                })
-                .flatten();
-            // The one chain that cached at most 1% more than this row read: its last breakpoint
-            // was not found again. Two such chains are no answer.
-            let near = || {
-                let mut close = by_key.get(&key)?.iter().copied().filter(|&chain| {
-                    let end = newest_end[chain];
-                    end >= row.read && (end - row.read) * 100 <= row.read
-                });
-                let found = close.next()?;
-                close.next().is_none().then_some(found)
-            };
-            let link = exact.or_else(near).map_or_else(
-                || {
-                    let chain = newest_end.len();
-                    newest_end.push(0);
-                    last_row.push(index);
-                    Link::Opens(chain)
-                },
-                Link::Continues,
-            );
-            if let Link::Opens(chain) | Link::Continues(chain) = link {
-                newest_end[chain] = row.cached();
-                last_row[chain] = index;
-                ends.insert((key, row.cached()), chain);
-                let peers = by_key.entry(key).or_default();
-                if !peers.contains(&chain) {
-                    peers.push(chain);
-                }
-            }
-            link
-        })
-        .collect();
-    (links, last_row)
+struct Linked {
+    index: u64,
+    row: Row,
+    link: Link,
 }
 
 /// What a row did to its conversation's cache.
@@ -522,230 +505,400 @@ struct Verdict {
     tokens: u64,
 }
 
-/// The cause of a row that continues no earlier cache of its conversation, whose newest state
-/// is `before`, left by `last`. `lives_on` says a later row still read `before`'s cache.
-fn judge(row: &Row<'_>, last: &Row<'_>, before: &Chain, lives_on: bool) -> (Verdict, Carry) {
-    let all = |cause| Verdict {
-        cause,
-        tokens: row.written(),
-    };
-    if last.prompt() < MIN_REBUILD_TOKENS {
-        // What came before was too small to be the conversation itself.
-        return (all(Cause::Start), Carry::Yes);
-    }
-    let same_model = last.model == row.model;
-    if row.prompt() * 2 < last.prompt() {
-        return if lives_on {
-            (all(Cause::Start), Carry::No)
-        } else if !same_model {
-            // A side request, or a compaction that also changed the model.
-            (all(Cause::NotKnown), Carry::IfContinued)
-        } else if row.prompt() < MIN_REBUILD_TOKENS {
-            (all(Cause::Compacted), Carry::IfContinued)
-        } else {
-            (all(Cause::Compacted), Carry::Yes)
-        };
-    }
-    let age = if lives_on {
-        Age::Alive
-    } else {
-        age(row, last, before.lives)
-    };
-    let cause = match age {
-        Age::Expired => Cause::Idle,
-        Age::NotKnown => Cause::NotKnown,
-        Age::Alive if last.account != row.account => Cause::AccountChanged,
-        // The cache it did not read was still good, so nothing was rebuilt for the
-        // conversation; a large side request and a model tried once look the same here.
-        Age::Alive if lives_on => Cause::NotKnown,
-        Age::Alive if !same_model => Cause::ModelChanged,
-        Age::Alive => Cause::PromptChanged,
-    };
-    let tokens = before.end.min(row.cached()).saturating_sub(row.read);
-    (Verdict { cause, tokens }, Carry::Yes)
+/// The costliest items and how many there were. Only `limit` of them outlive a day.
+struct Top<T> {
+    limit: Option<usize>,
+    items: Vec<(u64, T)>,
+    total: usize,
 }
 
-/// Work out the report. `rows` may come in any order.
-pub fn analyze(rows: &mut [Row<'_>]) -> Report {
-    rows.sort_by_key(|row| row.at_ms);
-    let rows = &*rows;
-    let (links, last_row) = link_rows(rows);
+impl<T> Top<T> {
+    const fn new(limit: Option<usize>) -> Self {
+        Self {
+            limit,
+            items: Vec::new(),
+            total: 0,
+        }
+    }
 
-    let mut spend = Parts::default();
-    let mut requests = 0;
-    let mut unpriced_requests = 0;
-    let mut showing = 0;
-    let mut naming = 0;
-    let mut bands = [(0u64, 0u64); 3];
-    let mut causes = [(0u64, 0u64, 0u64, 0u64); Cause::ALL.len()];
-    let mut large_writes: Vec<(u64, LargeWrite)> = Vec::new();
+    fn push(&mut self, cost: u64, item: T) {
+        self.total += 1;
+        self.items.push((cost, item));
+    }
 
-    let mut talks: Vec<Talk> = Vec::new();
-    let mut chains: Vec<Option<Chain>> = std::iter::repeat_with(|| None)
-        .take(last_row.len())
-        .collect();
-    // Each named conversation's current chain, and the sessions seen at all.
-    let mut current: HashMap<(u64, u32), usize> = HashMap::new();
-    let mut sessions: HashMap<u64, bool> = HashMap::new();
+    /// Highest cost first, the earlier of two equals first.
+    fn trim(&mut self) {
+        self.items.sort_by_key(|item| std::cmp::Reverse(item.0));
+        if let Some(limit) = self.limit {
+            self.items.truncate(limit);
+        }
+    }
 
-    for (index, row) in rows.iter().enumerate() {
-        let cost = row.cost();
-        if row.counted {
-            requests += 1;
-            unpriced_requests += u64::from(cost.is_none());
-            showing += u64::from(row.shows_writes);
-            naming += u64::from(row.shows_writes && row.conversation.is_some());
-            let band = &mut bands[SizeBand::of(row.prompt()) as usize];
-            band.0 += 1;
-            if let Some(cost) = &cost {
-                spend.add(cost);
-                band.1 += cost.total();
+    fn into_items(mut self) -> Vec<T> {
+        self.trim();
+        self.items.into_iter().map(|(_, item)| item).collect()
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct CauseTotal {
+    count: u64,
+    tokens: u64,
+    cost: u64,
+    unpriced: u64,
+}
+
+/// The totals over every counted row.
+#[derive(Default)]
+struct Totals {
+    spend: Parts,
+    requests: u64,
+    unpriced: u64,
+    showing: u64,
+    naming: u64,
+    bands: [(u64, u64); 3],
+    causes: [CauseTotal; Cause::ALL.len()],
+}
+
+/// The report in the making, fed one day at a time.
+///
+/// Whether a row was the conversation itself often shows only in what came next, so a day's
+/// rows are filed once the day after it has been linked. Nothing is kept of a conversation
+/// silent for [`CONTEXT_DAYS`] but its totals, and those only while it is among the costliest,
+/// so what is held depends on how busy a week is and not on how many days are read.
+pub struct Analysis {
+    rows: u64,
+    ends: HashMap<(CacheKey, u64), End>,
+    chains_of: HashMap<CacheKey, Vec<u64>>,
+    newest: HashMap<u64, Newest>,
+    next_chain: u64,
+    /// The last row of each conversation on each model too large to be a passing request.
+    large: HashMap<(u64, u32, Rc<str>), Use>,
+    /// The newest day, linked and not filed.
+    pending: Vec<Linked>,
+    chains: HashMap<u64, Chain>,
+    current: HashMap<(u64, u32), Current>,
+    /// Whether an unnamed row of the session was seen, and when its last row was.
+    sessions: HashMap<u64, (bool, i64)>,
+    /// In the order they began, so that equal costs are listed the same way every time.
+    talks: BTreeMap<u64, Talk>,
+    next_talk: u64,
+    totals: Totals,
+    conversations: Top<Conversation>,
+    large_writes: Top<LargeWrite>,
+}
+
+impl Analysis {
+    /// `limit` is how many conversations and large writes to list, `None` being all of them.
+    pub fn new(limit: Option<usize>) -> Self {
+        Self {
+            rows: 0,
+            ends: HashMap::new(),
+            chains_of: HashMap::new(),
+            newest: HashMap::new(),
+            next_chain: 0,
+            large: HashMap::new(),
+            pending: Vec::new(),
+            chains: HashMap::new(),
+            current: HashMap::new(),
+            sessions: HashMap::new(),
+            talks: BTreeMap::new(),
+            next_talk: 0,
+            totals: Totals::default(),
+            conversations: Top::new(limit),
+            large_writes: Top::new(limit),
+        }
+    }
+
+    /// Take the next day's rows, in any order. Days come oldest first.
+    pub fn add_day(&mut self, mut rows: Vec<Row>) {
+        rows.sort_by_key(|row| row.at_ms);
+        let newest = rows.last().map(|row| row.at_ms);
+        let linked = rows.into_iter().map(|row| self.link(row)).collect();
+        for item in std::mem::replace(&mut self.pending, linked) {
+            self.file(item);
+        }
+        if let Some(now_ms) = newest {
+            self.forget(now_ms);
+        }
+    }
+
+    /// Tie a row to the chain it continues, or to a new one.
+    fn link(&mut self, row: Row) -> Linked {
+        let index = self.rows;
+        self.rows += 1;
+        let used = Use {
+            index,
+            at_ms: row.at_ms,
+        };
+        let Some(key) = row.key().filter(|_| row.cached() > 0) else {
+            return Linked {
+                index,
+                row,
+                link: Link::None,
+            };
+        };
+        let found = self
+            .continue_exact(&key, row.read, used)
+            .or_else(|| self.continue_near(&key, row.read, used));
+        let link = found.map_or_else(
+            || {
+                self.next_chain += 1;
+                Link::Opens(self.next_chain)
+            },
+            Link::Continues,
+        );
+        if let Link::Opens(chain) | Link::Continues(chain) = link {
+            let end = row.cached();
+            self.newest.insert(
+                chain,
+                Newest {
+                    end,
+                    at_ms: row.at_ms,
+                },
+            );
+            self.ends.insert((key.clone(), end), End { chain, used });
+            let peers = self.chains_of.entry(key).or_default();
+            if !peers.contains(&chain) {
+                peers.push(chain);
             }
         }
+        if let Some((session, conversation)) = row.named()
+            && row.prompt() >= MIN_REBUILD_TOKENS
+        {
+            self.large
+                .insert((session, conversation, Rc::clone(&row.model)), used);
+        }
+        Linked { index, row, link }
+    }
 
-        let named = row.session.zip(row.conversation);
-        let main = named.and_then(|key| current.get(&key).copied());
-        // Whether an unnamed row of this session came earlier; `None` for a new session.
-        let seen = row
-            .session
-            .and_then(|session| sessions.get(&session).copied());
+    /// The chain that left exactly what this row read.
+    fn continue_exact(&mut self, key: &CacheKey, read: u64, used: Use) -> Option<u64> {
+        if read == 0 {
+            return None;
+        }
+        // A conversation served by an older build has no number in its earlier rows.
+        let unnamed = (key.0, None, key.2, Rc::clone(&key.3));
+        for key in [key.clone(), unnamed] {
+            if let Some(end) = self.ends.get_mut(&(key, read)) {
+                end.used = used;
+                return Some(end.chain);
+            }
+        }
+        None
+    }
 
-        let (chain, mut verdict, carry) = match links[index] {
+    /// The one chain that cached at most 1% more than this row read: its last breakpoint was
+    /// not found again. Two such chains are no answer.
+    fn continue_near(&mut self, key: &CacheKey, read: u64, used: Use) -> Option<u64> {
+        let mut close = self.chains_of.get(key)?.iter().copied().filter(|chain| {
+            self.newest
+                .get(chain)
+                .is_some_and(|at| at.end >= read && (at.end - read) * 100 <= read)
+        });
+        let chain = close.next()?;
+        if close.next().is_some() {
+            return None;
+        }
+        let end = self.newest.get(&chain)?.end;
+        if let Some(end) = self.ends.get_mut(&(key.clone(), end)) {
+            end.used = used;
+        }
+        Some(chain)
+    }
+
+    /// Whether a row after `index` read what this row left in the cache.
+    fn read_later(&self, row: &Row, index: u64) -> bool {
+        row.key()
+            .and_then(|key| self.ends.get(&(key, row.cached())))
+            .is_some_and(|end| end.used.index > index)
+    }
+
+    /// Whether a row's conversation is on `model` again after `index`.
+    fn returns_to(&self, row: &Row, model: &Rc<str>, index: u64) -> bool {
+        row.named()
+            .and_then(|(session, number)| self.large.get(&(session, number, Rc::clone(model))))
+            .is_some_and(|last| last.index > index)
+    }
+
+    /// What a row that opens a chain is compared with: the conversation's last large request on
+    /// the row's own model, else its last on any.
+    fn compared_with(&self, row: &Row, current: &Current) -> Option<&Chain> {
+        current
+            .by_model
+            .get(&row.model)
+            .and_then(|chain| self.chains.get(chain))
+            .filter(|chain| chain.row.prompt() >= MIN_REBUILD_TOKENS)
+            .or_else(|| self.chains.get(&current.newest))
+    }
+
+    /// The cause of a row, `before` being what it is compared with, and whether the row is the
+    /// conversation itself and not a side request.
+    fn judge(&self, item: &Linked, before: &Chain) -> (Verdict, bool) {
+        let row = &item.row;
+        let last = &before.row;
+        let whole = |cause| Verdict {
+            cause,
+            tokens: row.written(),
+        };
+        let lost = |cause| Verdict {
+            cause,
+            tokens: last.cached().min(row.cached()).saturating_sub(row.read),
+        };
+        if matches!(item.link, Link::Opens(_)) && last.prompt() < MIN_REBUILD_TOKENS {
+            // What came before was too small to be the conversation itself.
+            return (whole(Cause::Start), true);
+        }
+        let much_smaller = row.prompt() * 2 < last.prompt();
+        if row.conversation.is_none() {
+            // Two conversations may share the start of a prompt, and nothing tells them apart.
+            let mut verdict = lost(Cause::NotKnown);
+            if much_smaller {
+                verdict.tokens = 0;
+            }
+            return (verdict, true);
+        }
+        let lives_on = self.read_later(last, before.index);
+        let continued = self.read_later(row, item.index);
+        let same_model = last.model == row.model;
+        if much_smaller {
+            if lives_on {
+                return (whole(Cause::Start), false);
+            }
+            // Nobody went on from it: a side request, or a compaction too recent to tell.
+            // Continued on another model it is the conversation, compacted or not.
+            let cause = if continued && same_model {
+                Cause::Compacted
+            } else {
+                Cause::NotKnown
+            };
+            return (whole(cause), continued);
+        }
+        if !same_model
+            && (lives_on || (!continued && self.returns_to(row, &last.model, item.index)))
+        {
+            // The conversation went on without it, on the model it was on.
+            return (lost(Cause::NotKnown), false);
+        }
+        let age = if lives_on {
+            Age::Alive
+        } else {
+            age(row, last, before.lives)
+        };
+        let verdict = match age {
+            Age::Expired => lost(Cause::Idle),
+            Age::NotKnown => lost(Cause::NotKnown),
+            Age::Alive if last.account != row.account => lost(Cause::AccountChanged),
+            // The cache it did not read was still good, so nothing was rebuilt.
+            Age::Alive if lives_on => lost(Cause::NotKnown),
+            Age::Alive if !same_model => lost(Cause::ModelChanged),
+            Age::Alive if row.prompt() * 10 < last.prompt() * 9 => whole(Cause::Compacted),
+            Age::Alive => lost(Cause::PromptChanged),
+        };
+        (verdict, true)
+    }
+
+    /// Whether a row that continues `chain` is the conversation, and not a side request going on.
+    fn carries_on(&self, item: &Linked, chain: u64, current: &Current) -> bool {
+        let row = &item.row;
+        if current.by_model.get(&row.model) == Some(&chain) {
+            return true;
+        }
+        self.chains.get(&current.newest).is_none_or(|newest| {
+            let last = &newest.row;
+            row.prompt() * 2 >= last.prompt()
+                && (last.model == row.model || !self.returns_to(row, &last.model, item.index))
+        })
+    }
+
+    /// The verdict on a row and whether it is its conversation's own.
+    fn verdict(&self, item: &Linked) -> (Option<Verdict>, bool) {
+        let row = &item.row;
+        let current = row.named().and_then(|key| self.current.get(&key));
+        let (chain, before) = match item.link {
             Link::None => {
-                let verdict = (row.session.is_none()).then(|| Verdict {
+                let verdict = row.session.is_none().then(|| Verdict {
                     cause: Cause::NotKnown,
                     tokens: row.written(),
                 });
-                (None, verdict, Carry::No)
+                return (verdict, false);
             }
-            Link::Continues(chain) => {
-                let before = chains[chain].as_ref();
-                let verdict = before.map(|before| {
-                    let last = &rows[before.row];
-                    // It went back to an earlier point and wrote on from there. A named
-                    // conversation did that itself; unnamed rows may be two of them.
-                    let cause = match age(row, last, before.lives) {
-                        _ if row.conversation.is_none() => Cause::NotKnown,
-                        Age::Alive => Cause::PromptChanged,
-                        Age::Expired => Cause::Idle,
-                        Age::NotKnown => Cause::NotKnown,
-                    };
-                    let tokens = if row.prompt() * 2 < last.prompt() {
-                        0
-                    } else {
-                        before.end.min(row.cached()).saturating_sub(row.read)
-                    };
-                    Verdict { cause, tokens }
-                });
-                let replaces = before.and_then(|before| before.replaces);
-                let carries_on = main.is_none_or(|main| {
-                    let size = chains[main]
-                        .as_ref()
-                        .map_or(0, |main| rows[main.row].prompt());
-                    let took_over = replaces == Some(main)
-                        && last_row[main] < index
-                        && row.prompt() >= MIN_REBUILD_TOKENS;
-                    main == chain || row.prompt() * 2 >= size || took_over
-                });
-                let carry = if carries_on { Carry::Yes } else { Carry::No };
-                (Some(chain), verdict, carry)
-            }
-            Link::Opens(chain) => {
-                let before = main.and_then(|main| {
-                    let before = chains[main].as_ref()?;
-                    Some((before, last_row[main] > index))
-                });
-                let (verdict, carry) = if let Some((before, lives_on)) = before {
-                    judge(row, &rows[before.row], before, lives_on)
-                } else {
-                    let cause = match (seen, row.conversation) {
-                        (None, _) | (Some(false), Some(_)) => Cause::Start,
-                        _ => Cause::NotKnown,
-                    };
-                    let tokens = row.written();
-                    (Verdict { cause, tokens }, Carry::Yes)
-                };
-                (Some(chain), Some(verdict), carry)
-            }
+            Link::Continues(chain) => (Some(chain), self.chains.get(&chain)),
+            Link::Opens(_) => (
+                None,
+                current.and_then(|current| self.compared_with(row, current)),
+            ),
         };
-        if let Some(session) = row.session {
-            *sessions.entry(session).or_insert(false) |= row.conversation.is_none();
+        let Some(before) = before else {
+            // Whether an unnamed row of this session came earlier; `None` for a new session.
+            let seen = row
+                .session
+                .and_then(|session| self.sessions.get(&session))
+                .map(|(unnamed, _)| *unnamed);
+            let cause = match (seen, row.conversation) {
+                (None, _) | (Some(false), Some(_)) => Cause::Start,
+                _ => Cause::NotKnown,
+            };
+            let tokens = row.written();
+            return (Some(Verdict { cause, tokens }), true);
+        };
+        let (verdict, itself) = self.judge(item, before);
+        let itself = itself
+            && chain
+                .zip(current)
+                .is_none_or(|(chain, current)| self.carries_on(item, chain, current));
+        (Some(verdict), itself)
+    }
+
+    /// Count a row and file it under its conversation: the named one, or the chain it continues.
+    fn file(&mut self, item: Linked) {
+        let cost = item.row.cost();
+        let (verdict, itself) = self.verdict(&item);
+        let Linked { index, row, link } = item;
+        if row.counted {
+            self.count(&row, cost.as_ref());
+            if let Some(verdict) = verdict.filter(|v| v.tokens >= MIN_REBUILD_TOKENS) {
+                self.count_write(&row, &verdict);
+            }
         }
 
-        verdict = verdict.filter(|v| row.counted && v.tokens >= MIN_REBUILD_TOKENS);
-        if let Some(Verdict { cause, tokens }) = verdict {
-            let price = row.rebuild_price(tokens);
-            let total = &mut causes[cause as usize];
-            total.0 += 1;
-            total.1 += tokens;
-            total.2 += price.unwrap_or(0);
-            total.3 += u64::from(price.is_none());
-            large_writes.push((
-                price.unwrap_or(0),
-                LargeWrite {
-                    at_ms: row.at_ms,
-                    session: row.session,
-                    conversation: row.conversation,
-                    model: row.model.to_string(),
-                    cause,
-                    tokens,
-                    cost_usd: price.map(usd),
-                },
-            ));
-        }
-
-        // File the row under its conversation: the named one, or the chain it continues.
         let Some(session) = row.session else {
-            continue;
+            return;
         };
-        let known = main
+        let seen = self.sessions.entry(session).or_insert((false, row.at_ms));
+        *seen = (seen.0 || row.conversation.is_none(), row.at_ms);
+
+        let chain = match link {
+            Link::None => None,
+            Link::Opens(chain) | Link::Continues(chain) => Some(chain),
+        };
+        let known = row
+            .named()
+            .and_then(|key| self.current.get(&key))
+            .map(|current| current.newest)
             .or(chain)
-            .and_then(|chain| chains[chain].as_ref())
+            .and_then(|chain| self.chains.get(&chain))
             .map(|chain| chain.talk);
         let talk = match (known, chain) {
             (Some(talk), _) => talk,
             // A request that cached nothing and names no conversation belongs to none.
-            (None, None) => continue,
+            (None, None) => return,
             (None, Some(_)) => {
-                talks.push(Talk {
-                    session,
-                    conversation: row.conversation,
-                    requests: 0,
-                    cost: 0,
-                    unpriced: 0,
-                    first: 0,
-                    largest: 0,
-                    now: None,
-                    one_hour: None,
-                });
-                talks.len() - 1
+                self.next_talk += 1;
+                self.next_talk
             }
         };
-        let entry = &mut talks[talk];
-        if let Some(chain) = chain {
-            let before = chains[chain].as_ref();
-            let lives = before.map_or_else(Lives::default, |before| before.lives);
-            let lives = lives.and(row);
-            let replaces = if carry == Carry::IfContinued {
-                main
-            } else {
-                before.and_then(|before| before.replaces)
-            };
-            chains[chain] = Some(Chain {
-                talk,
-                end: row.cached(),
-                lives,
-                row: index,
-                replaces,
-            });
-            if carry == Carry::Yes {
-                // Also from a row before the period: the cache lives as long either way.
-                entry.one_hour = lives.one_hour().or(entry.one_hour);
-                if let Some(key) = named {
-                    current.insert(key, chain);
-                }
-            }
-        }
+        let entry = self.talks.entry(talk).or_insert_with(|| Talk {
+            session,
+            conversation: row.conversation,
+            requests: 0,
+            cost: 0,
+            unpriced: 0,
+            first: 0,
+            largest: 0,
+            now: None,
+            one_hour: None,
+        });
         entry.conversation = entry.conversation.or(row.conversation);
         if row.counted {
             entry.requests += 1;
@@ -753,64 +906,211 @@ pub fn analyze(rows: &mut [Row<'_>]) -> Report {
                 Some(cost) => entry.cost += cost.total(),
                 None => entry.unpriced += 1,
             }
-            if carry == Carry::Yes && chain.is_some() {
+            if itself && chain.is_some() {
                 if entry.now.is_none() {
                     entry.first = row.prompt();
                 }
                 entry.largest = entry.largest.max(row.prompt());
-                entry.now = Some(index);
+                entry.now = Some(row.clone());
             }
+        }
+
+        let Some(chain) = chain else {
+            return;
+        };
+        let before = self.chains.get(&chain);
+        let lives = before
+            .map_or_else(Lives::default, |before| before.lives)
+            .and(&row);
+        if itself {
+            // Also from a row before the period: the cache lives as long either way.
+            entry.one_hour = lives.one_hour().or(entry.one_hour);
+            if let Some(key) = row.named() {
+                let current = self.current.entry(key).or_insert_with(|| Current {
+                    newest: chain,
+                    by_model: HashMap::new(),
+                });
+                current.newest = chain;
+                current.by_model.insert(Rc::clone(&row.model), chain);
+            }
+        } else if before.is_some_and(|before| row.prompt() * 2 < before.row.prompt()) {
+            // A side request that read the start of the conversation is not its newest state.
+            return;
+        }
+        self.chains.insert(
+            chain,
+            Chain {
+                talk,
+                lives,
+                index,
+                row,
+            },
+        );
+    }
+
+    /// Add a counted row to the totals.
+    fn count(&mut self, row: &Row, cost: Option<&Parts>) {
+        let totals = &mut self.totals;
+        totals.requests += 1;
+        totals.unpriced += u64::from(cost.is_none());
+        totals.showing += u64::from(row.shows_writes);
+        totals.naming += u64::from(row.shows_writes && row.conversation.is_some());
+        let band = &mut totals.bands[SizeBand::of(row.prompt()) as usize];
+        band.0 += 1;
+        if let Some(cost) = cost {
+            totals.spend.add(cost);
+            band.1 += cost.total();
         }
     }
 
-    large_writes.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.at_ms.cmp(&b.1.at_ms)));
-    talks.sort_by(|a, b| b.cost.cmp(&a.cost).then(a.session.cmp(&b.session)));
-    Report {
-        requests,
-        unpriced_requests,
-        spend: spend.into(),
-        by_prompt_size: SizeBand::ALL
-            .into_iter()
-            .map(|prompt_size| {
-                let (requests, cost) = bands[prompt_size as usize];
-                BandRow {
-                    prompt_size,
-                    requests,
-                    cost_usd: usd(cost),
-                }
-            })
-            .collect(),
-        causes: Cause::ALL
-            .into_iter()
-            .map(|cause| {
-                let (count, tokens, cost, unpriced) = causes[cause as usize];
-                let known = showing > 0 && (naming > 0 || !cause.needs_conversation());
-                CauseRow {
-                    cause,
-                    count: known.then_some(count),
-                    tokens: known.then_some(tokens),
-                    cost_usd: known.then(|| usd(cost)),
-                    unpriced,
-                }
-            })
-            .collect(),
-        requests_showing_writes: showing,
-        requests_naming_conversation: naming,
-        conversations: talks
-            .iter()
-            .filter_map(|talk| conversation(talk, rows))
-            .collect(),
-        large_writes: large_writes.into_iter().map(|(_, write)| write).collect(),
+    /// Add a large write to its cause and to the list.
+    fn count_write(&mut self, row: &Row, verdict: &Verdict) {
+        let &Verdict { cause, tokens } = verdict;
+        let price = row.rebuild_price(tokens);
+        let total = &mut self.totals.causes[cause as usize];
+        total.count += 1;
+        total.tokens += tokens;
+        total.cost += price.unwrap_or(0);
+        total.unpriced += u64::from(price.is_none());
+        self.large_writes.push(
+            price.unwrap_or(0),
+            LargeWrite {
+                at_ms: row.at_ms,
+                session: row.session,
+                conversation: row.conversation,
+                model: row.model.to_string(),
+                cause,
+                tokens,
+                cost_usd: price.map(usd),
+            },
+        );
+    }
+
+    /// Drop what no later row can be compared with.
+    fn forget(&mut self, now_ms: i64) {
+        let recent = |at_ms: i64, days: u32| now_ms - at_ms < i64::from(days) * DAY_MS;
+        // The rows still to be filed are at most a day old, and no cache lives that long.
+        self.ends.retain(|_, end| recent(end.used.at_ms, 2));
+        self.newest
+            .retain(|_, newest| recent(newest.at_ms, CONTEXT_DAYS));
+        self.large
+            .retain(|_, last| recent(last.at_ms, CONTEXT_DAYS));
+        self.sessions
+            .retain(|_, (_, at_ms)| recent(*at_ms, CONTEXT_DAYS));
+        let newest = &self.newest;
+        self.chains.retain(|chain, _| newest.contains_key(chain));
+        self.chains_of.retain(|_, chains| {
+            chains.retain(|chain| newest.contains_key(chain));
+            !chains.is_empty()
+        });
+        self.current.retain(|_, current| {
+            current
+                .by_model
+                .retain(|_, chain| newest.contains_key(chain));
+            newest.contains_key(&current.newest)
+        });
+        let live: HashSet<u64> = self.chains.values().map(|chain| chain.talk).collect();
+        let talks = std::mem::take(&mut self.talks);
+        for (number, talk) in talks {
+            if live.contains(&number) {
+                self.talks.insert(number, talk);
+            } else {
+                self.close(&talk);
+            }
+        }
+        self.conversations.trim();
+        self.large_writes.trim();
+    }
+
+    /// List a conversation nothing can be added to.
+    fn close(&mut self, talk: &Talk) {
+        if let Some(listed) = conversation(talk) {
+            self.conversations.push(talk.cost, listed);
+        }
+    }
+
+    /// How many entries are held.
+    #[cfg(test)]
+    pub fn held(&self) -> usize {
+        self.ends.len()
+            + self.chains_of.values().map(Vec::len).sum::<usize>()
+            + self.newest.len()
+            + self.large.len()
+            + self.pending.len()
+            + self.chains.len()
+            + self
+                .current
+                .values()
+                .map(|current| current.by_model.len())
+                .sum::<usize>()
+            + self.sessions.len()
+            + self.talks.len()
+            + self.conversations.items.len()
+            + self.large_writes.items.len()
+    }
+
+    /// File what is left and work out the report.
+    pub fn finish(mut self) -> Report {
+        for item in std::mem::take(&mut self.pending) {
+            self.file(item);
+        }
+        for talk in std::mem::take(&mut self.talks).into_values() {
+            self.close(&talk);
+        }
+        let Totals {
+            spend,
+            requests,
+            unpriced,
+            showing,
+            naming,
+            bands,
+            causes,
+        } = self.totals;
+        Report {
+            requests,
+            unpriced_requests: unpriced,
+            spend: spend.into(),
+            by_prompt_size: SizeBand::ALL
+                .into_iter()
+                .map(|prompt_size| {
+                    let (requests, cost) = bands[prompt_size as usize];
+                    BandRow {
+                        prompt_size,
+                        requests,
+                        cost_usd: usd(cost),
+                    }
+                })
+                .collect(),
+            causes: Cause::ALL
+                .into_iter()
+                .map(|cause| {
+                    let total = causes[cause as usize];
+                    let known = showing > 0 && (naming > 0 || !cause.needs_conversation());
+                    CauseRow {
+                        cause,
+                        count: known.then_some(total.count),
+                        tokens: known.then_some(total.tokens),
+                        cost_usd: known.then(|| usd(total.cost)),
+                        unpriced: total.unpriced,
+                    }
+                })
+                .collect(),
+            requests_showing_writes: showing,
+            requests_naming_conversation: naming,
+            conversations_total: self.conversations.total,
+            large_writes_total: self.large_writes.total,
+            conversations: self.conversations.into_items(),
+            large_writes: self.large_writes.into_items(),
+        }
     }
 }
 
 /// One conversation as reported, or `None` when none of its own requests is in the period.
-fn conversation(talk: &Talk, rows: &[Row<'_>]) -> Option<Conversation> {
-    let last = &rows[talk.now?];
+fn conversation(talk: &Talk) -> Option<Conversation> {
+    let last = talk.now.as_ref()?;
     let size = last.prompt();
     let at = |rate: f64| usd(nanos(size, rate));
     let known = last.rates.zip(talk.one_hour);
-    let agent = talk.conversation.is_some_and(|number| number != 0);
     Some(Conversation {
         session: talk.session,
         conversation: talk.conversation,
@@ -831,7 +1131,7 @@ fn conversation(talk: &Talk, rows: &[Row<'_>]) -> Option<Conversation> {
             })
         }),
         fresh_start_pays_after: known
-            .filter(|_| !agent)
+            .filter(|_| talk.conversation == Some(0))
             .and_then(|(rates, one_hour)| payback_requests(size, &rates, one_hour)),
     })
 }

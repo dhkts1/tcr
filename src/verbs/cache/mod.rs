@@ -11,14 +11,16 @@
 
 pub mod analysis;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 
 use serde::Serialize;
 use time::OffsetDateTime;
 
 use self::analysis::{
-    Conversation, FRESH_START_TOKENS, MIN_REBUILD_TOKENS, Rates, Report, Row, SizeBand,
+    Analysis, CONTEXT_DAYS, Conversation, FRESH_START_TOKENS, MIN_REBUILD_TOKENS, Rates, Report,
+    Row, SizeBand,
 };
 use crate::base::pricing::PricingTable;
 use crate::records::usage::{self, LedgerLine};
@@ -26,10 +28,6 @@ use crate::verbs::wrap;
 
 /// How many conversations and large writes to list. With `--session` every one is listed.
 const TOP: usize = 10;
-
-/// How many days before the period are read for what conversations had already cached, so one
-/// that began earlier is not taken for a new one.
-const CONTEXT_DAYS: u32 = 7;
 
 /// The sizes the fresh-start table prices.
 const PAYBACK_SIZES: [u64; 4] = [100_000, 200_000, 400_000, 800_000];
@@ -62,9 +60,6 @@ struct CacheReport {
     /// The UTC day of the first request read that can show a rebuild and names its
     /// conversation. Before it, or with none, most rebuilds have no known cause.
     causes_known_from: Option<String>,
-    /// How many conversations and large cache writes there are, listed or not.
-    conversations_total: usize,
-    large_writes_total: usize,
     fresh_start: Option<FreshStart>,
     malformed_lines: usize,
     #[serde(flatten)]
@@ -87,8 +82,54 @@ const fn shows_writes(line: &LedgerLine) -> bool {
     line.p.is_none()
 }
 
+/// Turns ledger lines into rows, and keeps what the days have in common.
+struct Reader<'a> {
+    pricing: &'a PricingTable,
+    /// The name and the org: one name can be two accounts, one per org.
+    accounts: HashMap<(String, Option<String>), usize>,
+    models: HashSet<Rc<str>>,
+    /// When the first request finished that can show a rebuild and names its conversation.
+    causes_known: Option<i64>,
+}
+
+impl Reader<'_> {
+    fn row(&mut self, line: LedgerLine, counted: bool) -> Row {
+        let shows_writes = shows_writes(&line);
+        if shows_writes && line.cv.is_some() {
+            self.causes_known = Some(self.causes_known.map_or(line.t, |first| first.min(line.t)));
+        }
+        let rates = rates(self.pricing, &line);
+        let name = line.m.as_deref().unwrap_or("unknown");
+        let known = self.models.get(name).cloned();
+        let model = known.unwrap_or_else(|| {
+            let new: Rc<str> = Rc::from(name);
+            self.models.insert(Rc::clone(&new));
+            new
+        });
+        let next = self.accounts.len();
+        Row {
+            at_ms: line.t,
+            session: line.s,
+            conversation: line.cv,
+            account: *self.accounts.entry((line.a, line.g)).or_insert(next),
+            model,
+            input: line.i,
+            write_5m: line.c5,
+            write_1h: line.c1,
+            read: line.r,
+            output: line.o,
+            rates,
+            shows_writes,
+            counted,
+        }
+    }
+}
+
 /// Build the report for the `days` UTC days ending at `now_ms`'s own, for every session or for
 /// `session` alone.
+///
+/// The [`CONTEXT_DAYS`] before them are read for what conversations had already cached, so one
+/// that began earlier is not taken for a new one. The lines of one day are in memory at a time.
 fn build_report(
     dir: &Path,
     days: u32,
@@ -101,53 +142,30 @@ fn build_report(
     let dates = wrap::dates_ending_at(today, days.saturating_add(CONTEXT_DAYS));
     let context = CONTEXT_DAYS as usize;
     let mut malformed_lines = 0;
-    let mut lines: Vec<(bool, LedgerLine)> = Vec::new();
+    let mut reader = Reader {
+        pricing,
+        accounts: HashMap::new(),
+        models: HashSet::new(),
+        causes_known: None,
+    };
+    let mut analysis = Analysis::new(session.is_none().then_some(TOP));
     for (index, date) in dates.iter().enumerate() {
         let (day, malformed) = usage::parse_ledger_day(dir, *date);
         let counted = index >= context;
         if counted {
             malformed_lines += malformed;
         }
-        lines.extend(
+        analysis.add_day(
             day.into_iter()
                 .filter(|line| session.is_none() || line.s == session)
-                .map(|line| (counted, line)),
+                .map(|line| reader.row(line, counted))
+                .collect(),
         );
     }
-
-    let causes_known_from = lines
-        .iter()
-        .filter(|(_, line)| shows_writes(line) && line.cv.is_some())
-        .map(|(_, line)| line.t)
-        .min()
+    let causes_known_from = reader
+        .causes_known
         .map(|at_ms| usage::date_string(usage::ledger_date(at_ms)));
-
-    // The name and the org: one name can be two accounts, one per org.
-    let mut accounts: HashMap<(&str, Option<&str>), usize> = HashMap::new();
-    let mut rows: Vec<Row<'_>> = lines
-        .iter()
-        .map(|(counted, line)| {
-            let next = accounts.len();
-            Row {
-                at_ms: line.t,
-                session: line.s,
-                conversation: line.cv,
-                account: *accounts
-                    .entry((line.a.as_str(), line.g.as_deref()))
-                    .or_insert(next),
-                model: line.m.as_deref().unwrap_or("unknown"),
-                input: line.i,
-                write_5m: line.c5,
-                write_1h: line.c1,
-                read: line.r,
-                output: line.o,
-                rates: rates(pricing, line),
-                shows_writes: shows_writes(line),
-                counted: *counted,
-            }
-        })
-        .collect();
-    let mut report = analysis::analyze(&mut rows);
+    let report = analysis.finish();
 
     let fresh_start = report.conversations.iter().find_map(|talk| {
         let price = pricing.lookup(&talk.model)?;
@@ -170,20 +188,12 @@ fn build_report(
                 .collect(),
         })
     });
-    let conversations_total = report.conversations.len();
-    let large_writes_total = report.large_writes.len();
-    if session.is_none() {
-        report.conversations.truncate(TOP);
-        report.large_writes.truncate(TOP);
-    }
     CacheReport {
         days,
         since: usage::date_string(dates[context]),
         until: usage::date_string(today),
         session,
         causes_known_from,
-        conversations_total,
-        large_writes_total,
         fresh_start,
         malformed_lines,
         report,
@@ -260,8 +270,8 @@ fn causes_note(report: &CacheReport) -> Option<String> {
     Some(match &report.causes_known_from {
         None => format!(
             "Causes are not known for this period: no request in it names its conversation. tcr \
-             records that from the day this version serves requests. {why} This does not mean \
-             there were no rebuilds."
+             records that from the day this version serves requests, when the client names it. \
+             {why} This does not mean there were no rebuilds."
         ),
         Some(day) => format!(
             "Causes are known only from {day} (UTC), the first day a request names its \
@@ -376,14 +386,14 @@ fn render_text(report: &CacheReport) -> String {
         });
     }
     out.push_str(
-        "  The last two rows are an upper bound, not money that could have been saved: they price \
-         the whole write,\n  and a new conversation's prompt was never cached before.\n",
+        "  The last three rows are an upper bound, not money that could have been saved: they price \
+         the whole write,\n  and a summary or a new conversation's prompt was never cached before.\n",
     );
 
     out.push_str(&format!(
         "\nconversations by cost ({} of {}):\n",
         inner.conversations.len(),
-        report.conversations_total
+        inner.conversations_total
     ));
     if inner
         .conversations
@@ -403,7 +413,7 @@ fn render_text(report: &CacheReport) -> String {
     out.push_str(&format!(
         "\nlargest cache writes ({} of {}, times in UTC):\n",
         inner.large_writes.len(),
-        report.large_writes_total
+        inner.large_writes_total
     ));
     for write in &inner.large_writes {
         out.push_str(&format!(
