@@ -455,6 +455,7 @@ struct Newest {
 
 /// Requests that read one another's cache, as far as they are filed.
 struct Chain {
+    number: u64,
     /// Which conversation its cost is filed under.
     talk: u64,
     lives: Lives,
@@ -716,11 +717,12 @@ impl Analysis {
         Some(chain)
     }
 
-    /// Whether a row after `index` read what this row left in the cache.
-    fn read_later(&self, row: &Row, index: u64) -> bool {
+    /// Whether a row after `index` read what this row of `chain` left in the cache. A chain that
+    /// only came to the same length, as a rebuild of an unchanged prompt does, did not read it.
+    fn read_later(&self, chain: u64, row: &Row, index: u64) -> bool {
         row.key()
             .and_then(|key| self.ends.get(&(key, row.cached())))
-            .is_some_and(|end| end.used.index > index)
+            .is_some_and(|end| end.chain == chain && end.used.index > index)
     }
 
     /// Whether a row's conversation is on `model` again after `index`.
