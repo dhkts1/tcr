@@ -324,6 +324,59 @@ fn a_setup_directory_others_can_open_is_refused() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("mode 0700"));
 }
 
+/// The prefix's first line picks the shell that starts it, never what a command sees:
+/// the same script under `/bin/sh` gives the same output, status and environment,
+/// names that are not shell identifiers (an exported bash function) included.
+#[test]
+fn shell_prefix_runs_a_command_as_the_same_script_under_sh_does() {
+    let fixture = AgentFixture::new();
+    let output = fixture.run(
+        r#"
+sed -n 1p "$CLAUDE_CODE_SHELL_PREFIX"
+{ echo '#!/bin/sh'; sed 1d "$CLAUDE_CODE_SHELL_PREFIX"; } > "$HOME/under-sh"
+chmod 700 "$HOME/under-sh"
+cat > "$HOME/command" <<'COMMAND'
+printf '<%s>' "a  b" 'c "d" e' "it's" '$HOME' "$HOME" '*' 'x;y|z&'; echo
+while IFS= read -r line; do printf '[%s]\n' "$line"; done
+env | LC_ALL=C sort | grep -v '^_='
+echo complaint >&2
+exit 37
+COMMAND
+run() {
+    status=0
+    printf 'one\n  two  "three"\n' | env 'BASH_FUNC_greet%%=() { echo hi; }' 'dotted.name=kept value' \
+        CLAUDE_CODE_SHELL=/bin/bash "$1" "$(cat "$HOME/command")" > "$2" 2>&1 || status=$?
+    echo "status=$status" >> "$2"
+}
+run "$CLAUDE_CODE_SHELL_PREFIX" "$HOME/new"
+run "$HOME/under-sh" "$HOME/old"
+diff "$HOME/old" "$HOME/new"
+cat "$HOME/new"
+"#,
+    );
+    let out = String::from_utf8_lossy(&output.stdout);
+    let first = if cfg!(target_os = "macos") {
+        "#!/bin/bash --posix\n"
+    } else {
+        "#!/bin/sh\n"
+    };
+    assert!(out.starts_with(first), "{out}");
+    for expected in [
+        r#"<a  b><c "d" e><it's><$HOME>"#,
+        "<*><x;y|z&>\n[one]\n[  two  \"three\"]\n",
+        "complaint\n",
+        "status=37\n",
+    ] {
+        assert!(out.contains(expected), "missing {expected}: {out}");
+    }
+    // Linux's /bin/sh is often dash, which drops these names under either launcher.
+    if cfg!(target_os = "macos") {
+        for expected in ["BASH_FUNC_greet%%=", "dotted.name=kept value"] {
+            assert!(out.contains(expected), "missing {expected}: {out}");
+        }
+    }
+}
+
 /// tcr starts without the `CLAUDE_CODE_SHELL` that Claude reads from `settings.json`,
 /// so the prefix must take it from the command's own environment, and fall back
 /// to the launch-time shell when it is unset or names no runnable bash/zsh.

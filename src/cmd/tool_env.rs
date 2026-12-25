@@ -95,6 +95,23 @@ fn resolve(name: &Path, past_cmux_shims: bool) -> Option<PathBuf> {
         .flatten()
 }
 
+/// The shell `shell-prefix` names on macOS.
+const MACOS_SHELL: &str = "/bin/bash";
+
+/// The first line of `shell-prefix`, which runs before every tool command.
+///
+/// On macOS `/bin/sh` only starts `/bin/bash` in POSIX mode, so naming that shell
+/// directly runs the same shell with one program start fewer. `/bin/dash` would save
+/// the start too, but it drops environment names that are not shell identifiers, such
+/// as an exported bash function. Anywhere else, or without that shell, it is `/bin/sh`.
+fn prefix_first_line(macos: bool, is_executable: impl Fn(&Path) -> bool) -> String {
+    if macos && is_executable(Path::new(MACOS_SHELL)) {
+        format!("#!{MACOS_SHELL} --posix")
+    } else {
+        "#!/bin/sh".into()
+    }
+}
+
 fn publish(path: &Path, contents: &str) -> anyhow::Result<()> {
     let parent = path.parent().context("helper must have a parent")?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
@@ -314,9 +331,13 @@ pub(crate) fn apply(
             quote(&shell)
         ),
     };
+    let first_line = prefix_first_line(
+        cfg!(target_os = "macos"),
+        tcr::clients::codex_local::is_executable_file,
+    );
     publish(
         &root.join("shell-prefix"),
-        &format!("#!/bin/sh\n# tcr tool launcher\n{cleanup}{prepend}{exec}"),
+        &format!("{first_line}\n# tcr tool launcher\n{cleanup}{prepend}{exec}"),
     )?;
     let restore = format!(
         "export CLAUDE_CODE_SHELL_PREFIX={}\nexport CLAUDE_ENV_FILE={}\n",
@@ -447,6 +468,27 @@ mod tests {
             tcr: Path::new("/bin/tcr"),
             config: Path::new("/cfg.json"),
             caller_keys,
+        }
+    }
+
+    /// Every first line must also be one tcr recognises as its own launcher.
+    #[test]
+    fn the_prefix_names_bash_on_macos_and_falls_back_to_sh() {
+        let direct = prefix_first_line(true, |path| path == Path::new("/bin/bash"));
+        assert_eq!(direct, "#!/bin/bash --posix");
+        assert_eq!(prefix_first_line(true, |_| false), "#!/bin/sh");
+        assert_eq!(prefix_first_line(false, |_| true), "#!/bin/sh");
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("shell-prefix");
+        for line in [direct.as_str(), "#!/bin/sh"] {
+            std::fs::write(&file, format!("{line}\n# tcr tool launcher\n:\n")).unwrap();
+            assert!(tcr::clients::codex_local::is_tool_launcher(&file), "{line}");
+            std::fs::write(&file, format!("{line}\n:\n# tcr tool launcher\n")).unwrap();
+            assert!(
+                !tcr::clients::codex_local::is_tool_launcher(&file),
+                "{line}"
+            );
         }
     }
 

@@ -425,10 +425,15 @@ jobs:
   # the wall time is the slowest of them. The `macos` job at the end is the one
   # branch protection and ship-release.sh name; it passes only when every job
   # it waits on passed or, for the opt-in tailnet job alone, was skipped.
+  # OFF unless the repository variable MACOS_CI is `on` (2026-12-25). GitHub had no
+  # Mac to give: jobs waited 15 to 24 minutes, then were cancelled, which failed
+  # `macos` with no test run. A skipped required check does not block a merge.
+  # While it is off, run the macos-test, macos-clippy and macos-swift commands
+  # below on a Mac before a release.
   macos-test:
     name: macos-test
     needs: changes
-    if: needs.changes.outputs.inert != 'true'
+    if: vars.MACOS_CI == 'on' && needs.changes.outputs.inert != 'true'
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -464,7 +469,7 @@ jobs:
   macos-clippy:
     name: macos-clippy
     needs: changes
-    if: needs.changes.outputs.inert != 'true'
+    if: vars.MACOS_CI == 'on' && needs.changes.outputs.inert != 'true'
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -496,7 +501,7 @@ jobs:
   macos-tailnet:
     name: macos-tailnet
     needs: changes
-    if: needs.changes.outputs.inert != 'true' && needs.changes.outputs.tailnet == 'true'
+    if: vars.MACOS_CI == 'on' && needs.changes.outputs.inert != 'true' && needs.changes.outputs.tailnet == 'true'
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -523,7 +528,7 @@ jobs:
   macos-swift:
     name: macos-swift
     needs: changes
-    if: needs.changes.outputs.inert != 'true'
+    if: vars.MACOS_CI == 'on' && needs.changes.outputs.inert != 'true'
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -587,7 +592,7 @@ jobs:
   macos:
     name: macos
     needs: [changes, macos-test, macos-clippy, macos-tailnet, macos-swift]
-    if: always() && needs.changes.outputs.inert != 'true'
+    if: always() && vars.MACOS_CI == 'on' && needs.changes.outputs.inert != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
