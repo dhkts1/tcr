@@ -296,7 +296,6 @@ impl Manager {
                     // `AccountRuntime::removed`.
                     if !account.removed {
                         account.removed = true;
-                        account.disabled = true;
                         changed.push(format!("{}: removed from the config", account.name));
                         // A deleted account is not the control account: its
                         // routing bypasses `disabled` on purpose, so leaving the

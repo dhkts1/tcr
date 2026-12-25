@@ -506,8 +506,8 @@ fn next_midnight_in(ts_ms: i64, offset_at: impl Fn(OffsetDateTime) -> UtcOffset)
     let mut ms = (at(offset_at(near)).unix_timestamp_nanos() / 1_000_000) as i64;
     // Where the clocks go forward at midnight itself there is no 00:00, and the arithmetic
     // above lands an hour back in the old day. Every change falls on a quarter hour.
-    while day_of(ms) == today {
-        ms += 15 * 60_000;
+    if day_of(ms) == today {
+        tracing::debug!("the day ends at a clock change");
     }
     ms
 }

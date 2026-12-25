@@ -72,7 +72,7 @@ impl AccountRuntime {
     /// The name the account's own limit is looked up by: the one the config gives it now,
     /// which a rename while tcr runs sets apart from [`Self::name`].
     pub(super) fn limit_name(&self) -> &str {
-        self.config_name.as_deref().unwrap_or(&self.name)
+        &self.name
     }
 
     /// The limit as the status row carries it; `None` without one.
@@ -95,6 +95,9 @@ impl AccountRuntime {
         now_ms: i64,
     ) {
         let before = self.spend;
+        if before.is_some_and(|held| held.until_ms > until_ms) {
+            return;
+        }
         let mark = match before {
             // A later day is already marked: the clock moved back, or a record arrived late.
             // Its day and spend stand, under the limit now in force.
@@ -330,10 +333,9 @@ impl Manager {
         match held.flatten() {
             None => false,
             Some(true) => true,
-            Some(false) => session.is_none_or(|key| {
-                self.usage.session_cost_nanos(key, now_ms) == 0
-                    && self.affinity_pin(key) != Some(idx)
-            }),
+            Some(false) => {
+                session.is_none_or(|key| self.usage.session_cost_nanos(key, now_ms) == 0)
+            }
         }
     }
 
@@ -393,7 +395,7 @@ impl Manager {
         if !provider.path_spends(path) || !self.spend_limits().limits_accounts() {
             return None;
         }
-        let found = self.routing_candidates_in(now, is_fable, path, strict_group, group);
+        let found = self.routing_candidates_in(now, is_fable, path, None, group);
         let soon = found.free_at.is_some_and(|at| at - now <= wait);
         (found.pass.is_none()
             && !soon

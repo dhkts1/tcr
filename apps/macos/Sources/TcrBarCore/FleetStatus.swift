@@ -1339,7 +1339,7 @@ public struct UsageRow: Decodable, Equatable, Sendable {
         guard let spendLimit else { return nil }
         let limit = QuotaFormat.usd(spendLimit.limitUsd)
         guard let cost = today.measuredCost else {
-            return "Daily limit \(limit), spend not known"
+            return "spend not known of \(limit) daily limit"
         }
         return "\(QuotaFormat.usd(cost)) of \(limit) daily limit"
     }
