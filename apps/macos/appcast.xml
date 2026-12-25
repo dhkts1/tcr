@@ -6,6 +6,15 @@
     <language>en</language>
     <!-- release-tcrbar.sh inserts new items directly below this line -->
     <item>
+      <title>TcrBar 1.2.37</title>
+      <link>https://github.com/dhkts1/tcr/releases/tag/v1.2.37</link>
+      <sparkle:version>958</sparkle:version>
+      <sparkle:shortVersionString>1.2.37</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+      <pubDate>Fri, 25 Dec 2026 16:26:56 +0000</pubDate>
+      <enclosure url="https://github.com/dhkts1/tcr/releases/download/v1.2.37/TcrBar-1.2.37.dmg" type="application/octet-stream" sparkle:edSignature="X9eiK1yaDvZhFjr/dFLfUMyyb6vsUVwmak2ISMMas6knzzPxuJiWgJFXhYEfI06aSFGKMG9IupE0gsqh0YEpCA==" length="16360614" />
+    </item>
+    <item>
       <title>TcrBar 1.2.36</title>
       <link>https://github.com/dhkts1/tcr/releases/tag/v1.2.36</link>
       <sparkle:version>955</sparkle:version>

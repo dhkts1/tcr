@@ -158,7 +158,14 @@ pub fn is_tool_launcher(path: &Path) -> bool {
     let Ok(n) = file.read(&mut head) else {
         return false;
     };
-    head[..n].starts_with(b"#!/bin/sh\n# tcr tool launcher\n")
+    // The first line names a different shell per launcher and system, so the
+    // marker on the second line is what identifies one.
+    let head = &head[..n];
+    head.starts_with(b"#!")
+        && head
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .is_some_and(|end| head[end + 1..].starts_with(b"# tcr tool launcher\n"))
 }
 
 /// A cmux CLI shim, `…/cmux-cli-shims/<pane>/claude` (cmux's own wrappers match the same way).
