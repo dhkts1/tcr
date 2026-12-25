@@ -121,6 +121,9 @@ enum Command {
     /// Print what the prompt cache cost over the last N days (default 7), read from the
     /// usage ledger: where the money went, which conversations grew large, which rebuilt
     /// their cache and why, and when starting fresh is cheaper.
+    ///
+    /// Totals match `tcr wrap`. Claude Haiku 5.5 reads low in both: a prompt over 100,000 tokens
+    /// costs five times more, and tcr prices it at the lower rate.
     Cache(CacheArgs),
     /// Self-update: `git pull --ff-only` + `cargo build --release` in the checkout.
     Update(UpdateArgs),

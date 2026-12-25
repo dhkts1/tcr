@@ -2603,7 +2603,8 @@ note: 120 older ledger line(s) carry no provider; filed by model id
 `tcr cache [--days N] [--session ID] [--json]`: what the prompt cache cost over the last `N` days
 (default 7, ending today UTC), read from the usage ledger like [`tcr wrap`](#tcr-wrap). It needs no
 running proxy, and its totals are `tcr wrap`'s for the same days. Every dollar is the API list price;
-a subscription is not billed it.
+a subscription is not billed it. Claude Haiku 5.5 reads low in both: a prompt over 100,000 tokens costs
+five times more, and tcr prices it at the lower rate.
 
 It prints, in order:
 
@@ -2643,10 +2644,55 @@ is listed as `?`, a run of requests of which each read exactly what an earlier o
 report says from which day causes are known. `--json` has the same as `causesKnownFrom`, `null` when
 no request names its conversation, beside `requestsNamingConversation`.
 
-Example (fake data):
+Example (fake data, figures rounded):
 
 ```
-EXAMPLE
+$ tcr cache --days 4
+tcr cache: last 4 day(s), 2026-09-07 to 2026-09-10 (UTC)
+
+requests=300 cost=$25.00 (API list price; a subscription is not billed this)
+
+where the money went:
+  cache writes        48%  $12.00
+  cache reads         36%  $9.00
+  output              16%  $4.00
+  fresh input          0%  $0.00
+
+by prompt size:
+  up to 100k tokens   20%  $5.00 requests=120
+  100k to 200k        16%  $4.00 requests=80
+  over 200k           64%  $16.00 requests=100
+
+large cache writes by cause (10k tokens or more; the cost is what writing them again cost beyond reading them):
+  idle longer than the cache lives            12%  $3.00 count=1
+  moved to another account                    12%  $3.00 count=1
+  the model changed                            0%  $0.00 count=0
+  an earlier part of the prompt changed        0%  $0.00 count=0
+  compacted (normal)                           1%  $0.30 count=1
+  start of a conversation (normal)             2%  $0.40 count=2
+  not known                                    0%  $0.00 count=0
+
+conversations by cost (2 of 2):
+  session 1111111111111111111 main claude-opus-5-6
+    requests=240 cost=$22.00 size: first 30k, largest 430k, now 80k
+    one more request=$0.016 (cache expired: $0.64); a fresh start pays back after 25 request(s)
+  session 1111111111111111111 agent 1a2b3c4d claude-opus-5-6
+    requests=60 cost=$3.00 size: first 20k, largest 110k, now 110k
+    one more request=$0.022 (cache expired: $0.88); a fresh start pays back after 15 request(s)
+
+largest rebuilds (5 of 5, times in UTC):
+  2026-09-09 10:50 $3.00 tokens=400k moved to another account session 1111111111111111111 main claude-opus-5-6
+  2026-09-09 09:50 $3.00 tokens=400k idle longer than the cache lives session 1111111111111111111 main claude-opus-5-6
+  ...
+
+when a fresh start is cheaper (claude-opus-5-6):
+  at 100k  after 17 request(s)
+  at 200k  after 7 request(s)
+  at 400k  after 4 request(s)
+  at 800k  after 2 request(s)
+  Assumes the new conversation starts at 30k tokens, written to the 1-hour cache once, and that the old
+  one is still cached; once its cache has expired, a fresh start is cheaper at the first request.
+  Leaves out new text and output, the same either way, and the cost of writing a handoff note.
 ```
 
 ---
