@@ -1152,6 +1152,7 @@ async fn a_subagents_request_is_written_to_the_ledger_as_its_own_conversation() 
             .lines()
             .map(|line| {
                 let line: Value = serde_json::from_str(line).expect("a ledger line");
+                assert!(line["cv"].is_u64(), "no conversation was written: {line}");
                 let number = |key: &str| line[key].as_u64().expect("a number");
                 (number("cv"), number("s"))
             })

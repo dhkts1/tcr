@@ -282,8 +282,9 @@ fn a_conversation_carries_over_from_lines_written_before_the_key() {
     };
     write_day(dir.path(), "2026-09-09", &[json(&old)]);
     let day = [
-        json(&main(-1430, 100_000, 1_000)),
-        json(&main(0, 0, 102_000)),
+        // Large enough to be listed, were it not tied to the line before it.
+        json(&main(-1430, 100_000, 12_000)),
+        json(&main(0, 0, 113_000)),
         json(&Line {
             cv: Some(5),
             ..main(1, 0, 50_000)
@@ -295,7 +296,7 @@ fn a_conversation_carries_over_from_lines_written_before_the_key() {
         causes(&report),
         [
             (Cause::Start, 100_000),
-            (Cause::Idle, 101_000),
+            (Cause::Idle, 112_000),
             (Cause::NotKnown, 50_000)
         ],
         "an agent first seen in such a session may have begun before the key"
