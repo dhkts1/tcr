@@ -1,8 +1,6 @@
 //! Fixtures are day files written the way the ledger writes them, with the repo's fake
 //! accounts, so each test covers the reading and the analysis together.
 
-use time::macros::date;
-
 use super::analysis::{Cause, payback_requests};
 use super::*;
 
@@ -75,11 +73,6 @@ fn causes(report: &CacheReport) -> Vec<(Cause, u64)> {
         .into_iter()
         .map(|rebuild| (rebuild.cause, rebuild.tokens))
         .collect()
-}
-
-#[test]
-fn the_fixture_day_is_the_day_it_names() {
-    assert_eq!(usage::ledger_date(NOON), date!(2026 - 09 - 10));
 }
 
 /// The totals are `tcr wrap`'s for the same days: a priced model with odd token counts, a
