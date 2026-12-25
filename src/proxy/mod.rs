@@ -4590,6 +4590,7 @@ async fn handle_request(
                     provider,
                     session_key,
                     request_group.as_deref(),
+                    strict_group,
                     crate::now_ms(),
                 )
             });
@@ -8444,9 +8445,13 @@ fn spend_limit_answer(
     provider: Provider,
     strict_group: Option<&str>,
 ) -> Option<Response> {
-    if let Some(home) =
-        manager.spend_held_home(provider, wants.session_key, wants.group, crate::now_ms())
-    {
+    if let Some(home) = manager.spend_held_home(
+        provider,
+        wants.session_key,
+        wants.group,
+        strict_group,
+        crate::now_ms(),
+    ) {
         let hint = manager.exhaustion_hint_for_account(now, wants.is_fable, home);
         return Some(
             ClientError::new(

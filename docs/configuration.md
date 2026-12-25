@@ -155,21 +155,27 @@ block, and tcr leaves it in the file as you wrote it.
 already on it stays, because a move makes its prompt cache start cold. With `"hard": true` that
 conversation moves too, and stops when no other account can take it.
 
+tcr knows which conversations are on an account by their session. With `"sessionAffinity": false`, or
+for a request that carries nothing to tell its session by, every request counts as new, so an account at
+its limit stops its running conversations too, `hard` or not.
+
 A locked account (`lockAccount`) honours its limit too. There a conversation counts as already on the
 account when tcr counted spend for it today or holds a pin for it. tcr writes no pin while a lock is
 set, so a conversation with nothing counted today, and no pin from before the lock, is refused.
 
 A new request is refused only when every account that could take it is out for the day: at its limit,
-or out until you act (disabled, needing a login, parked, reserved for another group, or rejected with
-no reset):
+or out until you act (disabled, needing a login, parked, or reserved for another group):
 
 ```
 API Error: 402 tcr: no account can take this request: 1 disabled, 2 at the daily spending limit. Raise spendLimits in the tcr config to go on; no restart is needed. The count starts again at midnight on the machine tcr runs on.
 ```
 
-While any account can come back by waiting (an upstream hold however long, a quota window, pacing), the
-request gets the usual 429. A proxy that may [borrow from a peer](#tcr-peersjson) asks the peer before
-it refuses.
+While any account can come back by waiting (an upstream hold or refusal however long, a quota window,
+pacing), the request gets the usual 429.
+
+A proxy that may [borrow from a peer](#tcr-peersjson) asks the peer before it refuses. A peer that
+cannot take the request at that moment (asleep, busy or on hold) does not hold the 402 back. One rare
+path asks no peer: a request that used up its attempts while tcr was still moving it between accounts.
 
 **A session at its limit** is refused on every account:
 
@@ -180,15 +186,21 @@ API Error: 402 tcr: this session reached its daily spending limit: $40.12 of $40
 Claude Code prints either sentence once and ends the turn; it does not retry. A Codex client gets the
 same words with status 400.
 
-**An edit applies to the next request**, with no restart: raise the number, or take the key out. The
-count itself is not reset. It starts again at local midnight, and a restart keeps it, because boot
-replays the day from the usage ledger. The server logs a warning at 80% of a limit and again when it
-is reached.
+**An edit applies to the next request**, with no restart: raise the number, or take the key out. One
+exception: a `sessionDailyUsd` added while no limit is in force can miss one request, because tcr reads
+the file before the session check only when a limit is already set. The count itself is not reset. It
+starts again at local midnight, and a restart keeps it, because boot replays the day from the usage
+ledger. The server logs a warning at 80% of a limit and again when it is reached.
 
 What the limits do not do:
 
 - **They do not cut off a running request.** A request is counted when it ends, so a limit is passed by
   whatever was in flight.
+- **They do not count while the machine's date is behind.** If the clock moves back to an earlier day,
+  nothing is counted until the later date comes round again. An account already at its limit stays out.
+- **They do not stop keep-warm** ([`warmupSeconds`](#warmupseconds-spends-real-quota), off by default).
+  It still sends its small requests from an account at its limit, `hard` or not, and tcr does not count
+  their cost.
 - **They do not count traffic with no price.** Codex traffic has none until [`pricing`](#pricing-and-usageretentiondays)
   names its model, so it never reaches a limit; `tcr status` prints `spend=not-known` or `unpriced_today=<n>`.
 - **The session limit needs `sessionAffinity` on** (the default), and a client that identifies itself.

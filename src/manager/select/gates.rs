@@ -720,9 +720,10 @@ impl Manager {
     }
 
     /// Whether no wait brings `account` back to a request of `group` today: it is at its daily
-    /// spending limit, or out until a person acts (disabled, a dead login, parked, reserved
-    /// for another group, or rejected upstream with no reset to wait for). Every other way of
-    /// being out ends by itself: a hold however long, a quota window, pacing.
+    /// spending limit, or out until a person acts (disabled, a dead login, parked, or reserved
+    /// for another group). Every other way of being out ends by itself: a hold however long, a
+    /// quota window, pacing. An upstream `rejected` is one of those, with a reset or without:
+    /// [`Self::eligible`] does not read it, so the account is picked again when its hold ends.
     pub(in crate::manager) fn gone_for_the_day(
         account: &AccountRuntime,
         now: OffsetDateTime,
@@ -736,18 +737,10 @@ impl Manager {
         {
             return true;
         }
-        match Self::account_terminal_gate(account) {
-            Some(GateReason::Rejected) => ![
-                account.quota.five_hour,
-                account.quota.seven_day,
-                account.quota.seven_day_oi,
-            ]
-            .into_iter()
-            .flatten()
-            .any(|window| window.live_reset(now).is_some()),
-            Some(_) => true,
-            None => false,
-        }
+        !matches!(
+            Self::account_terminal_gate(account),
+            None | Some(GateReason::Rejected)
+        )
     }
 
     /// [`Self::account_gate`]'s answer with the daily spending limit added, by the same rule:

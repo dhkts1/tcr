@@ -297,20 +297,22 @@ impl Manager {
         }
     }
 
-    /// `Some` when the session `key` has spent its daily limit. Before answering so it reads the
-    /// config again, so the request sent right after the owner raises the limit goes through.
+    /// `Some` when the session `key` has spent its daily limit. While any limit is set it takes
+    /// up an edited config first, so the request sent right after the owner raises, lowers or
+    /// adds the session limit is held to the new one. With none set it reads no file, and the
+    /// selection's own reload takes a first limit up one request later.
     pub(crate) fn session_over_limit(&self, key: u64, now_ms: i64) -> Option<SessionOverLimit> {
-        let over = || {
-            let limit = self.spend_limits().session_daily_usd?;
-            let spent = self.usage.session_cost_nanos(key, now_ms);
-            (state_of(spent, limit) == SpendLimitState::Reached).then_some(SessionOverLimit {
-                spent_usd: spent as f64 / 1e9,
-                limit_usd: limit.usd(),
-            })
-        };
-        over()?;
+        let limits = self.spend_limits();
+        if limits.session_daily_usd.is_none() && !limits.limits_accounts() {
+            return None;
+        }
         self.reload_groups_if_changed();
-        over()
+        let limit = self.spend_limits().session_daily_usd?;
+        let spent = self.usage.session_cost_nanos(key, now_ms);
+        (state_of(spent, limit) == SpendLimitState::Reached).then_some(SessionOverLimit {
+            spent_usd: spent as f64 / 1e9,
+            limit_usd: limit.usd(),
+        })
     }
 
     /// Whether the daily limit refuses `session` on the locked account `idx`. The lock skips
@@ -339,13 +341,15 @@ impl Manager {
 
     /// The account `session` may go on using although that account is at its daily limit: its
     /// pinned account, or the locked one. `None` when the session has no such account, the
-    /// account is not at its limit, or the account is gone for another reason. While it answers
-    /// `Some`, a request that finds no account is waiting for this one, not for the fleet.
+    /// account is not at its limit, the account is gone for another reason, or it is outside
+    /// `strict_group`, whose members alone may serve the request. While it answers `Some`, a
+    /// request that finds no account is waiting for this one, not for the fleet.
     pub(crate) fn spend_held_home(
         &self,
         provider: crate::base::provider::Provider,
         session: Option<u64>,
         group: Option<&str>,
+        strict_group: Option<&str>,
         now_ms: i64,
     ) -> Option<usize> {
         let home = match self.locked_account_for(provider) {
@@ -358,6 +362,7 @@ impl Manager {
         let warm = self.warm_window(session);
         self.account(home, |account| {
             account.provider == provider
+                && strict_group.is_none_or(|g| account.groups.iter().any(|carried| carried == g))
                 && account.spend_held_until_ms(now_ms).is_some()
                 && Self::account_hard_ok(
                     account,

@@ -341,6 +341,33 @@ async fn an_account_a_wait_brings_back_keeps_the_429() {
     }
 }
 
+/// An upstream refusal that names no window ends with its hold: the account is picked again
+/// after it, so a new conversation keeps the 429 meanwhile.
+#[tokio::test]
+async fn an_account_rejected_with_no_reset_is_still_a_wait() {
+    let (upstream, sends) = spawn_counted_upstream(vec![
+        Some(two_dollar_turn()),
+        Some(raw_429_rejected(3_600)),
+        Some(two_dollar_turn()),
+    ])
+    .await;
+    let manager = fleet_configured(upstream, &["alice", "bob"], |config| {
+        config.spend_limits = account_limit(1.0, false).into();
+    });
+    served_turn(&manager, "session-1").await;
+    assert_eq!(served(&manager), [1, 0], "alice is at her limit");
+
+    let (status, _, body) = turn(&manager, "session-2").await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(sends.load(Ordering::SeqCst), 2, "bob was asked and refused");
+    let snapshot = manager.snapshot(OffsetDateTime::now_utc());
+    assert_eq!(snapshot.accounts[1].gate, GateReason::Rejected);
+
+    manager.clear_rate_limited(1);
+    served_turn(&manager, "session-2").await;
+    assert_eq!(sends.load(Ordering::SeqCst), 3, "bob, once the hold ended");
+}
+
 /// A group's reserved member is not reserved against that group, so its hold is still a wait
 /// for a request that asks for the group.
 #[tokio::test]
@@ -395,6 +422,48 @@ async fn a_strict_group_is_refused_when_its_members_are_at_their_limit() {
     );
     served_turn(&manager, "session-3").await;
     assert_eq!(served(&manager), [1, 1], "no group asked for: bob is free");
+}
+
+/// alice, at her limit with `session-1` on her, and bob, the one member of the strict group
+/// `work`.
+async fn home_outside_the_strict_group() -> Arc<Manager> {
+    let (upstream, _) = spawn_counted_upstream(vec![Some(two_dollar_turn())]).await;
+    let manager = fleet_configured(upstream, &["alice", "bob"], |config| {
+        config.spend_limits = account_limit(1.0, false).into();
+        config.accounts[1].groups = Some(vec!["work".to_string()]);
+    });
+    served_turn(&manager, "session-1").await;
+    assert_eq!(served(&manager), [1, 0], "session-1 is on alice");
+    manager
+}
+
+/// A conversation that asks strictly for a group its own account is not in cannot go on using
+/// that account, so with the whole group at its limit it is told so.
+#[tokio::test]
+async fn a_strict_group_without_the_home_account_is_refused_at_its_limit() {
+    let manager = home_outside_the_strict_group().await;
+    let group = [(GROUP_HEADER_NAME, "work")];
+    let (status, _, body) = ask(&manager, "/v1/messages", "session-2", &group).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(served(&manager), [1, 1], "bob is at his limit too");
+
+    assert_refused(
+        &ask(&manager, "/v1/messages", "session-1", &group).await,
+        &no_account_words("1 at the daily spending limit"),
+    );
+}
+
+/// The same conversation waits out a short hold on the group's member inside the request: the
+/// wait is timed on the account that can serve it, not on its own.
+#[tokio::test]
+async fn a_strict_group_without_the_home_account_waits_for_its_member() {
+    let manager = home_outside_the_strict_group().await;
+    manager.mark_rate_limited(1, 1);
+
+    let group = [(GROUP_HEADER_NAME, "work")];
+    let (status, _, body) = ask(&manager, "/v1/messages", "session-1", &group).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(served(&manager), [1, 1], "bob served it");
 }
 
 /// A conversation with account-bound history stays on its account past a soft limit. A hard
@@ -468,8 +537,27 @@ async fn a_renamed_account_keeps_its_own_limit() {
     std::fs::remove_file(&path).log_debug("removing a test config");
 }
 
+/// A session limit lowered below what the session has spent, or added beside an account limit,
+/// stops that session's very next request.
+#[tokio::test]
+async fn a_lowered_session_limit_stops_the_next_request() {
+    for (tag, before) in [
+        ("spend-lowered", session_limit(100.0)),
+        ("spend-added", account_limit(100.0, false)),
+    ] {
+        let (manager, mut config, path) = fleet_on_file(tag, before).await;
+        served_turn(&manager, "session-1").await;
+        served_turn(&manager, "session-1").await;
+
+        config.spend_limits = session_limit(3.0).into();
+        edit_file(&path, &config);
+        assert_refused(&turn(&manager, "session-1").await, SESSION_REFUSED);
+        std::fs::remove_file(&path).log_debug("removing a test config");
+    }
+}
+
 /// An account removed from the file is gone until someone adds it back, so the refusal is
-/// about the ones left.
+/// about the ones left and counts only them.
 #[tokio::test]
 async fn a_removed_account_leaves_the_limits_to_the_rest() {
     let limits = account_limit(1.0, false);
@@ -480,7 +568,7 @@ async fn a_removed_account_leaves_the_limits_to_the_rest() {
     edit_file(&path, &config);
     assert_refused(
         &turn(&manager, "session-2").await,
-        &no_account_words("1 disabled, 1 at the daily spending limit"),
+        &no_account_words("1 at the daily spending limit"),
     );
     std::fs::remove_file(&path).log_debug("removing a test config");
 }
