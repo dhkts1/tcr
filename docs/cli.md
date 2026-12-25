@@ -181,6 +181,15 @@ escape hatch for a `claude` with no claude.ai login of its own, which does need 
 credential to start. `tcr run` replaces itself with `claude` (`exec`), so the terminal sees
 `claude` as its foreground program and the shell gets `claude`'s own exit status.
 
+**A headless run is handed its own login.** `claude` reads its login from the macOS Keychain at
+startup and gives up after a few seconds, so on a loaded Mac a `-p` run could end with `Not logged
+in · Please run /login` while the login was valid. With the proxy up, `tcr run -- -p …` reads that
+login itself, waiting up to 10 seconds, and passes it to `claude` as `CLAUDE_CODE_OAUTH_TOKEN` with
+its scopes, which keep the claude.ai connectors working. An interactive session is not given it,
+because a session cannot refresh a login handed to it this way. Neither is a run whose login
+expires within the hour, or one where you already set how `claude` signs in (an API key, a token,
+Bedrock, Vertex, Foundry or `CLAUDE_CONFIG_DIR`).
+
 **A proxy that holds no Claude account.** With the proxy up, `tcr run` reads its status once
 before it launches `claude` (the same read decides [the request key](#the-request-key-on-a-launch)).
 When the config holds a Codex account and no Claude account, in any state, and that proxy lists

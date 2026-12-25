@@ -761,6 +761,7 @@ fn cli_proxy_api_entry(place: String, text: &str) -> Option<Found> {
                 refresh_token: Some(refresh_token),
                 expires_at: expires_at_ms,
                 subscription_type: None,
+                scopes: Vec::new(),
             },
             identity: StoredClaudeIdentity::new(
                 email.clone(),
@@ -1027,6 +1028,7 @@ async fn import_claude(
             refresh_token: tokens.refresh_token,
             expires_at: Some(tokens.expires_at_ms),
             subscription_type: login.subscription_type,
+            scopes: login.scopes,
         };
     }
     let imported = crate::verbs::login::import_claude_login(
@@ -1147,6 +1149,7 @@ mod tests {
                     refresh_token: Some("rt-fake".to_string()),
                     expires_at: None,
                     subscription_type: None,
+                    scopes: Vec::new(),
                 },
                 identity,
             },

@@ -57,6 +57,9 @@ pub struct ClaudeCodeLogin {
     pub expires_at: Option<i64>,
     /// `max`, `pro`, … — shown back to the user on import, never acted on.
     pub subscription_type: Option<String>,
+    /// What the token may do (`user:inference`, `user:mcp_servers`, …). Empty when
+    /// the document does not say.
+    pub scopes: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +78,7 @@ struct OauthSection {
     expires_at: Option<i64>,
     #[serde(rename = "subscriptionType")]
     subscription_type: Option<String>,
+    scopes: Option<Vec<String>>,
 }
 
 /// Parse one Claude Code credentials document.
@@ -102,6 +106,7 @@ pub fn parse(json: &str) -> anyhow::Result<Option<ClaudeCodeLogin>> {
         refresh_token: oauth.refresh_token.filter(|t| !t.trim().is_empty()),
         expires_at: oauth.expires_at,
         subscription_type: oauth.subscription_type,
+        scopes: oauth.scopes.unwrap_or_default(),
     }))
 }
 
@@ -128,6 +133,30 @@ pub fn read_claude_code_login() -> anyhow::Result<Option<ClaudeCodeLogin>> {
     match default_file_path() {
         Some(path) => read_file(&path),
         None => Ok(None),
+    }
+}
+
+/// The login a `claude` started now would read, for handing to that `claude`.
+///
+/// Unlike [`read_claude_code_login`] this asks the Keychain for `claude`'s own
+/// item, the one filed under the user name: a mac can hold a second item under
+/// the same service with no login in it, and a search by service alone may
+/// return that one. `Ok(None)` when there is no such login or the Keychain is
+/// off; a read that timed out or was refused is an error, for the caller to show.
+/// Off macOS the login is a file `claude` reads without trouble, so only
+/// [`CREDENTIALS_PATH_ENV`] is honoured there.
+pub fn read_login_for_launch() -> anyhow::Result<Option<ClaudeCodeLogin>> {
+    if let Some(path) = override_path() {
+        return read_file(&path);
+    }
+    let Some(user) = std::env::var("USER").ok().filter(|user| !user.is_empty()) else {
+        return Ok(None);
+    };
+    match read_keychain_item(KEYCHAIN_SERVICE, Some(&user)) {
+        Ok(Some(json)) => parse(&json).context("reading the Claude Code login from the Keychain"),
+        Ok(None) | Err(KeychainError::Off) => Ok(None),
+        Err(KeychainError::Refused) => anyhow::bail!("the Keychain refused the read"),
+        Err(KeychainError::TimedOut) => anyhow::bail!("the Keychain did not answer in time"),
     }
 }
 
@@ -293,6 +322,7 @@ mod tests {
         );
         assert_eq!(login.expires_at, Some(1_789_000_000_000));
         assert_eq!(login.subscription_type.as_deref(), Some("max"));
+        assert_eq!(login.scopes, ["user:inference", "user:profile"]);
     }
 
     #[test]
