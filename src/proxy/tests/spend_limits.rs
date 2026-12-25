@@ -135,7 +135,7 @@ async fn with_no_limit_nothing_changes() {
             r#"{"usage":{"input_tokens":1000000,"output_tokens":0}}"#
         );
     }
-    assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 4);
+    assert_eq!(sends.load(Ordering::SeqCst), 4);
 
     let snapshot = manager.snapshot(OffsetDateTime::now_utc());
     let usage = snapshot.accounts[0].usage.as_ref().expect("a usage row");
@@ -155,7 +155,7 @@ async fn with_no_limit_nothing_changes() {
 #[tokio::test]
 async fn a_session_at_its_limit_is_refused_in_words() {
     let (manager, sends) = limited_fleet(&["alice"], session_limit(3.0)).await;
-    let sent = || sends.load(std::sync::atomic::Ordering::SeqCst);
+    let sent = || sends.load(Ordering::SeqCst);
     served_turn(&manager, "session-1").await;
     served_turn(&manager, "session-1").await;
 
@@ -190,7 +190,7 @@ async fn a_soft_limit_stops_new_conversations_only() {
         &turn(&manager, "session-3").await,
         &no_account_words("2 at the daily spending limit"),
     );
-    assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(sends.load(Ordering::SeqCst), 2);
 
     served_turn(&manager, "session-1").await;
     served_turn(&manager, "session-1").await;
@@ -314,7 +314,7 @@ async fn a_restart_keeps_the_days_count() {
         &turn(&after, "session-2").await,
         &no_account_words("1 at the daily spending limit"),
     );
-    assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(sends.load(Ordering::SeqCst), 0);
 }
 
 /// Raising either limit in the config file lets the very next request through, in the same

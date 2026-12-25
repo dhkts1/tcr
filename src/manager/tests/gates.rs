@@ -769,7 +769,7 @@ fn gate_and_hard_ok_agree_on_every_variant() {
             // Splits on the owner's choice: a pinned conversation leaves the account only
             // when the limit is hard.
             GateReason::SpendLimit => {
-                let limit = crate::base::config::DailyUsd::try_from(1.0).expect("a valid limit");
+                let limit = config::DailyUsd::try_from(1.0).expect("a valid limit");
                 let marked = |hard| {
                     let mut a = gate_runtime();
                     a.mark_spend(limit, hard, 2_000_000_000, now_ms + 60_000, now_ms);
