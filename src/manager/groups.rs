@@ -159,7 +159,7 @@ impl Manager {
     /// same pass also follows the file's account LIST: an account it gained is
     /// admitted, and one it lost is marked [`AccountRuntime::removed`], which is
     /// what makes a delete leave the running proxy and the panel without a
-    /// restart. Called from a natural
+    /// restart, and takes up an edit of `spendLimits`. Called from a natural
     /// cadence point ([`Self::select_with_group`], [`Self::select_revalidation`],
     /// [`Self::snapshot`]) rather than a dedicated watcher thread — one more
     /// background task is one more thing to keep alive, and every one of

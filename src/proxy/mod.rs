@@ -6287,7 +6287,8 @@ async fn handle_request(
     ) {
         return answer;
     }
-    if let (None, false) = (bound_to, relayed)
+    if bound_to.is_none()
+        && !relayed
         && let Some(answer) = spend_limit_answer(&manager, now, wants, provider, strict_group)
     {
         return answer;
@@ -8397,7 +8398,8 @@ async fn exhausted_or_fallback(
         );
         return response;
     }
-    if let (None, false) = (bound_to, relayed)
+    if bound_to.is_none()
+        && !relayed
         && let Some(answer) = spend_limit_answer(manager, now, wants, provider, strict_group)
     {
         return answer;

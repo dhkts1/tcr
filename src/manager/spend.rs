@@ -284,7 +284,7 @@ impl Manager {
             None => false,
             Some(true) => true,
             Some(false) => {
-                !session.is_some_and(|key| self.usage.session_cost_nanos(key, now_ms) > 0)
+                session.is_none_or(|key| self.usage.session_cost_nanos(key, now_ms) == 0)
             }
         }
     }
