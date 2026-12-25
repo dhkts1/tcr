@@ -248,5 +248,22 @@ pub fn wrap(config_path: &Path, days: u32, json: bool) -> anyhow::Result<()> {
     )
 }
 
+/// `tcr cache [--days N] [--session ID] [--json]`: what the prompt cache cost, offline from
+/// the usage ledger. The work is in [`crate::verbs::cache`].
+pub fn cache(
+    config_path: &Path,
+    days: u32,
+    session: Option<u64>,
+    json: bool,
+) -> anyhow::Result<()> {
+    crate::verbs::cache::print_report(
+        &crate::records::usage::default_dir(),
+        config_path,
+        days,
+        session,
+        json,
+    )
+}
+
 #[cfg(test)]
 mod tests;

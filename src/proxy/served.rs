@@ -100,6 +100,8 @@ pub(super) struct ServedTurn {
     pub(super) account_name: Option<String>,
     pub(super) path: String,
     pub(super) session_key: Option<u64>,
+    /// Which conversation of the session it is ([`super::conversation_key`]).
+    pub(super) conversation: Option<u32>,
     pub(super) wire_session_id: Option<String>,
     /// The model the request's body named, which wins over the response's own.
     pub(super) request_model: Option<String>,
@@ -126,7 +128,7 @@ impl ServedTurn {
         usage_model: Option<String>,
         timing: Option<&TimingFields>,
     ) {
-        let record = usage_record(
+        let mut record = usage_record(
             parsed,
             self.request_model.clone().or_else(|| {
                 (self.provider == Provider::Codex)
@@ -136,6 +138,7 @@ impl ServedTurn {
             self.session_key,
             || self.extended_ttl,
         );
+        record.conversation = self.conversation;
         tracing::info!(
             account = self.account_name.as_deref().unwrap_or("?"),
             account_index = self.idx,

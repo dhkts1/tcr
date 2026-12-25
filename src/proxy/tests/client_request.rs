@@ -1043,3 +1043,153 @@ async fn read_capped_body_surfaces_transport_error() {
     let result = read_capped_body(futures::stream::iter(chunks), 1024).await;
     assert!(matches!(result, Err(BodyReadError::Transport)));
 }
+
+/// Which conversation a request is, for the ledger's `cv`: Claude Code's subagents share the
+/// session and differ in the agent header; the main conversation is 0, and only from a client
+/// new enough that a missing header means that.
+#[test]
+fn conversation_key_tells_a_subagent_from_its_session() {
+    let body = crate::records::request_body::RequestBody::parse(
+        Bytes::from_static(br#"{"metadata":{"user_id":"{\"session_id\":\"s-1\"}"},"messages":[]}"#),
+        false,
+    );
+    let uid = body.affinity_user_id().map(|uid| stable_hash("uid:", uid));
+    let headers = |agent: Option<&'static str>, client: &'static str| {
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", HeaderValue::from_static(client));
+        if let Some(agent) = agent {
+            headers.insert(CLAUDE_CODE_AGENT_HEADER, HeaderValue::from_static(agent));
+        }
+        headers
+    };
+    let key = |agent, client, session| {
+        conversation_key(&headers(agent, client), &body, session, "/v1/messages")
+    };
+    let new = "claude-cli/2.1.355 (external, cli)";
+    assert!(uid.is_some());
+    assert_eq!(key(None, new, uid), Some(0), "the main conversation");
+    let one = key(Some("made-up-agent-one"), new, uid).expect("a subagent is named");
+    let two = key(Some("made-up-agent-two"), new, uid).expect("a subagent is named");
+    assert!(one != 0 && two != 0 && one != two);
+    assert_eq!(key(None, "claude-cli/2.1.139", uid), Some(0));
+    assert_eq!(
+        key(None, "claude-cli/2.1.138 (external, cli)", uid),
+        None,
+        "its subagents send no header, so a missing one says nothing"
+    );
+    assert_eq!(key(None, "curl/8.7.1", uid), None);
+    assert_eq!(
+        key(None, new, Some(1)),
+        None,
+        "a session keyed on something else may hold many clients"
+    );
+    assert_eq!(key(None, new, None), None, "no session, nothing to split");
+}
+
+/// An agent header that is there and cannot be read is a subagent of no known name. It is not
+/// filed as the main conversation.
+#[test]
+fn an_unusable_agent_header_names_no_conversation() {
+    let body = crate::records::request_body::RequestBody::parse(
+        Bytes::from_static(br#"{"metadata":{"user_id":"{\"session_id\":\"s-1\"}"},"messages":[]}"#),
+        false,
+    );
+    let uid = body.affinity_user_id().map(|uid| stable_hash("uid:", uid));
+    assert!(uid.is_some());
+    for unusable in [&b""[..], b"   ", b"\xff\xfe"] {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static("claude-cli/2.1.355 (external, cli)"),
+        );
+        headers.insert(
+            CLAUDE_CODE_AGENT_HEADER,
+            HeaderValue::from_bytes(unusable).expect("a header value"),
+        );
+        assert_eq!(
+            conversation_key(&headers, &body, uid, "/v1/messages"),
+            None,
+            "{unusable:?}"
+        );
+    }
+}
+
+/// A subagent's request reaches the ledger as its own conversation, whether the answer is
+/// buffered or streamed: the agent header goes in at the client's end and `cv` comes out of
+/// the day file.
+#[tokio::test]
+async fn a_subagents_request_is_written_to_the_ledger_as_its_own_conversation() {
+    use tower::ServiceExt as _;
+    let usage = r#""usage":{"input_tokens":1,"cache_creation_input_tokens":5,"cache_read_input_tokens":7,"output_tokens":3}"#;
+    let buffered = stub::reply(
+        "200 OK",
+        "application/json",
+        &format!(
+            r#"{{"type":"message","id":"msg_1","model":"claude-opus-5","content":[],{usage}}}"#
+        ),
+    );
+    let streamed = stub::reply(
+        "200 OK",
+        "text/event-stream",
+        &format!(
+            "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_1\",{usage}}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+        ),
+    );
+    for answer in [buffered, streamed] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = fleet(stub::canned(answer.clone()), &["a"]);
+        manager.attach_usage_ledger(dir.path().to_path_buf(), 90);
+        for agent in [None, Some("made-up-agent-one")] {
+            let mut request = Request::builder()
+                .method(Method::POST)
+                .uri("/v1/messages")
+                .header("user-agent", "claude-cli/2.1.355 (external, cli)");
+            if let Some(agent) = agent {
+                request = request.header(CLAUDE_CODE_AGENT_HEADER, agent);
+            }
+            let mut request = request
+                .body(Body::from(thinking_turn_body("session-1", &[])))
+                .expect("a request");
+            request.extensions_mut().insert(ClientAddr(loopback_peer()));
+            request.extensions_mut().insert(SessionKey(1));
+            let response = app(Arc::clone(&manager))
+                .oneshot(request)
+                .await
+                .expect("a response");
+            assert_eq!(response.status(), StatusCode::OK);
+            to_bytes(response.into_body(), MAX_BODY_BYTES)
+                .await
+                .expect("the body");
+        }
+        // A streamed answer is booked by a task that can finish after the client's EOF, and
+        // the day file is written by the ledger's own thread.
+        let written = || {
+            std::fs::read_dir(dir.path())
+                .expect("the ledger directory")
+                .flatten()
+                .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+                .collect::<String>()
+        };
+        let mut polls = 0u32;
+        while written().lines().count() < 2 && polls < 300 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            polls += 1;
+        }
+        let text = written();
+        let mut lines: Vec<(u64, u64)> = text
+            .lines()
+            .map(|line| {
+                let line: Value = serde_json::from_str(line).expect("a ledger line");
+                assert!(line["cv"].is_u64(), "no conversation was written: {line}");
+                let number = |key: &str| line[key].as_u64().expect("a number");
+                (number("cv"), number("s"))
+            })
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines.len(), 2, "{answer}: {text}");
+        assert_eq!(lines[0].0, 0, "the main conversation: {text}");
+        assert_ne!(lines[1].0, 0, "the subagent: {text}");
+        assert_eq!(lines[0].1, lines[1].1, "one session: {text}");
+        assert!(!text.contains("made-up-agent-one"), "never the id itself");
+    }
+}

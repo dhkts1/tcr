@@ -45,7 +45,9 @@
 //! recording path, and the seven days before today when the fleet holds a Codex
 //! account, so its weekly window survives a restart too. Keys are one or two
 //! characters on purpose: ~110 bytes a line at ~17k requests a day is ~2 MB,
-//! against 40-66 MB/day for the tracing log.
+//! against 40-66 MB/day for the tracing log. Beside the counts a line names the account, the
+//! model, the session (`s`, a hash) and which of the session's conversations it was (`cv`, a
+//! short hash of the client's subagent id, 0 for the main one), never any text.
 //!
 //! # The ledger write is not on the request path
 //!
@@ -219,6 +221,9 @@ pub struct UsageRecord {
     /// `"unknown"` and it prices as unpriced, never as free.
     pub model: Option<String>,
     pub session: Option<u64>,
+    /// Which conversation of `session` this is, 0 being the main one; `None` when the client
+    /// did not say. Every record [`Self::from_quota_input`] builds starts as `None`.
+    pub conversation: Option<u32>,
     /// The caller's quota input figure, verbatim: what `sum_input_tokens`
     /// produced in `proxy.rs`, or what an embedder passed to
     /// `Manager::update_usage`. NOT re-derived from the fields below.
@@ -281,6 +286,7 @@ impl UsageRecord {
             ts_ms,
             model,
             session,
+            conversation: None,
             quota_input,
             input,
             cache_5m,
@@ -1026,6 +1032,7 @@ impl UsageTracker {
                 p: (!record.provider.is_anthropic()).then(|| record.provider.as_str().to_string()),
                 m: record.model.clone(),
                 s: record.session,
+                cv: record.conversation,
                 i: record.input,
                 c5: record.cache_5m,
                 c1: record.cache_1h,

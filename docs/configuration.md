@@ -102,6 +102,13 @@ back today's and yesterday's files (that is what makes a restart keep the day's 
 fleet holds a Codex account, the six before them too, which is what keeps a Codex account's weekly
 window across a restart; the rest are history for you to grep.
 
+A line holds the time, the account's name and ids, the model, the token counts and two numbers about
+where the request came from: `s`, a hash of the client's session, and `cv`, which conversation of that
+session it was. `cv` is `0` for the main conversation and a short hash of the id Claude Code gives a
+subagent for the others. It is absent when the client does not say (Claude Code before 2.1.139, other
+clients) and on lines written before tcr recorded it. No line holds any text of a prompt or an answer.
+[`tcr cache`](cli.md#tcr-cache) needs `cv` to say why a cache was rebuilt.
+
 Lines are written by a dedicated thread, off the request path, so a stalled disk costs accounting and
 never latency. A clean shutdown drains that thread's queue and waits for it to close the file, so the
 requests served in the final moments before a restart are in the day it replays. Two things can still

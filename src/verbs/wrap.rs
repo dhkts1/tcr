@@ -267,7 +267,7 @@ pub struct WrapReport {
 }
 
 /// `n` UTC dates ending at (and including) `end`, ascending.
-fn dates_ending_at(end: Date, n: u32) -> Vec<Date> {
+pub(super) fn dates_ending_at(end: Date, n: u32) -> Vec<Date> {
     (0..n)
         .rev()
         .map(|back| end - time::Duration::days(i64::from(back)))

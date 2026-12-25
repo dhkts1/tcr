@@ -194,6 +194,7 @@ config file on its next request. Every flag is in [`docs/cli.md`](docs/cli.md).
 | `tcr sessions [--json]` | List the sessions the running proxy has seen in the last hour. The panel's Sessions and Tools tabs read the same feed. |
 | `tcr list --json` | Print every Claude account in claude-swap's list format, so CodexBar can show them. Never probes. |
 | `tcr wrap [--days N]` | A usage report from the local ledger: cost, tokens and cache-hit ratio, broken down by model, account and day, and by provider when the period holds Codex traffic. Needs no running proxy. |
+| `tcr cache [--days N]` | What the prompt cache cost, from the same ledger: which conversations grew large, which rebuilt their cache and why, and when starting fresh is cheaper. |
 | `tcr token <account>` | Print an account's access token to stdout, for piping. |
 | `tcr update` | Update `tcr` in place, from the checkout or the published installer. |
 

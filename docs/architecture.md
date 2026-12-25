@@ -363,7 +363,7 @@ follow `XDG_CONFIG_HOME`. The cache directory is `$XDG_CACHE_HOME/tcr` when that
 | `<cache>/session-affinity.json` | Which session is pinned to which account | `0600` |
 | `<cache>/session-wire.json` | The Sessions and Tools lists, including up to 120 characters of each slow or running tool call's command | `0600` |
 | `<cache>/peer-state.json` | Peers only: what the proxy has learned about other Macs | `0600` |
-| `<cache>/usage/<UTC-date>.jsonl` | The usage ledger behind `tcr wrap` and the spend figures, one line per request, 90 days by default | directory `0700`, files `0600` |
+| `<cache>/usage/<UTC-date>.jsonl` | The usage ledger behind `tcr wrap`, `tcr cache` and the spend figures, one line per request (account, model, token counts, a session number and `cv`, which of the session's conversations it was; never any text), 90 days by default | directory `0700`, files `0600` |
 | `<cache>/logs/tcr.log.<date>` | The server log, which names accounts by email. Five daily files are kept | directory `0700` |
 
 TcrBar adds three things of its own: `/Applications/TcrBar.app`, which carries its own copy
