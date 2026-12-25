@@ -262,8 +262,7 @@ impl Manager {
             })
         };
         over()?;
-        self.reload_groups_if_changed();
-        over()
+        None
     }
 
     /// Whether the daily limit refuses `session` on the locked account `idx`. The lock skips

@@ -525,7 +525,7 @@ impl Manager {
         }
         // At its daily spending limit. Like the threshold below, this is no reason to move an
         // existing pin; `Self::account_hard_ok` says when it is.
-        if false {
+        if account.spend_held_until_ms(now_ms).is_some() {
             return false;
         }
         let threshold = account.switch_threshold.unwrap_or(global_threshold);
