@@ -396,7 +396,7 @@ enum Age {
 }
 
 /// Whether what `last` left in the cache was still alive when `row` started.
-fn age(row: &Row<'_>, last: &Row<'_>, lives: Lives) -> Age {
+const fn age(row: &Row<'_>, last: &Row<'_>, lives: Lives) -> Age {
     let gap = row.at_ms - last.at_ms;
     let (shortest, longest) = lives.bounds();
     if gap - longest_run_ms(row.output) > longest {

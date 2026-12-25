@@ -467,37 +467,37 @@ fn a_partly_named_period_says_how_many_requests_the_causes_cover() {
     assert!(text.contains("an upper bound, not money"), "{text}");
 }
 
-/// A small request on another model finishing first after a move or an idle spell must not
-/// become the conversation, or the real rebuild behind it reads as a normal start.
+/// A small request on another model finishing first on the new account must not become the
+/// conversation, or the real rebuild behind it reads as a normal start.
 #[test]
-fn a_side_request_does_not_hide_the_rebuild_after_it() {
-    let sonnet = |line: Line| Line {
-        model: SONNET,
-        ..line
-    };
+fn a_side_request_does_not_hide_a_move_to_another_account() {
     let on_bob = |line: Line| Line {
         account: BOB,
         ..line
     };
+    let side = Line {
+        model: SONNET,
+        ..main(1, 0, 5_000)
+    };
     let moved = report(&[
         main(0, 0, 200_000),
-        on_bob(sonnet(main(1, 0, 5_000))),
+        on_bob(side),
         on_bob(main(2, 0, 202_000)),
     ]);
-    assert_eq!(
-        causes(&moved)[1..],
-        [(Cause::AccountChanged, 200_000)],
-        "a move, with a 5k side request first"
-    );
-    let idle = report(&[
-        main(0, 0, 200_000),
-        sonnet(main(1, 0, 15_000)),
-        main(90, 0, 201_000),
-    ]);
+    assert_eq!(causes(&moved)[1..], [(Cause::AccountChanged, 200_000)]);
+}
+
+/// Nor may one just before an idle spell, or the rebuild is priced at the side request's size.
+#[test]
+fn a_side_request_does_not_shrink_an_idle_rebuild() {
+    let side = Line {
+        model: SONNET,
+        ..main(1, 0, 15_000)
+    };
+    let idle = report(&[main(0, 0, 200_000), side, main(90, 0, 201_000)]);
     assert_eq!(
         causes(&idle)[1..],
-        [(Cause::NotKnown, 15_000), (Cause::Idle, 200_000)],
-        "an idle spell, with a 15k side request before it"
+        [(Cause::NotKnown, 15_000), (Cause::Idle, 200_000)]
     );
 }
 
@@ -518,36 +518,34 @@ fn a_smaller_prompt_on_another_model_takes_over_when_it_is_continued() {
     assert_eq!(report.report.conversations[0].now_tokens, 43_002);
 }
 
-/// A cache lives from the start of the request that used it, and a line says when a request
-/// finished. A long answer on either side can put the 5 minutes on either side of the gap.
-#[test]
-fn a_gap_too_close_to_the_lifetime_is_not_known() {
-    let short = |minute, write, output| Line {
+/// The cause of the second of two requests on a 5-minute cache, each given as the minute it
+/// finished and its output tokens.
+fn five_minute_cause(first: (i64, u64), second: (i64, u64)) -> Cause {
+    let short = |(minute, output), write| Line {
         short: write,
         output,
         ..main(minute, 0, 0)
     };
-    let cause = |first: Line, second: Line| causes(&report(&[first, second]))[1].0;
-    assert_eq!(
-        cause(short(0, 100_000, 100), short(2, 101_000, 100)),
-        Cause::PromptChanged,
-        "two minutes, short answers: the cache was there"
-    );
-    assert_eq!(
-        cause(short(0, 100_000, 100), short(6, 101_000, 100)),
-        Cause::Idle,
-        "six minutes, short answers: it was gone"
-    );
-    assert_eq!(
-        cause(short(0, 100_000, 4_000), short(3, 101_000, 100)),
-        Cause::NotKnown,
-        "the first ran for minutes, so its cache may have died within a three-minute gap"
-    );
-    assert_eq!(
-        cause(short(0, 100_000, 100), short(6, 101_000, 3_000)),
-        Cause::NotKnown,
-        "the second ran for minutes, so it may have started in time"
-    );
+    causes(&report(&[short(first, 100_000), short(second, 101_000)]))[1].0
+}
+
+#[test]
+fn a_five_minute_cache_is_judged_by_five_minutes() {
+    assert_eq!(five_minute_cause((0, 100), (2, 100)), Cause::PromptChanged);
+    assert_eq!(five_minute_cause((0, 100), (6, 100)), Cause::Idle);
+}
+
+/// A cache lives from the start of the request that used it, and a line says when a request
+/// finished. The first ran for minutes, so its cache may have died within a 3-minute gap.
+#[test]
+fn a_cache_that_may_have_died_during_a_long_answer_is_not_called_alive() {
+    assert_eq!(five_minute_cause((0, 4_000), (3, 100)), Cause::NotKnown);
+}
+
+/// The other direction: the second ran for minutes, so it may have started in time.
+#[test]
+fn a_long_answer_that_may_have_started_in_time_is_not_called_idle() {
+    assert_eq!(five_minute_cause((0, 100), (6, 3_000)), Cause::NotKnown);
 }
 
 /// One 5-minute write in a 1-hour conversation, as a web search makes, does not make its cache
@@ -586,10 +584,9 @@ fn a_partly_read_cache_is_idle_when_the_gap_is_longer_than_it_lives() {
     assert_eq!(back_to_start(100), (Cause::Idle, 50_000));
 }
 
-/// A conversation that only read its cache in the period is priced at the lifetime its earlier
-/// lines gave. Its line names the assumed fresh size, and a subagent's gives no such advice.
-#[test]
-fn advice_uses_the_known_lifetime_and_is_not_given_for_a_subagent() {
+/// The main conversation and a subagent, each 200k on the 1-hour cache, which wrote before the
+/// period and only read within it.
+fn read_only_period() -> CacheReport {
     let dir = tempfile::tempdir().expect("tempdir");
     let agent = |line: Line| Line {
         cv: Some(7),
@@ -605,26 +602,33 @@ fn advice_uses_the_known_lifetime_and_is_not_given_for_a_subagent() {
         json(&agent(main(-699, 200_000, 0))),
     ];
     write_day(dir.path(), "2026-09-10", &day);
-    let report = build_report(dir.path(), 1, NOON, &PricingTable::default(), None);
-    let find = |number| {
-        report
-            .report
-            .conversations
-            .iter()
-            .find(|talk| talk.conversation == Some(number))
-            .expect("a conversation")
-    };
-    let cold = find(0)
-        .next_request_cold_usd
-        .expect("the lifetime is known");
-    assert!((cold - 1.60).abs() < 0.001, "the 1-hour rate, not {cold}");
-    assert_eq!(find(0).fresh_start_pays_after, Some(7));
-    assert_eq!(find(7).fresh_start_pays_after, None);
+    build_report(dir.path(), 1, NOON, &PricingTable::default(), None)
+}
+
+/// A conversation that wrote nothing in the period is priced at the lifetime its earlier lines
+/// gave: 200k at $8.00 a million, not at the 5-minute $5.00.
+#[test]
+fn a_conversation_that_only_read_is_priced_at_its_known_lifetime() {
+    let report = read_only_period();
+    for talk in &report.report.conversations {
+        let cold = talk.next_request_cold_usd.expect("the lifetime is known");
+        assert!((cold - 1.60).abs() < 0.001, "{cold}");
+    }
+}
+
+/// The advice names the size it assumes, and nobody can start a subagent afresh.
+#[test]
+fn fresh_start_advice_names_its_assumption_and_skips_subagents() {
+    let report = read_only_period();
+    let mut advice: Vec<_> = report
+        .report
+        .conversations
+        .iter()
+        .map(|talk| (talk.conversation, talk.fresh_start_pays_after))
+        .collect();
+    advice.sort_unstable();
+    assert_eq!(advice, [(Some(0), Some(7)), (Some(7), None)]);
     let text = render_text(&report);
-    assert_eq!(
-        text.matches("a fresh start (from 30k) pays back after 7")
-            .count(),
-        1,
-        "{text}"
-    );
+    let line = "; a fresh start (from 30k) pays back after 7 request(s)";
+    assert_eq!(text.matches(line).count(), 1, "{text}");
 }
