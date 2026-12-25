@@ -857,6 +857,7 @@ impl UsageTracker {
         }
         if sessions.day != Some(day) {
             sessions.day = Some(day);
+            sessions.cost_nanos.clear();
         }
         let spent = sessions.cost_nanos.entry(key).or_default();
         let before_nanos = *spent;
@@ -1278,7 +1279,6 @@ impl UsageTracker {
                 continue;
             };
             self.record_in_memory(idx, &record);
-            self.record_session_cost(&record);
             report.replayed += 1;
         }
     }

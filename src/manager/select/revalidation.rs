@@ -300,7 +300,7 @@ impl Manager {
         //
         // An account at its spending limit is no new home: a pin there would let the
         // session's next paid request through as a conversation already on the account.
-        if let Some(key) = affinity.filter(|_| keep_pin.is_some() || !over_spend_limit || true) {
+        if let Some(key) = affinity.filter(|_| keep_pin.is_some() || !over_spend_limit) {
             let pin_idx = keep_pin.unwrap_or(idx);
             let previous = {
                 let mut pins = self.affinity.lock().unwrap_or_else(PoisonError::into_inner);
