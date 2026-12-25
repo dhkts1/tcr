@@ -2675,7 +2675,7 @@ large cache writes by cause (10k tokens or more; the cost is what writing them a
 conversations by cost (2 of 2):
   session 1111111111111111111 main claude-opus-5-6
     requests=240 cost=$22.00 size: first 30k, largest 430k, now 80k
-    one more request=$0.016 (cache expired: $0.64); a fresh start pays back after 25 request(s)
+    one more request=$0.016 (cache expired: $0.64); a fresh start pays back after 24 request(s)
   session 1111111111111111111 agent 1a2b3c4d claude-opus-5-6
     requests=60 cost=$3.00 size: first 20k, largest 110k, now 110k
     one more request=$0.022 (cache expired: $0.88); a fresh start pays back after 15 request(s)
