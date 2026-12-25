@@ -235,14 +235,16 @@ enum Source {
 
 /// `gate` on a row, the main crate's `GateReason` token.
 ///
-/// Every token that build emits today is named, so that a NEW one (another
-/// branch is adding `refused`) parses as [`Gate::Unrecognized`] and reads
-/// `unavailable` rather than borrowing the probe's `ok`.
+/// Every token that build emits today is named, so that a NEW one parses as
+/// [`Gate::Unrecognized`] and reads `unavailable` rather than borrowing the
+/// probe's `ok`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum Gate {
     Ok,
     Hold,
+    Refused,
+    SpendLimit,
     FiveHour,
     SevenDay,
     FableWeekly,
@@ -286,6 +288,8 @@ fn usage_status(row: &AccountStatusRow) -> UsageStatus {
         Gate::Unrecognized => UsageStatus::Unavailable,
         Gate::Ok
         | Gate::Hold
+        | Gate::Refused
+        | Gate::SpendLimit
         | Gate::FiveHour
         | Gate::SevenDay
         | Gate::FableWeekly
@@ -360,7 +364,7 @@ mod tests {
         assert_eq!(parse_token("login", Gate::Unrecognized), Gate::Login);
         assert_eq!(parse_token("five-hour", Gate::Unrecognized), Gate::FiveHour);
         assert_eq!(
-            parse_token("refused", Gate::Unrecognized),
+            parse_token("a-gate-added-later", Gate::Unrecognized),
             Gate::Unrecognized
         );
         assert_eq!(parse_token("ok", Probe::NoReading), Probe::Ok);

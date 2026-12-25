@@ -58,6 +58,9 @@ pub struct AccountRuntime {
     /// this existed the row stayed listed until a restart, so a delete of a
     /// row that was already parked changed nothing anyone could see.
     pub removed: bool,
+    /// The name the config gives this account now, when a reload found it renamed. The row
+    /// keeps [`Self::name`] until a restart; only its own spending limit is looked up by this.
+    pub config_name: Option<String>,
     /// Mirrors [`config::Account::groups`], normalized to an owned `Vec` (empty
     /// when the config carried no `groups` key) so [`Manager::eligible`] can test
     /// membership without an `Option` at every call site.
@@ -373,6 +376,7 @@ impl AccountRuntime {
             rate_limited_until_ms: None,
             hold_cause: HoldCause::RateLimit,
             spend: None,
+            config_name: None,
             login_error: None,
             codex_home: account.codex_home.clone(),
             pending_codex_writeback: PendingCodexWriteback::from_config(account),

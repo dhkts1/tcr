@@ -55,6 +55,7 @@ fn base(name: &str, priority: i64) -> AccountRuntime {
         priority,
         disabled: false,
         removed: false,
+        config_name: None,
         groups: Vec::new(),
         // A believable default plan, overridden per row below so the demo shows
         // the mix a real fleet has — which is the whole reason the plan is on

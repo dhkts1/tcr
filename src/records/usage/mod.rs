@@ -481,7 +481,20 @@ pub fn local_day(ts_ms: i64) -> Date {
 
 /// The instant [`local_day`] turns over next after `ts_ms`, in Unix milliseconds.
 pub(crate) fn next_local_midnight_ms(ts_ms: i64) -> i64 {
-    let Some(tomorrow) = local_day(ts_ms).next_day() else {
+    next_midnight_in(ts_ms, |at| {
+        UtcOffset::local_offset_at(at).unwrap_or(UtcOffset::UTC)
+    })
+}
+
+/// [`next_local_midnight_ms`] in the zone `offset_at` describes.
+fn next_midnight_in(ts_ms: i64, offset_at: impl Fn(OffsetDateTime) -> UtcOffset) -> i64 {
+    let day_of = |ms: i64| {
+        let at = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
+            .unwrap_or(OffsetDateTime::UNIX_EPOCH);
+        at.to_offset(offset_at(at)).date()
+    };
+    let today = day_of(ts_ms);
+    let Some(tomorrow) = today.next_day() else {
         return i64::MAX;
     };
     let midnight = tomorrow.midnight();
@@ -489,9 +502,14 @@ pub(crate) fn next_local_midnight_ms(ts_ms: i64) -> i64 {
     // apart from the one in force now. A first reading as UTC is at most half a day off, so the
     // second lands on the right side of any change that is not at midnight.
     let at = |offset: UtcOffset| midnight.assume_offset(offset);
-    let offset_at = |at: OffsetDateTime| UtcOffset::local_offset_at(at).unwrap_or(UtcOffset::UTC);
     let near = at(offset_at(at(UtcOffset::UTC)));
-    (at(offset_at(near)).unix_timestamp_nanos() / 1_000_000) as i64
+    let mut ms = (at(offset_at(near)).unix_timestamp_nanos() / 1_000_000) as i64;
+    // Where the clocks go forward at midnight itself there is no 00:00, and the arithmetic
+    // above lands an hour back in the old day. Every change falls on a quarter hour.
+    while day_of(ms) == today {
+        ms += 15 * 60_000;
+    }
+    ms
 }
 
 /// Log once, at boot, if the local UTC offset cannot be read — after which

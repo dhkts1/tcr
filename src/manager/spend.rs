@@ -69,6 +69,12 @@ impl AccountRuntime {
             .is_some_and(|mark| mark.hard && mark.held_until_ms(now_ms).is_some())
     }
 
+    /// The name the account's own limit is looked up by: the one the config gives it now,
+    /// which a rename while tcr runs sets apart from [`Self::name`].
+    pub(super) fn limit_name(&self) -> &str {
+        self.config_name.as_deref().unwrap_or(&self.name)
+    }
+
     /// The limit as the status row carries it; `None` without one.
     pub(super) fn spend_limit_row(&self, now_ms: i64) -> Option<SpendLimitRow> {
         self.spend.map(|mark| SpendLimitRow {
@@ -89,16 +95,22 @@ impl AccountRuntime {
         now_ms: i64,
     ) {
         let before = self.spend;
-        if before.is_some_and(|mark| mark.until_ms > until_ms) {
-            return;
-        }
-        let mark = SpendMark {
-            limit,
-            hard,
-            spent_nanos: before
-                .filter(|mark| mark.until_ms == until_ms)
-                .map_or(spent_nanos, |mark| mark.spent_nanos.max(spent_nanos)),
-            until_ms,
+        let mark = match before {
+            // A later day is already marked: the clock moved back, or a record arrived late.
+            // Its day and spend stand, under the limit now in force.
+            Some(held) if held.until_ms > until_ms => SpendMark {
+                limit,
+                hard,
+                ..held
+            },
+            _ => SpendMark {
+                limit,
+                hard,
+                spent_nanos: before
+                    .filter(|mark| mark.until_ms == until_ms)
+                    .map_or(spent_nanos, |mark| mark.spent_nanos.max(spent_nanos)),
+                until_ms,
+            },
         };
         self.spend = Some(mark);
         let was = before.map_or(SpendLimitState::Ok, |mark| mark.state(now_ms));
@@ -111,6 +123,9 @@ impl AccountRuntime {
                 hard,
                 "{}",
                 match state {
+                    SpendLimitState::Reached if hard =>
+                        "spending limit: account reached its daily limit; new conversations and \
+                         those on it go elsewhere",
                     SpendLimitState::Reached =>
                         "spending limit: account reached its daily limit; new conversations go elsewhere",
                     SpendLimitState::Near | SpendLimitState::Ok =>
@@ -139,31 +154,63 @@ impl Manager {
         )
     }
 
-    /// Take `fresh`'s limits. Returns the line the reload log prints when they differ; the
-    /// caller then rewrites the marks ([`Self::mark_spend_of_every_account`]).
+    /// Take `fresh`'s limits. A block that does not read changes none of them. Returns the line
+    /// the reload log prints when the limits, or why they were not read, differ; the caller
+    /// then rewrites the marks ([`Self::mark_spend_of_every_account`]).
     pub(super) fn adopt_spend_limits(&self, fresh: &Config) -> Option<String> {
-        let mut limits = self
-            .spend_limits
-            .write()
-            .unwrap_or_else(PoisonError::into_inner);
-        if **limits == fresh.spend_limits {
-            return None;
+        let why = fresh.spend_limits.unread().map(str::to_string);
+        let mut changed = {
+            let mut unread = self
+                .spend_limits_unread
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let changed = *unread != why;
+            *unread = why;
+            changed
+        };
+        if let Some(fresh) = fresh.spend_limits.limits() {
+            let mut limits = self
+                .spend_limits
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            if **limits != *fresh {
+                *limits = Arc::new(fresh.clone());
+                changed = true;
+            }
         }
-        *limits = Arc::new(fresh.spend_limits.clone());
-        Some("spendLimits changed".to_string())
+        changed.then(|| "spendLimits changed".to_string())
+    }
+
+    /// What `tcr status` and the log say while the config's `spendLimits` does not read: the
+    /// key, and which limits are in force meanwhile. `None` while it reads.
+    pub(crate) fn spend_limits_unread(&self) -> Option<String> {
+        let why = self
+            .spend_limits_unread
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        let meanwhile = if *self.spend_limits() == SpendLimits::default() {
+            "no spending limit is in force"
+        } else {
+            "the limits read before stay in force"
+        };
+        Some(format!("{why}; {meanwhile}"))
     }
 
     /// Say what in the limits cannot take effect: an account name that is on no account, and a
     /// session limit without the session keys it counts by. Called when limits are taken up, at
     /// boot and on a reload.
     pub(super) fn warn_of_dead_spend_limits(&self) {
+        if let Some(line) = self.spend_limits_unread() {
+            tracing::warn!("spendLimits was not read: {line}");
+        }
         let limits = self.spend_limits();
         let known: HashSet<String> = self
             .accounts
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .map(|account| account.name.clone())
+            .map(|account| account.limit_name().to_string())
             .collect();
         for name in limits.accounts.keys().filter(|name| !known.contains(*name)) {
             tracing::warn!(
@@ -199,7 +246,7 @@ impl Manager {
         // The limits as they stand under the lock, as in `note_spend`.
         let limits = self.spend_limits();
         for (idx, account) in accounts.iter_mut().enumerate() {
-            match limits.for_account(&account.name) {
+            match limits.for_account(account.limit_name()) {
                 Some(limit) => {
                     let spent = spent.get(idx).copied().unwrap_or(0);
                     account.mark_spend(limit, limits.hard, spent, until_ms, now_ms);
@@ -214,12 +261,11 @@ impl Manager {
     pub(super) fn note_spend(
         &self,
         idx: usize,
-        name: &str,
         record: &UsageRecord,
         session: Option<SessionSpend>,
     ) {
         let limits = self.spend_limits();
-        if limits.for_account(name).is_some() {
+        if limits.limits_accounts() {
             let spent = self.usage.today_cost_nanos(idx, record.ts_ms);
             let until_ms = next_local_midnight_ms(record.ts_ms);
             let mut accounts = self
@@ -229,7 +275,8 @@ impl Manager {
             // Read again under the lock: a reload that finished meanwhile has written its own
             // marks, and the limit it replaced must not come back over them.
             let limits = self.spend_limits();
-            if let (Some(limit), Some(account)) = (limits.for_account(name), accounts.get_mut(idx))
+            if let Some(account) = accounts.get_mut(idx)
+                && let Some(limit) = limits.for_account(account.limit_name())
             {
                 account.mark_spend(limit, limits.hard, spent, until_ms, record.ts_ms);
             }
@@ -267,8 +314,8 @@ impl Manager {
     }
 
     /// Whether the daily limit refuses `session` on the locked account `idx`. The lock skips
-    /// every other gate, so it asks this itself. A session that spent something today is a
-    /// conversation already on the account, and only `hard` stops it.
+    /// every other gate, so it asks this itself. A session that spent something today, or is
+    /// pinned to the account, is a conversation already on it, and only `hard` stops it.
     pub(super) fn spend_limit_refuses_lock(
         &self,
         idx: usize,
@@ -283,9 +330,10 @@ impl Manager {
         match held.flatten() {
             None => false,
             Some(true) => true,
-            Some(false) => {
-                session.is_none_or(|key| self.usage.session_cost_nanos(key, now_ms) == 0)
-            }
+            Some(false) => session.is_none_or(|key| {
+                self.usage.session_cost_nanos(key, now_ms) == 0
+                    && self.affinity_pin(key) != Some(idx)
+            }),
         }
     }
 
@@ -323,9 +371,12 @@ impl Manager {
         .and_then(|waits| waits.then_some(home))
     }
 
-    /// Whether the daily limits are why a new request on `path` finds no account now or within
-    /// `wait`: every account it could use is out, at least one of them at its limit. `Some` is
-    /// the count of accounts out by the gate holding each, for the sentence.
+    /// Whether the daily limits are why a new request of `group` on `path` finds no account
+    /// today: every account it could use is out for the day
+    /// ([`Self::gone_for_the_day`]), at least one of them at its limit, and none frees within
+    /// `wait`. The refusal is never retried, so one account that a wait brings back keeps the
+    /// request off it. `Some` is the count of accounts out by the gate holding each, for the
+    /// sentence.
     ///
     /// Asked of [`Self::routing_candidates_in`], the filters the picks themselves run, so an
     /// account another pass would serve in a moment is never called out for the day.
@@ -335,15 +386,19 @@ impl Manager {
         is_fable: bool,
         path: &str,
         strict_group: Option<&str>,
+        group: Option<&str>,
         wait: time::Duration,
     ) -> Option<BTreeMap<GateReason, usize>> {
         let provider = crate::base::provider::Provider::of_path(path);
         if !provider.path_spends(path) || !self.spend_limits().limits_accounts() {
             return None;
         }
-        let found = self.routing_candidates_in(now, is_fable, path, strict_group);
+        let found = self.routing_candidates_in(now, is_fable, path, strict_group, group);
         let soon = found.free_at.is_some_and(|at| at - now <= wait);
-        (found.pass.is_none() && !soon && found.gated.contains_key(&GateReason::SpendLimit))
-            .then_some(found.gated)
+        (found.pass.is_none()
+            && !soon
+            && !found.may_return
+            && found.gated.contains_key(&GateReason::SpendLimit))
+        .then_some(found.gated)
     }
 }

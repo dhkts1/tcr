@@ -158,7 +158,7 @@ extension Account {
     /// hover card's state pill already use, so the row cannot say `ready`
     /// beside a tally that counts it `near`.
     ///
-    ///  - `ok`: `ready`, or the daily spending limit: `near limit`, `at limit`.
+    ///  - `ok`: `ready`, or the daily spending limit: `near daily limit`, `at limit`.
     ///  - `near`: the countdown to the reset of the window that is near
     ///    (`in 47m`), so the reader learns when the pressure lifts. The 5-hour
     ///    window is checked first because it is the one that resets within
@@ -181,7 +181,7 @@ extension Account {
         // the router sends an account at its limit no new conversation.
         if let limit = usage?.spendLimit, kind == .ok || kind == .near {
             if limit.isReached { return AccountLineText("at limit", .bad) }
-            if limit.isNear, kind == .ok { return AccountLineText("near limit", .near) }
+            if limit.isNear, kind == .ok { return AccountLineText("near daily limit", .near) }
         }
         switch kind {
         case .ok:
@@ -222,8 +222,8 @@ extension Account {
     /// not here. Counting them reserved room for text no live line can show and
     /// left a short name 24 pt.
     public static let liveSignalWorstCases = [
-        "ready", "near limit", "at limit", "unknown", "re-login", "rejected", "unmeasured",
-        "in 0d 00h", "in 00h 00m",
+        "ready", "near limit", "near daily limit", "at limit", "unknown", "re-login", "rejected",
+        "unmeasured", "in 0d 00h", "in 00h 00m",
     ]
 
     /// `"in 47m"` for the first window whose OWN state is near or spent and

@@ -14,8 +14,8 @@ use super::credential_version::{
 use super::edit::provider_of_entry;
 use super::file::{read_document, save, write_atomic};
 use super::{
-    Account, AccountRename, AccountType, Config, ConfigError, ControlAccountRef, ThrottleConfig,
-    default_codex_upstream, default_upstream,
+    Account, AccountRename, AccountType, Config, ConfigError, ControlAccountRef, DailyUsd,
+    SpendBlock, ThrottleConfig, default_codex_upstream, default_upstream,
 };
 
 /// `entry`'s `credentialVersion` key, read directly off the raw JSON so
@@ -511,6 +511,16 @@ impl Config {
             ));
             self.control_account = Some(ControlAccountRef::Name(name.clone()));
         }
+        // A limit set on a duplicated name held every row of it, so each renamed row keeps it.
+        let mut limits: Vec<(&str, DailyUsd)> = Vec::new();
+        if let SpendBlock::Read(spend) = &mut self.spend_limits {
+            for (_, rename) in &renames {
+                if let Some(limit) = spend.accounts.get(&rename.from).copied() {
+                    spend.accounts.insert(rename.to.clone(), limit);
+                    limits.push((&rename.to, limit));
+                }
+            }
+        }
 
         let writes: Vec<(usize, &str)> = renames
             .iter()
@@ -520,7 +530,7 @@ impl Config {
             self.rename_write_error = Some(
                 "could not map every renamed account back to its entry in the file".to_string(),
             );
-        } else if let Err(err) = save_renames(path, &writes, control_rename.as_deref()) {
+        } else if let Err(err) = save_renames(path, &writes, control_rename.as_deref(), &limits) {
             tracing::error!(error = %err, "could not persist the account renames");
             eprintln!("[tcr] could not persist the account renames: {err}");
             self.rename_write_error = Some(err.to_string());
@@ -634,6 +644,7 @@ fn save_renames(
     path: &Path,
     renames: &[(usize, &str)],
     control_account: Option<&str>,
+    spend_limits: &[(&str, DailyUsd)],
 ) -> Result<(), ConfigError> {
     let mut doc = read_document(path)?;
     let entries = doc
@@ -660,6 +671,15 @@ fn save_renames(
             "controlAccount".to_string(),
             Value::String(name.to_string()),
         );
+    }
+    if let Some(accounts) = doc
+        .get_mut("spendLimits")
+        .and_then(|block| block.get_mut("accounts"))
+        .and_then(Value::as_object_mut)
+    {
+        for (name, limit) in spend_limits {
+            accounts.insert((*name).to_string(), Value::from(limit.usd()));
+        }
     }
     write_atomic(path, &serde_json::to_string_pretty(&doc)?)
 }
@@ -1560,6 +1580,24 @@ mod tests {
             after, before,
             "the write touched something other than the renamed row's name"
         );
+
+        fs::remove_file(&path).ok();
+    }
+
+    /// A limit set on a duplicated name held every row of it, so the row that is renamed
+    /// keeps the limit, in memory and in the file.
+    #[test]
+    fn a_renamed_duplicate_keeps_its_spending_limit() {
+        let path = tmp_path("rename-limit");
+        let mut doc: Value = serde_json::from_str(DUPLICATE_NAME_FILE).unwrap();
+        doc["spendLimits"] = json!({"accounts": {"henry@example.com": 7.5}});
+        fs::write(&path, doc.to_string()).unwrap();
+
+        let config = load(&path).expect("loads");
+        let both = json!({"henry@example.com": 7.5, "henry@example.com/henry-token": 7.5});
+        let held = serde_json::to_value(&config).unwrap();
+        assert_eq!(held["spendLimits"]["accounts"], both, "in memory");
+        assert_eq!(read_json(&path)["spendLimits"]["accounts"], both, "on disk");
 
         fs::remove_file(&path).ok();
     }

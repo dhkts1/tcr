@@ -44,7 +44,7 @@ pub use group_edit::{
 };
 pub use load::{load, load_or_init};
 pub use roster::ambiguous_query_message;
-pub use spend_limits::{DailyUsd, SpendLimits};
+pub use spend_limits::{DailyUsd, SpendBlock, SpendLimits};
 pub use tokens::{CredentialScope, save_settings, save_tokens, save_tokens_for};
 
 /// Typed config-layer errors: I/O vs malformed JSON stay distinguishable so a
@@ -1135,9 +1135,10 @@ pub struct Config {
     pub group_settings: HashMap<String, GroupSettings>,
     /// Daily dollar limits for accounts and client sessions. Absent → no limit. Hot-reloaded
     /// with the group settings ([`crate::manager::Manager::reload_groups_if_changed`]), so a
-    /// limit is raised or lifted without a restart.
-    #[serde(default, skip_serializing_if = "SpendLimits::is_default")]
-    pub spend_limits: SpendLimits,
+    /// limit is raised or lifted without a restart. A block that does not read is set aside
+    /// alone ([`SpendBlock::Unread`]).
+    #[serde(default, skip_serializing_if = "SpendBlock::is_default")]
+    pub spend_limits: SpendBlock,
     /// Any top-level keys we do not model, preserved verbatim on save.
     #[serde(flatten)]
     pub extra: Map<String, Value>,

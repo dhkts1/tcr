@@ -319,7 +319,7 @@ impl Manager {
         let session = self
             .usage
             .record(idx, &record, &name, uuid.as_deref(), org.as_deref());
-        self.note_spend(idx, &name, &record, session);
+        self.note_spend(idx, &record, session);
     }
 
     /// Observe the successful response's own model, independently of usage bookkeeping.

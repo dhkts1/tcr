@@ -719,6 +719,37 @@ impl Manager {
             .unwrap_or((GateReason::Ok, None))
     }
 
+    /// Whether no wait brings `account` back to a request of `group` today: it is at its daily
+    /// spending limit, or out until a person acts (disabled, a dead login, parked, reserved
+    /// for another group, or rejected upstream with no reset to wait for). Every other way of
+    /// being out ends by itself: a hold however long, a quota window, pacing.
+    pub(in crate::manager) fn gone_for_the_day(
+        account: &AccountRuntime,
+        now: OffsetDateTime,
+        group: Option<&str>,
+        reserved: &HashSet<String>,
+        parked: &HashSet<String>,
+    ) -> bool {
+        if account.spend_held_until_ms(odt_to_ms(now)).is_some()
+            || Self::parked_blocks(account, parked)
+            || Self::reserved_blocks(account, group, reserved)
+        {
+            return true;
+        }
+        match Self::account_terminal_gate(account) {
+            Some(GateReason::Rejected) => ![
+                account.quota.five_hour,
+                account.quota.seven_day,
+                account.quota.seven_day_oi,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|window| window.live_reset(now).is_some()),
+            Some(_) => true,
+            None => false,
+        }
+    }
+
     /// [`Self::account_gate`]'s answer with the daily spending limit added, by the same rule:
     /// the latest-clearing gate binds, and one with no clear-instant stands. Apart from
     /// `account_gate` because the limit does not hold out a conversation already on the

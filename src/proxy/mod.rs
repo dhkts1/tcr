@@ -1932,6 +1932,7 @@ async fn status_handler(
             let (connects, requests) = manager.unkeyed_wire();
             (mode, connects, requests)
         }),
+        spend_limits_error: manager.spend_limits_unread(),
         // Read on the blocking pool and kept for two seconds (`crate::stores::heat`), so a
         // burst of status requests costs one SMC read and none of it runs on this
         // worker. Absent where there is no AppleSMC.
@@ -8433,8 +8434,9 @@ fn spend_refusal(provider: Provider, message: String) -> Response {
 /// leaves it to [`exhausted_response`].
 ///
 /// A conversation that may go on using an account at its limit waits for that one account, so
-/// it gets a 429 timed on it. Any other request gets [`spend_refusal`], and only when nothing
-/// frees within the wait a client accepts ([`CLIENT_RETRY_AFTER_MAX_SECS`]).
+/// it gets a 429 timed on it. Any other request gets [`spend_refusal`], and only when every
+/// account it could use is out for the day and nothing frees within the wait a client accepts
+/// ([`CLIENT_RETRY_AFTER_MAX_SECS`]).
 fn spend_limit_answer(
     manager: &Manager,
     now: OffsetDateTime,
@@ -8466,6 +8468,7 @@ fn spend_limit_answer(
         wants.is_fable,
         wants.path,
         strict_group,
+        wants.group,
         time::Duration::seconds(CLIENT_RETRY_AFTER_MAX_SECS),
     )?;
     Some(spend_refusal(

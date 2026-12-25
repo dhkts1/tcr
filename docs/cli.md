@@ -1587,6 +1587,13 @@ account alice@example.com priority=0 5h=25% wk=40% … spend=$41.20/$50.00 spend
 `spend_state` is `ok`, `near` past 80%, or `reached`. The spend reads `not-known` when tcr has a price
 for none of today's requests, and `unpriced_today=<n>` counts the requests it leaves out.
 
+While the config's `spendLimits` block does not read, `tcr status` prints one line above the header,
+naming the key and which limits are in force. The status document carries it as `spendLimitsError`.
+
+```
+spendLimits was not read: spendLimits.sessionDailyUsd: a daily limit must be above 0 dollars, got 0; leave the key out for no limit; no spending limit is in force
+```
+
 ### Codex tokens on the account line
 
 A Codex account's line is a Claude account's line with a few more tokens. A Claude line carries

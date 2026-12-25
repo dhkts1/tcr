@@ -140,24 +140,36 @@ price in one day. With no `spendLimits` nothing is limited.
 | json key | type | default | what it does |
 |---|---|---|---|
 | `spendLimits.accountDailyUsd` | number | none | the limit of every account that `accounts` does not name |
-| `spendLimits.accounts` | object | `{}` | one account's own limit, by its `name`; it applies to every account with that name |
-| `spendLimits.sessionDailyUsd` | number | none | the limit of each client session, over all accounts that serve it |
+| `spendLimits.accounts` | object | `{}` | one account's own limit, by its `name`. When tcr renames accounts that share a name, each keeps the limit set on it |
+| `spendLimits.sessionDailyUsd` | number | none | the limit of each client session, over the accounts of this machine that serve it |
 | `spendLimits.hard` | bool | `false` | also stop the conversations already on an account that reached its limit |
 
-A limit must be above 0; leave the key out for no limit. An unknown key in the block is an error.
+A limit must be above 0; leave the key out for no limit.
+
+**A block tcr cannot read** (a limit of 0, an unknown key) is set aside by itself. tcr starts and takes
+the rest of the file. The server log and `tcr status` name the key and say which limits are in force:
+none after a start, or the ones read before after an edit. No request is refused because of the bad
+block, and tcr leaves it in the file as you wrote it.
 
 **An account at its limit** takes no new conversation; those go to the other accounts. A conversation
 already on it stays, because a move makes its prompt cache start cold. With `"hard": true` that
-conversation moves too, and stops when no other account can take it. A locked account
-(`lockAccount`) honours its limit the same way. When every account is out and at least one of them is
-at its limit, a new request is refused:
+conversation moves too, and stops when no other account can take it.
+
+A locked account (`lockAccount`) honours its limit too. There a conversation counts as already on the
+account when tcr counted spend for it today or holds a pin for it. tcr writes no pin while a lock is
+set, so a conversation with nothing counted today, and no pin from before the lock, is refused.
+
+A new request is refused only when every account that could take it is out for the day: at its limit,
+or out until you act (disabled, needing a login, parked, reserved for another group, or rejected with
+no reset):
 
 ```
-API Error: 402 tcr: no account can take this request: 2 at the daily spending limit, 1 in the 5-hour window. Raise spendLimits in the tcr config to go on; no restart is needed. The count starts again at midnight on the machine tcr runs on.
+API Error: 402 tcr: no account can take this request: 1 disabled, 2 at the daily spending limit. Raise spendLimits in the tcr config to go on; no restart is needed. The count starts again at midnight on the machine tcr runs on.
 ```
 
-When an account not at its limit frees within a minute, the request gets the usual 429 and Claude Code
-retries. A proxy that may [borrow from a peer](#tcr-peersjson) asks the peer before it refuses.
+While any account can come back by waiting (an upstream hold however long, a quota window, pacing), the
+request gets the usual 429. A proxy that may [borrow from a peer](#tcr-peersjson) asks the peer before
+it refuses.
 
 **A session at its limit** is refused on every account:
 
@@ -184,6 +196,9 @@ What the limits do not do:
   neither that nor a `metadata.user_id` has no session limit.
 - **A request relayed from a peer** counts against the account that serves it. It never gets the
   session refusal or the sentence above.
+- **A turn served on a peer's account** is not counted: its cost is missing from the session's total.
+- **A turn on your own account carried through a peer's exit** is counted against neither the
+  account's limit nor the session's.
 
 ## `proxy.*`
 

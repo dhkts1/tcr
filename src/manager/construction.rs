@@ -125,7 +125,8 @@ impl Manager {
 
         let usage =
             crate::records::usage::UsageTracker::new(accounts.len(), config.pricing_table());
-        let spend_limits = Arc::new(config.spend_limits.clone());
+        let spend_limits = Arc::new(config.spend_limits.limits().cloned().unwrap_or_default());
+        let spend_limits_unread = config.spend_limits.unread().map(str::to_string);
 
         let manager = Arc::new(Self {
             me: std::sync::OnceLock::new(),
@@ -163,6 +164,7 @@ impl Manager {
             fable_weekly_threshold,
             groups: RwLock::new(groups),
             spend_limits: RwLock::new(spend_limits),
+            spend_limits_unread: RwLock::new(spend_limits_unread),
             mitm: std::sync::OnceLock::new(),
             fan: std::sync::OnceLock::new(),
             codex_refused: Mutex::new(CodexRefusals::default()),

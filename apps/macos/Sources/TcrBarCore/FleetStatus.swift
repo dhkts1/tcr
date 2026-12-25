@@ -1334,11 +1334,14 @@ public struct UsageRow: Decodable, Equatable, Sendable {
 
     /// `"$41.20 of $50.00 daily limit"`, or `nil` with no limit. Traffic tcr has
     /// no price for is not in the figure, so a day with none priced reads
-    /// `"spend not known"`, never `$0`.
+    /// `"Daily limit $50.00, spend not known"`, never `$0`.
     public var spendLimitText: String? {
         guard let spendLimit else { return nil }
-        let spent = today.measuredCost.map(QuotaFormat.usd) ?? "spend not known"
-        return "\(spent) of \(QuotaFormat.usd(spendLimit.limitUsd)) daily limit"
+        let limit = QuotaFormat.usd(spendLimit.limitUsd)
+        guard let cost = today.measuredCost else {
+            return "Daily limit \(limit), spend not known"
+        }
+        return "\(QuotaFormat.usd(cost)) of \(limit) daily limit"
     }
 
     /// The bucket the card's 5h line shows: this account's own quota window

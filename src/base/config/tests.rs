@@ -338,7 +338,7 @@ fn spend_limits_parse_as_documented() {
         } }"#,
     )
     .unwrap();
-    let limits = &config.spend_limits;
+    let limits = config.spend_limits.limits().expect("the block reads");
     let usd = |name| limits.for_account(name).map(DailyUsd::usd);
     assert_eq!(usd("alice@example.com"), Some(100.5));
     assert_eq!(usd("bob@example.com"), Some(200.0));
@@ -346,23 +346,33 @@ fn spend_limits_parse_as_documented() {
     assert!(limits.hard);
 }
 
-/// A limit that cannot mean what its owner wrote is an error. Read as no limit, it would leave
-/// the spend it was meant to stop unlimited.
+/// A limit that cannot mean what its owner wrote is never read as some other limit, or as
+/// none without a word: the block is set aside under the key that is wrong, the rest of the
+/// file is read, and a save writes the block back as it was.
 #[test]
-fn a_spend_limit_that_means_nothing_is_an_error() {
-    for block in [
-        r#"{ "sessionDailyUsd": 0 }"#,
-        r#"{ "accountDailyUsd": -5 }"#,
-        r#"{ "accounts": { "alice@example.com": 0 } }"#,
-        r#"{ "sessionDailyUSD": 40 }"#,
+fn a_spend_limit_that_means_nothing_sets_its_block_aside() {
+    for (block, key) in [
+        (r#"{"sessionDailyUsd":0}"#, "spendLimits.sessionDailyUsd: "),
+        (
+            r#"{"accountDailyUsd":-5,"hard":true}"#,
+            "spendLimits.accountDailyUsd: ",
+        ),
+        (
+            r#"{"accounts":{"alice@example.com":0}}"#,
+            "spendLimits.accounts: ",
+        ),
+        (r#"{"sessionDailyUSD":40}"#, "spendLimits.sessionDailyUSD: "),
     ] {
-        let text = format!(r#"{{ "accounts": [], "spendLimits": {block} }}"#);
-        let error = serde_json::from_str::<Config>(&text).expect_err(block);
-        assert!(
-            error.to_string().contains("above 0 dollars")
-                || error.to_string().contains("sessionDailyUSD"),
-            "{block}: {error}"
-        );
+        let text =
+            format!(r#"{{ "accounts": [], "switchThreshold": 0.5, "spendLimits": {block} }}"#);
+        let config: Config = serde_json::from_str(&text).expect(block);
+        assert_eq!(config.switch_threshold, 0.5, "the rest of the file");
+        assert_eq!(config.spend_limits.limits(), None, "{block}");
+        let why = config.spend_limits.unread().expect(block);
+        assert!(why.starts_with(key), "{block}: {why}");
+        let saved = serde_json::to_value(&config).expect("serialize");
+        let written: serde_json::Value = serde_json::from_str(block).expect("JSON");
+        assert_eq!(saved["spendLimits"], written, "a save keeps what was there");
     }
 }
 

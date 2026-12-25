@@ -662,6 +662,8 @@ pub struct Manager {
     groups: RwLock<Arc<GroupPolicy>>,
     /// The daily spending limits ([`spend`]), hot-reloaded and read as [`Self::groups`] is.
     spend_limits: RwLock<Arc<config::SpendLimits>>,
+    /// Why the config's `spendLimits` does not read, while it does not.
+    spend_limits_unread: RwLock<Option<String>>,
     /// What this process's MITM listener can intercept by its policy and leaf,
     /// recorded once by `server::serve` from its boot-time TLS load
     /// ([`Self::record_mitm_status`]). `OnceLock` because the listener's leaf

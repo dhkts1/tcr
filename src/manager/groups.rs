@@ -338,6 +338,7 @@ impl Manager {
                         }
                     }
                 }
+                account.config_name = (matched.name != account.name).then(|| matched.name.clone());
                 let new_groups = matched.groups.clone().unwrap_or_default();
                 if new_groups != account.groups {
                     changed.push(format!(

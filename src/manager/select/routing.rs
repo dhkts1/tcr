@@ -153,19 +153,22 @@ impl Manager {
         self.reload_groups_if_changed();
         let is_fable = crate::base::provider::Provider::of_path(path).has_fable_bucket()
             && model.is_some_and(crate::base::model::is_fable_model);
-        self.routing_candidates_in(now, is_fable, path, None)
+        self.routing_candidates_in(now, is_fable, path, None, None)
     }
 
     /// [`Self::routing_candidates`] for a request already classified, held inside
     /// `strict_group` when it asked for one ([`Self::is_group_strict`]). A strict ask is
     /// served by a member or not at all, so its one pass is [`PoolPass::Paced`]'s filter with
-    /// pacing left off: a member that is only paced out can serve in a moment.
+    /// pacing left off: a member that is only paced out can serve in a moment. `group` is what
+    /// the request asked for, strict or not, and only [`RoutingCandidates::may_return`] reads
+    /// it: a group's own reserved members are not reserved against it.
     pub(in crate::manager) fn routing_candidates_in(
         &self,
         now: OffsetDateTime,
         is_fable: bool,
         path: &str,
         strict_group: Option<&str>,
+        group: Option<&str>,
     ) -> RoutingCandidates {
         let groups = self.groups();
         let provider = crate::base::provider::Provider::of_path(path);
@@ -261,6 +264,7 @@ impl Manager {
                 is_fable,
                 free_at: None,
                 gated: BTreeMap::new(),
+                may_return: true,
             };
         }
 
@@ -272,6 +276,7 @@ impl Manager {
         let mut changes = Vec::new();
         changes.extend(ms_to_odt(revalidation_at_ms));
         let mut gated = BTreeMap::new();
+        let mut may_return = false;
         // A locked account refused by its spending limit is the whole answer: no other account
         // could have served.
         let locked_at_limit = locked.filter(|&only| {
@@ -288,6 +293,8 @@ impl Manager {
             {
                 continue;
             }
+            may_return |=
+                !Self::gone_for_the_day(account, now, group, &groups.reserved, &groups.parked);
             changes.extend(
                 account
                     .spend_held_until_ms(odt_to_ms(now))
@@ -337,6 +344,7 @@ impl Manager {
             is_fable,
             free_at,
             gated,
+            may_return,
         }
     }
 

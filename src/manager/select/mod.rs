@@ -265,6 +265,9 @@ pub struct RoutingCandidates {
     pub free_at: Option<OffsetDateTime>,
     /// Gate-owner reasons in this request's scope, without account identities.
     pub gated: BTreeMap<GateReason, usize>,
+    /// Whether any account in scope is one a wait can bring back today: not at its daily
+    /// spending limit and not out until a person acts. `true` when a pass can serve now.
+    pub may_return: bool,
 }
 
 #[cfg(test)]

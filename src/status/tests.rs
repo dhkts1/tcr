@@ -1255,6 +1255,7 @@ fn the_serving_facts_write_the_pinned_status_document() {
                     vec![unkeyed("messages")],
                 )
             }),
+            spend_limits_error: None,
             heat: Some(tcr_status_wire::HeatRow::default()),
             fan_control: Some(fan.clone()),
         });

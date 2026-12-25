@@ -74,8 +74,20 @@ final class AccountLineTests: XCTestCase {
         XCTAssertNil(none.usage?.spendLimitText)
 
         let near = try limited("near")
-        XCTAssertEqual(near.liveSignal(now: fixtureNow), AccountLineText("near limit", .near))
+        XCTAssertEqual(
+            near.liveSignal(now: fixtureNow), AccountLineText("near daily limit", .near))
         XCTAssertEqual(near.usage?.spendLimitText, "$14.2 of $17.5 daily limit")
+
+        // Requests tcr has no price for: the spend is unknown, never $0.
+        let row = try canonicalRow("alice@example.com")
+        var usage = try XCTUnwrap(row["usage"] as? [String: Any])
+        var today = try XCTUnwrap(usage["today"] as? [String: Any])
+        today["costUsd"] = NSNull()
+        today["requests"] = 3
+        usage["today"] = today
+        usage["spendLimit"] = ["limitUsd": 17.5, "state": "ok"]
+        let unpriced = try canonical("alice@example.com", ["usage": usage])
+        XCTAssertEqual(unpriced.usage?.spendLimitText, "Daily limit $17.5, spend not known")
 
         let reached = try limited("reached")
         XCTAssertEqual(reached.liveSignal(now: fixtureNow), AccountLineText("at limit", .bad))

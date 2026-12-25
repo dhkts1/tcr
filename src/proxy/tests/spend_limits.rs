@@ -5,6 +5,8 @@
 
 use super::*;
 use crate::base::config::{DailyUsd, SpendLimits};
+use crate::records::probe::{Usage, UsageBucket, WindowReading};
+use std::path::{Path, PathBuf};
 
 const SESSION_REFUSED: &str = "tcr: this session reached its daily spending limit: $4.00 of $3.00 \
      today. Raise spendLimits.sessionDailyUsd in the tcr config to go on; no restart is needed.";
@@ -52,7 +54,9 @@ async fn limited_fleet(
     limits: SpendLimits,
 ) -> (Arc<Manager>, Arc<std::sync::atomic::AtomicUsize>) {
     let (upstream, sends) = spawn_counted_upstream(vec![Some(two_dollar_turn())]).await;
-    let manager = fleet_configured(upstream, names, |config| config.spend_limits = limits);
+    let manager = fleet_configured(upstream, names, |config| {
+        config.spend_limits = limits.into();
+    });
     (manager, sends)
 }
 
@@ -247,7 +251,7 @@ async fn a_token_count_opens_no_way_past_the_limit() {
 async fn a_locked_account_at_its_limit_refuses_a_new_conversation() {
     let (upstream, _) = spawn_counted_upstream(vec![Some(two_dollar_turn())]).await;
     let manager = fleet_configured(upstream, &["alice", "bob"], |config| {
-        config.spend_limits = account_limit(1.0, false);
+        config.spend_limits = account_limit(1.0, false).into();
         config.lock_account = Some("alice".to_string());
     });
     served_turn(&manager, "session-1").await;
@@ -283,6 +287,260 @@ async fn a_short_hold_on_a_limited_account_is_still_a_wait() {
         &turn(&manager, "session-2").await,
         &no_account_words("1 at the daily spending limit"),
     );
+}
+
+/// The refusal is never retried, so one account a wait brings back keeps a new conversation on
+/// the usual 429: a hold however long, or a quota window.
+#[tokio::test]
+async fn an_account_a_wait_brings_back_keeps_the_429() {
+    type PutOut = fn(&Manager, usize);
+    let cases: [(&str, PutOut); 4] = [
+        ("a 45 s hold", |manager, idx| {
+            manager.mark_rate_limited(idx, 45);
+        }),
+        ("the hold after a 403", Manager::mark_refused),
+        ("an hour's hold", |manager, idx| {
+            manager.mark_rate_limited(idx, 3_600);
+        }),
+        ("a quota window", |manager, idx| {
+            manager.apply_usage(
+                idx,
+                &Usage {
+                    five_hour: WindowReading::Unread,
+                    seven_day: Some(UsageBucket {
+                        utilization: Some(0.99),
+                        reset_at_ms: Some(crate::now_ms() + 2 * 3_600_000),
+                    }),
+                    seven_day_oi: None,
+                    extra_usage_usd: None,
+                    codex: None,
+                    claude_resets: None,
+                },
+            );
+        }),
+    ];
+    for (name, put_out) in cases {
+        let (upstream, sends) = spawn_counted_upstream(vec![Some(two_dollar_turn())]).await;
+        let manager = fleet_configured(upstream, &["alice", "bob"], |config| {
+            config.spend_limits = account_limit(1.0, false).into();
+            // Off, or a window over the threshold is served by the revalidation pass.
+            config
+                .extra
+                .insert("revalidationServe".to_string(), Value::Bool(false));
+        });
+        served_turn(&manager, "session-1").await;
+        let other = served(&manager)
+            .iter()
+            .position(|&requests| requests == 0)
+            .expect("an idle account");
+        put_out(&manager, other);
+
+        let (status, _, body) = turn(&manager, "session-2").await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{name}: {body}");
+        assert_eq!(sends.load(Ordering::SeqCst), 1, "{name}");
+    }
+}
+
+/// A group's reserved member is not reserved against that group, so its hold is still a wait
+/// for a request that asks for the group.
+#[tokio::test]
+async fn a_held_member_of_the_asked_group_is_still_a_wait() {
+    let (upstream, _) = spawn_counted_upstream(vec![Some(two_dollar_turn())]).await;
+    let manager = fleet_configured(upstream, &["alice", "bob"], |config| {
+        config.spend_limits = account_limit(1.0, false).into();
+        config.accounts[1].groups = Some(vec!["vault".to_string(), "work".to_string()]);
+        config.group_settings.insert(
+            "vault".to_string(),
+            config::GroupSettings {
+                reserved: true,
+                ..Default::default()
+            },
+        );
+        config.group_settings.insert(
+            "work".to_string(),
+            config::GroupSettings {
+                spill_to_pool: true,
+                ..Default::default()
+            },
+        );
+    });
+    served_turn(&manager, "session-1").await;
+    assert_eq!(served(&manager), [1, 0], "bob is reserved");
+    manager.mark_rate_limited(1, 3_600);
+
+    let group = [(GROUP_HEADER_NAME, "work")];
+    let (status, _, body) = ask(&manager, "/v1/messages", "session-2", &group).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_refused(
+        &turn(&manager, "session-3").await,
+        &no_account_words("1 reserved for another group, 1 at the daily spending limit"),
+    );
+}
+
+/// A strict group's request can use only that group's members, so with them all at their
+/// limit it is refused, however free the rest of the fleet is.
+#[tokio::test]
+async fn a_strict_group_is_refused_when_its_members_are_at_their_limit() {
+    let (upstream, _) = spawn_counted_upstream(vec![Some(two_dollar_turn())]).await;
+    let manager = fleet_configured(upstream, &["alice", "bob"], |config| {
+        config.spend_limits = account_limit(1.0, false).into();
+        config.accounts[0].groups = Some(vec!["work".to_string()]);
+    });
+    let group = [(GROUP_HEADER_NAME, "work")];
+    let (status, _, body) = ask(&manager, "/v1/messages", "session-1", &group).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_refused(
+        &ask(&manager, "/v1/messages", "session-2", &group).await,
+        &no_account_words("1 at the daily spending limit"),
+    );
+    served_turn(&manager, "session-3").await;
+    assert_eq!(served(&manager), [1, 1], "no group asked for: bob is free");
+}
+
+/// A conversation with account-bound history stays on its account past a soft limit. A hard
+/// one warns it once and moves it.
+#[tokio::test]
+async fn bound_history_stays_past_a_soft_limit_and_moves_at_a_hard_one() {
+    for hard in [false, true] {
+        let (manager, _) = limited_fleet(&["alice", "bob"], account_limit(1.0, hard)).await;
+        served_turn(&manager, "session-1").await;
+        let body = thinking_turn_body("session-1", &["sig_fake_from_before"]);
+        let (status, bytes) = drive_conversation(Arc::clone(&manager), &body).await;
+        if hard {
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{bytes:?}");
+            let words = String::from_utf8_lossy(&bytes);
+            assert!(words.contains("at the daily spending limit"), "{words}");
+            let (status, bytes) = drive_conversation(Arc::clone(&manager), &body).await;
+            assert_eq!(status, StatusCode::OK, "{bytes:?}");
+            assert_eq!(served(&manager), [1, 1], "the retry moved it");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{bytes:?}");
+            assert_eq!(served(&manager), [2, 0], "it stayed");
+        }
+    }
+}
+
+/// alice and bob on a config file the proxy reloads, each with an account UUID, so a renamed
+/// row is still the same account. The first of the pair is picked first.
+async fn fleet_on_file(tag: &str, limits: SpendLimits) -> (Arc<Manager>, Config, PathBuf) {
+    let (upstream, _) = spawn_counted_upstream(vec![Some(two_dollar_turn())]).await;
+    let path = control_config_path(tag);
+    let config = Config {
+        upstream: format!("http://{upstream}"),
+        spend_limits: limits.into(),
+        ..two_account_config(None)
+    };
+    config::save(&path, &config).expect("write the test config");
+    let manager = Manager::with_live_refresher(config.clone(), Some(path.clone()));
+    (manager, config, path)
+}
+
+/// Write `config` as an owner's edit: past the file system's timestamp step.
+fn edit_file(path: &Path, config: &Config) {
+    std::thread::sleep(Duration::from_millis(20));
+    config::save(path, config).expect("write the test config");
+}
+
+fn named_limit(name: &str, amount: f64) -> SpendLimits {
+    SpendLimits {
+        accounts: [(name.to_string(), usd(amount))].into(),
+        ..SpendLimits::default()
+    }
+}
+
+/// An account renamed while tcr runs, along with its key under `spendLimits.accounts`, is
+/// still held to its own limit.
+#[tokio::test]
+async fn a_renamed_account_keeps_its_own_limit() {
+    let limits = named_limit("alice@example.com", 1.0);
+    let (manager, mut config, path) = fleet_on_file("spend-rename", limits).await;
+    served_turn(&manager, "session-1").await;
+    served_turn(&manager, "session-2").await;
+    assert_eq!(served(&manager), [1, 1], "alice is at her limit");
+
+    config.accounts[0].name = "carol@example.com".to_string();
+    config.spend_limits = named_limit("carol@example.com", 1.0).into();
+    edit_file(&path, &config);
+    served_turn(&manager, "session-3").await;
+    assert_eq!(served(&manager), [1, 2], "still held out");
+    let snapshot = manager.snapshot(OffsetDateTime::now_utc());
+    assert_eq!(snapshot.accounts[0].gate, GateReason::SpendLimit);
+    std::fs::remove_file(&path).log_debug("removing a test config");
+}
+
+/// An account removed from the file is gone until someone adds it back, so the refusal is
+/// about the ones left.
+#[tokio::test]
+async fn a_removed_account_leaves_the_limits_to_the_rest() {
+    let limits = account_limit(1.0, false);
+    let (manager, mut config, path) = fleet_on_file("spend-removed", limits).await;
+    served_turn(&manager, "session-1").await;
+
+    config.accounts.remove(1);
+    edit_file(&path, &config);
+    assert_refused(
+        &turn(&manager, "session-2").await,
+        &no_account_words("1 disabled, 1 at the daily spending limit"),
+    );
+    std::fs::remove_file(&path).log_debug("removing a test config");
+}
+
+/// A `spendLimits` block that does not read refuses nothing and stops nothing: tcr starts,
+/// takes the rest of the file, and status says which key and which limits are in force.
+#[tokio::test]
+async fn a_spend_block_that_does_not_read_is_set_aside_alone() {
+    let (upstream, _) = spawn_counted_upstream(vec![Some(two_dollar_turn())]).await;
+    let path = control_config_path("spend-unread");
+    let config = Config {
+        upstream: format!("http://{upstream}"),
+        ..two_account_config(None)
+    };
+    let write = |spend: Value, group: &str| {
+        std::thread::sleep(Duration::from_millis(20));
+        let mut doc = serde_json::to_value(&config).expect("serialize");
+        doc["spendLimits"] = spend;
+        doc["accounts"][1]["groups"] = serde_json::json!([group]);
+        std::fs::write(&path, doc.to_string()).expect("write the test config");
+    };
+    let status_says = async |manager: &Arc<Manager>| {
+        let peer = Some(loopback_peer());
+        let (_, _, body) = status_request(Arc::clone(manager), Method::GET, peer, None).await;
+        let body: Value = serde_json::from_slice(&body).expect("a status document");
+        body["spendLimitsError"].as_str().map(str::to_string)
+    };
+
+    write(serde_json::json!({"sessionDailyUsd": 0}), "one");
+    let loaded = config::load(&path).expect("tcr starts");
+    let manager = Manager::with_live_refresher(loaded, Some(path.clone()));
+    served_turn(&manager, "session-1").await;
+    served_turn(&manager, "session-1").await;
+    let said = status_says(&manager).await.expect("status names it");
+    assert!(said.starts_with("spendLimits.sessionDailyUsd: "), "{said}");
+    assert!(said.ends_with("; no spending limit is in force"), "{said}");
+
+    write(serde_json::json!({"sessionDailyUsd": 3}), "one");
+    // The status read takes the edit up: a session limit that did not exist a request ago is
+    // checked before selection, where the reload is.
+    assert_eq!(status_says(&manager).await, None);
+    assert_eq!(
+        turn(&manager, "session-1").await.0,
+        StatusCode::PAYMENT_REQUIRED
+    );
+
+    write(serde_json::json!({"sessionDailyUSD": 100}), "two");
+    assert_eq!(
+        turn(&manager, "session-1").await.0,
+        StatusCode::PAYMENT_REQUIRED
+    );
+    let said = status_says(&manager).await.expect("status names it");
+    assert!(said.starts_with("spendLimits.sessionDailyUSD: "), "{said}");
+    assert!(
+        said.ends_with("; the limits read before stay in force"),
+        "{said}"
+    );
+    let snapshot = manager.snapshot(OffsetDateTime::now_utc());
+    assert_eq!(snapshot.accounts[1].groups, ["two"], "the other edit");
+    std::fs::remove_file(&path).log_debug("removing a test config");
 }
 
 /// The day's count outlives the process: a new one over the same ledger refuses the same
@@ -324,7 +582,7 @@ async fn an_edited_limit_applies_without_a_restart() {
     let (upstream, _) = spawn_counted_upstream(vec![Some(two_dollar_turn())]).await;
     let path = control_config_path("spend-limits");
     let with = |limits: SpendLimits| Config {
-        spend_limits: limits,
+        spend_limits: limits.into(),
         ..dummy_config(None, &format!("http://{upstream}"))
     };
     let edit = |limits: SpendLimits| {

@@ -326,6 +326,29 @@ fn next_local_midnight_is_where_the_local_day_turns() {
     }
 }
 
+/// Some zones put their clocks forward at midnight itself, so the day has no 00:00. It ends at
+/// the change, not an hour before it.
+#[test]
+fn a_day_whose_midnight_the_clocks_skip_ends_at_the_change() {
+    // 2026-03-08T05:00:00Z: 00:00 at UTC-5 becomes 01:00 at UTC-4.
+    const CHANGE_MS: i64 = 1_772_946_000_000;
+    let offset_at = |at: OffsetDateTime| {
+        let hours = if at.unix_timestamp() * 1000 < CHANGE_MS {
+            -5
+        } else {
+            -4
+        };
+        UtcOffset::from_hms(hours, 0, 0).expect("an offset")
+    };
+    let evening = CHANGE_MS - 6 * 3_600_000;
+    assert_eq!(next_midnight_in(evening, offset_at), CHANGE_MS);
+    assert_eq!(
+        next_midnight_in(CHANGE_MS, offset_at),
+        CHANGE_MS + 23 * 3_600_000,
+        "the control: the short day ends on an ordinary midnight"
+    );
+}
+
 /// A session's spend adds up over every account that served it, counts priced requests only,
 /// and starts again the next day.
 #[test]
