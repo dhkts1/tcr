@@ -123,7 +123,7 @@ fn why_unread(raw: &Value, err: &serde_json::Error) -> String {
         })
     });
     match key {
-        Some(_) => format!("spendLimits: {err}"),
+        Some(key) => format!("spendLimits.{key}: {err}"),
         None => format!("spendLimits: {err}"),
     }
 }

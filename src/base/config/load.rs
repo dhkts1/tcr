@@ -517,6 +517,7 @@ impl Config {
             for (_, rename) in &renames {
                 if let Some(limit) = spend.accounts.get(&rename.from).copied() {
                     spend.accounts.insert(rename.to.clone(), limit);
+                    limits.push((&rename.to, limit));
                 }
             }
         }

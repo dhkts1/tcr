@@ -393,7 +393,7 @@ pub(crate) fn render_status_text(text: &StatusText<'_>) -> String {
         out.push_str(&format!("{key}: codex is not pooled: {reason}\n"));
     }
     if let Some(error) = text.spend_limits_error {
-        tracing::debug!("spendLimits was not read: {error}");
+        out.push_str(&format!("spendLimits was not read: {error}\n"));
     }
     // One greppable `source=` line above the account lines, in the same
     // key=value idiom, so the provenance is visible without --json.

@@ -181,7 +181,7 @@ extension Account {
         // the router sends an account at its limit no new conversation.
         if let limit = usage?.spendLimit, kind == .ok || kind == .near {
             if limit.isReached { return AccountLineText("at limit", .bad) }
-            if limit.isNear, kind == .ok { return AccountLineText("near limit", .near) }
+            if limit.isNear, kind == .ok { return AccountLineText("near daily limit", .near) }
         }
         switch kind {
         case .ok:

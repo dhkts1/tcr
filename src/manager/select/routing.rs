@@ -293,8 +293,8 @@ impl Manager {
             {
                 continue;
             }
-            may_return |= !account.groups.is_empty()
-                && !Self::gone_for_the_day(account, now, None, &groups.reserved, &groups.parked);
+            may_return |=
+                !Self::gone_for_the_day(account, now, group, &groups.reserved, &groups.parked);
             changes.extend(
                 account
                     .spend_held_until_ms(odt_to_ms(now))

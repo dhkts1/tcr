@@ -52,7 +52,6 @@ impl Manager {
                 // account is the 429-every-turn incident the `sessions::bound_tokens` module
                 // doc describes.
                 && Self::account_terminal_gate(account).is_none()
-                && account.spend_held_until_ms(now_ms).is_none()
                 && !Self::model_blocked(
                     account,
                     self.global_threshold,
