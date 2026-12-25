@@ -188,6 +188,7 @@ fn payload_with(sessions: Vec<tcr_status_wire::SessionRow>) -> StatusPayload {
         request_key_mode: None,
         unkeyed_connects: None,
         unkeyed_requests: None,
+        spend_limits_error: None,
         heat: None,
         fan_control: None,
     }

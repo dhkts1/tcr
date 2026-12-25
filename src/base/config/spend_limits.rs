@@ -134,7 +134,7 @@ impl SpendBlock {
     }
 
     /// The limits the file sets; `None` when the block could not be read.
-    pub fn limits(&self) -> Option<&SpendLimits> {
+    pub const fn limits(&self) -> Option<&SpendLimits> {
         match self {
             Self::Read(limits) => Some(limits),
             Self::Unread { .. } => None,

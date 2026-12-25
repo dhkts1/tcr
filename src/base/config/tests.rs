@@ -371,7 +371,7 @@ fn a_spend_limit_that_means_nothing_sets_its_block_aside() {
         let why = config.spend_limits.unread().expect(block);
         assert!(why.starts_with(key), "{block}: {why}");
         let saved = serde_json::to_value(&config).expect("serialize");
-        let written: serde_json::Value = serde_json::from_str(block).expect("JSON");
+        let written: Value = serde_json::from_str(block).expect("JSON");
         assert_eq!(saved["spendLimits"], written, "a save keeps what was there");
     }
 }
