@@ -24,7 +24,7 @@ use crate::base::pricing::PricingTable;
 use crate::records::usage::{self, LedgerLine};
 use crate::verbs::wrap;
 
-/// How many conversations and rebuilds to list. With `--session` every one is listed.
+/// How many conversations and large writes to list. With `--session` every one is listed.
 const TOP: usize = 10;
 
 /// How many days before the period are read for what conversations had already cached, so one
@@ -59,12 +59,12 @@ struct CacheReport {
     until: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     session: Option<u64>,
-    /// The UTC day of the first request read whose line names its conversation. Before it, or
-    /// with none, most rebuilds have no known cause.
+    /// The UTC day of the first request read that can show a rebuild and names its
+    /// conversation. Before it, or with none, most rebuilds have no known cause.
     causes_known_from: Option<String>,
-    /// How many conversations and rebuilds there are, listed or not.
+    /// How many conversations and large cache writes there are, listed or not.
     conversations_total: usize,
-    rebuilds_total: usize,
+    large_writes_total: usize,
     fresh_start: Option<FreshStart>,
     malformed_lines: usize,
     #[serde(flatten)]
@@ -80,6 +80,11 @@ fn rates(pricing: &PricingTable, line: &LedgerLine) -> Option<Rates> {
         write_1h: price.cache_write_1h,
         read: price.cache_read,
     })
+}
+
+/// Codex never reports a cache write, so a rebuild there cannot be seen.
+const fn shows_writes(line: &LedgerLine) -> bool {
+    line.p.is_none()
 }
 
 /// Build the report for the `days` UTC days ending at `now_ms`'s own, for every session or for
@@ -112,7 +117,7 @@ fn build_report(
 
     let causes_known_from = lines
         .iter()
-        .filter(|(_, line)| line.cv.is_some())
+        .filter(|(_, line)| shows_writes(line) && line.cv.is_some())
         .map(|(_, line)| line.t)
         .min()
         .map(|at_ms| usage::date_string(usage::ledger_date(at_ms)));
@@ -137,6 +142,7 @@ fn build_report(
                 read: line.r,
                 output: line.o,
                 rates: rates(pricing, line),
+                shows_writes: shows_writes(line),
                 counted: *counted,
             }
         })
@@ -165,10 +171,10 @@ fn build_report(
         })
     });
     let conversations_total = report.conversations.len();
-    let rebuilds_total = report.rebuilds.len();
+    let large_writes_total = report.large_writes.len();
     if session.is_none() {
         report.conversations.truncate(TOP);
-        report.rebuilds.truncate(TOP);
+        report.large_writes.truncate(TOP);
     }
     CacheReport {
         days,
@@ -177,7 +183,7 @@ fn build_report(
         session,
         causes_known_from,
         conversations_total,
-        rebuilds_total,
+        large_writes_total,
         fresh_start,
         malformed_lines,
         report,
@@ -245,7 +251,7 @@ const fn band_words(band: SizeBand) -> &'static str {
 /// period could be told apart.
 fn causes_note(report: &CacheReport) -> Option<String> {
     let named = report.report.requests_naming_conversation;
-    let all = report.report.requests;
+    let all = report.report.requests_showing_writes;
     if named == all {
         return None;
     }
@@ -259,9 +265,22 @@ fn causes_note(report: &CacheReport) -> Option<String> {
         ),
         Some(day) => format!(
             "Causes are known only from {day} (UTC), the first day a request names its \
-             conversation; {named} of the {all} requests here do. {why} This does not mean there \
+             conversation; {named} of the {all} requests here do. The first five rows look only at \
+             those {named}, and their shares are of all spend. {why} This does not mean there \
              were no rebuilds before it."
         ),
+    })
+}
+
+/// What no cause can say, because the client never reports it.
+fn codex_note(report: &CacheReport) -> Option<String> {
+    let all = report.report.requests;
+    let codex = all - report.report.requests_showing_writes;
+    (codex > 0).then(|| {
+        format!(
+            "{codex} of the {all} requests are Codex's, which never reports a cache write: its \
+             rebuilds cannot be seen here."
+        )
     })
 }
 
@@ -278,12 +297,15 @@ fn push_conversation(out: &mut String, talk: &Conversation) {
         size(talk.now_tokens),
     ));
     out.push_str(&format!(
-        "    one more request={} (cache expired: {}); a fresh start pays back {}\n",
+        "    one more request={} (cache expired: {}){}\n",
         talk.next_request_usd
             .map_or_else(|| "n/a".to_string(), |usd| format!("${usd:.3}")),
         money(talk.next_request_cold_usd),
         talk.fresh_start_pays_after
-            .map_or_else(|| "never".to_string(), |n| format!("after {n} request(s)")),
+            .map_or_else(String::new, |n| format!(
+                "; a fresh start (from {}) pays back after {n} request(s)",
+                size(FRESH_START_TOKENS)
+            )),
     ));
 }
 
@@ -332,22 +354,31 @@ fn render_text(report: &CacheReport) -> String {
     }
 
     out.push_str(&format!(
-        "\nlarge cache writes by cause ({} tokens or more; the cost is what writing them again \
-         cost beyond reading them):\n",
+        "\nlarge cache writes by cause ({} tokens or more; the cost is what the writes cost beyond \
+         reading as many tokens):\n",
         size(MIN_REBUILD_TOKENS)
     ));
-    if let Some(note) = causes_note(report) {
+    for note in [causes_note(report), codex_note(report)]
+        .into_iter()
+        .flatten()
+    {
         out.push_str(&format!("  {note}\n"));
     }
     for row in &inner.causes {
-        out.push_str(&format!(
-            "  {:<42} {:>4}  {} count={}\n",
-            row.cause.words(),
-            share(row.cost_usd, spend.total_usd),
-            cost(row.cost_usd, row.unpriced, row.count),
-            row.count
-        ));
+        let words = row.cause.words();
+        out.push_str(&match (row.cost_usd, row.count) {
+            (Some(usd), Some(count)) => format!(
+                "  {words:<47} {:>4}  {} count={count}\n",
+                share(usd, spend.total_usd),
+                cost(usd, row.unpriced, count)
+            ),
+            _ => format!("  {words:<47} not known\n"),
+        });
     }
+    out.push_str(
+        "  The last two rows are an upper bound, not money that could have been saved: they price \
+         the whole write,\n  and a new conversation's prompt was never cached before.\n",
+    );
 
     out.push_str(&format!(
         "\nconversations by cost ({} of {}):\n",
@@ -360,7 +391,7 @@ fn render_text(report: &CacheReport) -> String {
         .any(|talk| talk.conversation.is_none())
     {
         out.push_str(
-            "  ? marks a run of requests that provably continue one another, in a session whose \
+            "  ? marks a run of requests that appear to continue one another, in a session whose \
              requests do not\n  name their conversation. One conversation may be listed as \
              several runs.\n",
         );
@@ -370,22 +401,22 @@ fn render_text(report: &CacheReport) -> String {
     }
 
     out.push_str(&format!(
-        "\nlargest rebuilds ({} of {}, times in UTC):\n",
-        inner.rebuilds.len(),
-        report.rebuilds_total
+        "\nlargest cache writes ({} of {}, times in UTC):\n",
+        inner.large_writes.len(),
+        report.large_writes_total
     ));
-    for rebuild in &inner.rebuilds {
+    for write in &inner.large_writes {
         out.push_str(&format!(
             "  {} {} tokens={} {} session {} {} {}\n",
-            minute(rebuild.at_ms),
-            money(rebuild.cost_usd),
-            size(rebuild.tokens),
-            rebuild.cause.words(),
-            rebuild
+            minute(write.at_ms),
+            money(write.cost_usd),
+            size(write.tokens),
+            write.cause.words(),
+            write
                 .session
                 .map_or_else(|| "none".to_string(), |session| session.to_string()),
-            speaker(rebuild.conversation),
-            rebuild.model
+            speaker(write.conversation),
+            write.model
         ));
     }
 

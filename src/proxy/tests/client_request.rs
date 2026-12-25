@@ -1068,8 +1068,8 @@ fn conversation_key_tells_a_subagent_from_its_session() {
     let new = "claude-cli/2.1.355 (external, cli)";
     assert!(uid.is_some());
     assert_eq!(key(None, new, uid), Some(0), "the main conversation");
-    let one = key(Some("a0f886dbbec11e6c8"), new, uid).expect("a subagent is named");
-    let two = key(Some("a741747841cb0b5ba"), new, uid).expect("a subagent is named");
+    let one = key(Some("made-up-agent-one"), new, uid).expect("a subagent is named");
+    let two = key(Some("made-up-agent-two"), new, uid).expect("a subagent is named");
     assert!(one != 0 && two != 0 && one != two);
     assert_eq!(key(None, "claude-cli/2.1.139", uid), Some(0));
     assert_eq!(
@@ -1084,6 +1084,34 @@ fn conversation_key_tells_a_subagent_from_its_session() {
         "a session keyed on something else may hold many clients"
     );
     assert_eq!(key(None, new, None), None, "no session, nothing to split");
+}
+
+/// An agent header that is there and cannot be read is a subagent of no known name. It is not
+/// filed as the main conversation.
+#[test]
+fn an_unusable_agent_header_names_no_conversation() {
+    let body = crate::records::request_body::RequestBody::parse(
+        Bytes::from_static(br#"{"metadata":{"user_id":"{\"session_id\":\"s-1\"}"},"messages":[]}"#),
+        false,
+    );
+    let uid = body.affinity_user_id().map(|uid| stable_hash("uid:", uid));
+    assert!(uid.is_some());
+    for unusable in [&b""[..], b"   ", b"\xff\xfe"] {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "user-agent",
+            HeaderValue::from_static("claude-cli/2.1.355 (external, cli)"),
+        );
+        headers.insert(
+            CLAUDE_CODE_AGENT_HEADER,
+            HeaderValue::from_bytes(unusable).expect("a header value"),
+        );
+        assert_eq!(
+            conversation_key(&headers, &body, uid, "/v1/messages"),
+            None,
+            "{unusable:?}"
+        );
+    }
 }
 
 /// A subagent's request reaches the ledger as its own conversation, whether the answer is
@@ -1111,7 +1139,7 @@ async fn a_subagents_request_is_written_to_the_ledger_as_its_own_conversation() 
         let dir = tempfile::tempdir().expect("tempdir");
         let manager = fleet(stub::canned(answer.clone()), &["a"]);
         manager.attach_usage_ledger(dir.path().to_path_buf(), 90);
-        for agent in [None, Some("a0f886dbbec11e6c8")] {
+        for agent in [None, Some("made-up-agent-one")] {
             let mut request = Request::builder()
                 .method(Method::POST)
                 .uri("/v1/messages")
@@ -1162,6 +1190,6 @@ async fn a_subagents_request_is_written_to_the_ledger_as_its_own_conversation() 
         assert_eq!(lines[0].0, 0, "the main conversation: {text}");
         assert_ne!(lines[1].0, 0, "the subagent: {text}");
         assert_eq!(lines[0].1, lines[1].1, "one session: {text}");
-        assert!(!text.contains("a0f886dbbec11e6c8"), "never the id itself");
+        assert!(!text.contains("made-up-agent-one"), "never the id itself");
     }
 }

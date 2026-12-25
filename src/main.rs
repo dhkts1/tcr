@@ -701,7 +701,7 @@ struct CacheArgs {
     /// How many days back to report, ending today (UTC).
     #[arg(long, default_value_t = 7)]
     days: u32,
-    /// Report one session only, with every conversation and every rebuild in it. The number
+    /// Report one session only, with every conversation and every large write in it. The number
     /// is the one this command and `tcr wrap` print.
     #[arg(long, value_name = "ID")]
     session: Option<u64>,

@@ -2610,39 +2610,47 @@ It prints, in order:
 
 - **Where the money went**: cache writes, cache reads, output and fresh input, then the same cost by
   prompt size (up to 100k tokens, 100k to 200k, over 200k).
-- **Large cache writes by cause**. A write counts when at least 10k tokens were written again. Its cost
-  is what writing them cost beyond reading them.
+- **Large cache writes by cause**. A write counts from 10k tokens. Its cost is what the write cost beyond
+  reading as many tokens. For the last two causes that is an upper bound, not money that could have been
+  saved: a new conversation's prompt was never cached before.
 
   | cause | when |
   |---|---|
-  | idle longer than the cache lives | the gap since the conversation's last request, finish to finish, is over an hour (5 minutes for a 5-minute cache) |
+  | idle longer than the cache lives | the conversation's last request was over an hour ago (5 minutes for a 5-minute cache) |
   | moved to another account | caches belong to one account |
   | the model changed | caches belong to one model |
-  | an earlier part of the prompt changed | none of the above: same account and model, in time, and the prompt no longer matched |
+  | probably an earlier part of the prompt changed | none of the above: same account and model, in time, and still not read. A cache dropped early looks the same |
   | compacted (normal) | the prompt shrank to less than half and the longer one was not used again |
   | start of a conversation (normal) | its first request in the period or the 7 days before it, or a small side request within it |
-  | not known | the ledger cannot tell |
+  | not known (a new conversation or a rebuild) | the ledger cannot tell |
 
   Each write gets one cause. When the cache had expired and the account changed too, the cause is
   idle, because that cache was gone either way.
+
+  A cache lives from the start of the request that last used it, and the ledger records when a request
+  finished. So tcr allows each answer up to 30 seconds and a second for every 20 output tokens, and where
+  that could put the gap on either side of the cache's lifetime the cause is not known.
+
+  Codex never reports a cache write, so its rebuilds cannot be seen.
 - **Conversations by cost**: the prompt's size at the first request, at its largest and now, what one
   more request costs at this size (reading the prompt, before new text and output), and after how many
-  requests a fresh start has paid for itself.
-- **The largest rebuilds**, with their time, session and cause.
+  requests a fresh start of 30k tokens has paid for itself. A subagent gets no such advice.
+- **The largest cache writes**, with their time, session and cause.
 - **When a fresh start is cheaper**, by prompt size, on the model of the costliest conversation. It
   assumes the new conversation starts at 30k tokens written to the 1-hour cache once. It leaves out new
   text and output, which cost the same either way, and the cost of writing a handoff note.
 
 The two lists show ten rows each. `--session ID` reports one session and lists every conversation and
-rebuild in it.
+large write in it.
 
 **Causes are known only from the day a tcr with this command serves your requests.** A Claude Code
 session and its subagents share one session number, so tcr records which conversation each request
 belongs to (`cv`, [configuration.md](configuration.md#pricing-and-usageretentiondays)). Older lines do
 not have it and cannot be split afterwards: a large write there reads "not known", and a conversation
-is listed as `?`, a run of requests of which each read exactly what an earlier one had cached. The
-report says from which day causes are known. `--json` has the same as `causesKnownFrom`, `null` when
-no request names its conversation, beside `requestsNamingConversation`.
+is listed as `?`, a run of requests of which each read what an earlier one had cached, to within 1%.
+The report says from which day causes are known, and how many requests name their conversation. When none
+does, every cause that needs it prints "not known", never a zero. `--json` has the same as
+`causesKnownFrom` and `requestsNamingConversation`, and `null` for the figures of such a cause.
 
 Example (fake data, figures rounded):
 
@@ -2663,24 +2671,26 @@ by prompt size:
   100k to 200k        16%  $4.00 requests=80
   over 200k           64%  $16.00 requests=100
 
-large cache writes by cause (10k tokens or more; the cost is what writing them again cost beyond reading them):
-  idle longer than the cache lives            12%  $3.00 count=1
-  moved to another account                    12%  $3.00 count=1
-  the model changed                            0%  $0.00 count=0
-  an earlier part of the prompt changed        0%  $0.00 count=0
-  compacted (normal)                           1%  $0.30 count=1
-  start of a conversation (normal)             2%  $0.40 count=2
-  not known                                    0%  $0.00 count=0
+large cache writes by cause (10k tokens or more; the cost is what the writes cost beyond reading as many tokens):
+  idle longer than the cache lives                 12%  $3.00 count=1
+  moved to another account                         12%  $3.00 count=1
+  the model changed                                 0%  $0.00 count=0
+  probably an earlier part of the prompt changed    0%  $0.00 count=0
+  compacted (normal)                                1%  $0.30 count=1
+  start of a conversation (normal)                  2%  $0.40 count=2
+  not known (a new conversation or a rebuild)       0%  $0.00 count=0
+  The last two rows are an upper bound, not money that could have been saved: they price the whole write,
+  and a new conversation's prompt was never cached before.
 
 conversations by cost (2 of 2):
   session 1111111111111111111 main claude-opus-5-6
     requests=240 cost=$22.00 size: first 30k, largest 430k, now 80k
-    one more request=$0.016 (cache expired: $0.64); a fresh start pays back after 24 request(s)
+    one more request=$0.016 (cache expired: $0.64); a fresh start (from 30k) pays back after 24 request(s)
   session 1111111111111111111 agent 1a2b3c4d claude-opus-5-6
     requests=60 cost=$3.00 size: first 20k, largest 110k, now 110k
-    one more request=$0.022 (cache expired: $0.88); a fresh start pays back after 15 request(s)
+    one more request=$0.022 (cache expired: $0.88)
 
-largest rebuilds (5 of 5, times in UTC):
+largest cache writes (5 of 5, times in UTC):
   2026-09-09 10:50 $3.00 tokens=400k moved to another account session 1111111111111111111 main claude-opus-5-6
   2026-09-09 09:50 $3.00 tokens=400k idle longer than the cache lives session 1111111111111111111 main claude-opus-5-6
   ...

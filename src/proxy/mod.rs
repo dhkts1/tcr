@@ -920,7 +920,7 @@ const CLAUDE_CODE_NAMES_AGENTS_SINCE: (u32, u32, u32) = (2, 1, 139);
 /// Which conversation of its session a request belongs to, for the usage ledger's `cv`: 0 for
 /// the main one, a short hash of the agent id for a subagent's. `None` when that cannot be
 /// told: the session key does not come from one client session (a team's API key, a hashed
-/// prompt), or the client is not one that names its subagents.
+/// prompt), the client is not one that names its subagents, or the id cannot be read.
 ///
 /// A Codex session id already names one conversation, so its requests are all 0. Accounting
 /// only: nothing routes on it.
@@ -938,13 +938,15 @@ fn conversation_key(
             if stable_hash("uid:", body.affinity_user_id()?) != session {
                 return None;
             }
-            let agent = headers
-                .get(CLAUDE_CODE_AGENT_HEADER)
-                .and_then(|value| value.to_str().ok())
-                .map(str::trim)
-                .filter(|id| !id.is_empty());
-            match agent {
-                Some(id) => Some((stable_hash("agent:", id) as u32).max(1)),
+            match headers.get(CLAUDE_CODE_AGENT_HEADER) {
+                // A header that cannot be read names a subagent all the same, so it is not the
+                // main conversation's.
+                Some(value) => value
+                    .to_str()
+                    .ok()
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .map(|id| (stable_hash("agent:", id) as u32).max(1)),
                 None => claude_code_version(headers)
                     .is_some_and(|version| version >= CLAUDE_CODE_NAMES_AGENTS_SINCE)
                     .then_some(MAIN),

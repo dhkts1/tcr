@@ -21,6 +21,9 @@ struct Line {
     cv: Option<u32>,
     read: u64,
     write: u64,
+    /// Written to the 5-minute cache; `write` is the 1-hour one.
+    short: u64,
+    output: u64,
 }
 
 /// A request of session 1's main conversation, on alice and Opus.
@@ -33,6 +36,8 @@ const fn main(minute: i64, read: u64, write: u64) -> Line {
         cv: Some(0),
         read,
         write,
+        short: 0,
+        output: 100,
     }
 }
 
@@ -41,13 +46,15 @@ fn json(line: &Line) -> String {
         .cv
         .map_or_else(String::new, |cv| format!(r#""cv":{cv},"#));
     format!(
-        r#"{{"t":{},"a":"{}","m":"{}","s":{},{cv}"i":2,"c5":0,"c1":{},"r":{},"o":100}}"#,
+        r#"{{"t":{},"a":"{}","m":"{}","s":{},{cv}"i":2,"c5":{},"c1":{},"r":{},"o":{}}}"#,
         NOON + line.minute * MINUTE,
         line.account,
         line.model,
         line.session,
+        line.short,
         line.write,
-        line.read
+        line.read,
+        line.output
     )
 }
 
@@ -67,11 +74,11 @@ fn report(lines: &[Line]) -> CacheReport {
 
 /// Every large write in time order.
 fn causes(report: &CacheReport) -> Vec<(Cause, u64)> {
-    let mut rebuilds: Vec<_> = report.report.rebuilds.iter().collect();
-    rebuilds.sort_by_key(|rebuild| rebuild.at_ms);
-    rebuilds
+    let mut writes: Vec<_> = report.report.large_writes.iter().collect();
+    writes.sort_by_key(|write| write.at_ms);
+    writes
         .into_iter()
-        .map(|rebuild| (rebuild.cause, rebuild.tokens))
+        .map(|write| (write.cause, write.tokens))
         .collect()
 }
 
@@ -328,8 +335,9 @@ fn days_before_the_period_are_context_and_not_counted() {
 fn a_rebuild_is_priced_at_the_write_rate_less_the_read_rate() {
     let report = report(&[main(0, 0, 1_000_000), main(90, 0, 1_000_000)]);
     let idle = &report.report.causes[Cause::Idle as usize];
-    assert_eq!((idle.cause, idle.count), (Cause::Idle, 1));
-    assert!((idle.cost_usd - 7.80).abs() < 1e-9, "{}", idle.cost_usd);
+    assert_eq!((idle.cause, idle.count), (Cause::Idle, Some(1)));
+    let cost = idle.cost_usd.expect("a named rebuild has a cost");
+    assert!((cost - 7.80).abs() < 1e-9, "{cost}");
 }
 
 /// The count is the first at which the fresh conversation is the cheaper one, checked by
@@ -375,7 +383,7 @@ fn one_session_lists_all_of_its_own_and_nothing_else() {
     let one = build(Some(1));
     assert_eq!(one.report.requests, 15);
     assert_eq!(one.report.conversations.len(), 15);
-    assert_eq!(one.report.rebuilds.len(), 15);
+    assert_eq!(one.report.large_writes.len(), 15);
     let all = build(None);
     assert_eq!(all.report.requests, 16);
     assert_eq!(all.report.conversations.len(), TOP);
@@ -397,4 +405,226 @@ fn unpriced_requests_are_not_shown_as_free() {
     assert_eq!(report.report.unpriced_requests, 1);
     let text = render_text(&report);
     assert!(text.contains("requests=1 cost=n/a (no price)"), "{text}");
+}
+
+/// A cause nothing could have shown is "not known", in the text and in the JSON. A zero there
+/// would read as a measurement. A Codex line names its conversation and can show no rebuild,
+/// so it does not count as one that could.
+#[test]
+fn a_cause_nothing_could_show_is_not_a_zero() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let old = Line {
+        cv: None,
+        ..main(0, 0, 100_000)
+    };
+    let codex = format!(
+        r#"{{"t":{NOON},"a":"{BOB}","p":"codex","m":"gpt-5.1-codex","s":3,"cv":0,"i":9,"c5":0,"c1":0,"r":7,"o":5}}"#
+    );
+    write_day(dir.path(), "2026-09-10", &[json(&old), codex]);
+    let report = build_report(dir.path(), 1, NOON, &PricingTable::default(), None);
+    let value = serde_json::to_value(&report).expect("json");
+    let counts: Vec<Option<u64>> = value["causes"]
+        .as_array()
+        .expect("the causes")
+        .iter()
+        .map(|row| row["count"].as_u64())
+        .collect();
+    assert_eq!(counts, [None, None, None, None, None, Some(1), Some(0)]);
+    assert!(value["causes"][0]["costUsd"].is_null());
+    assert_eq!(
+        report.causes_known_from, None,
+        "a Codex line shows no cause"
+    );
+    let text = render_text(&report);
+    let idle = text
+        .lines()
+        .find(|line| line.contains("idle longer"))
+        .expect("the idle row");
+    assert!(idle.ends_with("  not known"), "{idle}");
+    assert!(text.contains("1 of the 2 requests are Codex's"), "{text}");
+}
+
+/// Once some requests name their conversation, the table says how many it looked at, and the
+/// row for the rest does not pass for waste.
+#[test]
+fn a_partly_named_period_says_how_many_requests_the_causes_cover() {
+    let report = report(&[
+        main(0, 0, 100_000),
+        Line {
+            session: 2,
+            cv: None,
+            ..main(1, 0, 100_000)
+        },
+    ]);
+    assert_eq!(report.report.causes[Cause::Idle as usize].count, Some(0));
+    let text = render_text(&report);
+    assert!(text.contains("1 of the 2 requests here do"), "{text}");
+    assert!(text.contains("look only at those 1"), "{text}");
+    assert!(
+        text.contains("not known (a new conversation or a rebuild)"),
+        "{text}"
+    );
+    assert!(text.contains("an upper bound, not money"), "{text}");
+}
+
+/// A small request on another model finishing first after a move or an idle spell must not
+/// become the conversation, or the real rebuild behind it reads as a normal start.
+#[test]
+fn a_side_request_does_not_hide_the_rebuild_after_it() {
+    let sonnet = |line: Line| Line {
+        model: SONNET,
+        ..line
+    };
+    let on_bob = |line: Line| Line {
+        account: BOB,
+        ..line
+    };
+    let moved = report(&[
+        main(0, 0, 200_000),
+        on_bob(sonnet(main(1, 0, 5_000))),
+        on_bob(main(2, 0, 202_000)),
+    ]);
+    assert_eq!(
+        causes(&moved)[1..],
+        [(Cause::AccountChanged, 200_000)],
+        "a move, with a 5k side request first"
+    );
+    let idle = report(&[
+        main(0, 0, 200_000),
+        sonnet(main(1, 0, 15_000)),
+        main(90, 0, 201_000),
+    ]);
+    assert_eq!(
+        causes(&idle)[1..],
+        [(Cause::NotKnown, 15_000), (Cause::Idle, 200_000)],
+        "an idle spell, with a 15k side request before it"
+    );
+}
+
+/// The small request is the conversation after all once a later one continues it.
+#[test]
+fn a_smaller_prompt_on_another_model_takes_over_when_it_is_continued() {
+    let sonnet = |minute, read, write| Line {
+        model: SONNET,
+        ..main(minute, read, write)
+    };
+    let report = report(&[
+        main(0, 0, 200_000),
+        sonnet(1, 0, 40_000),
+        sonnet(2, 40_000, 2_000),
+        sonnet(90, 0, 43_000),
+    ]);
+    assert_eq!(causes(&report)[2], (Cause::Idle, 42_000));
+    assert_eq!(report.report.conversations[0].now_tokens, 43_002);
+}
+
+/// A cache lives from the start of the request that used it, and a line says when a request
+/// finished. A long answer on either side can put the 5 minutes on either side of the gap.
+#[test]
+fn a_gap_too_close_to_the_lifetime_is_not_known() {
+    let short = |minute, write, output| Line {
+        short: write,
+        output,
+        ..main(minute, 0, 0)
+    };
+    let cause = |first: Line, second: Line| causes(&report(&[first, second]))[1].0;
+    assert_eq!(
+        cause(short(0, 100_000, 100), short(2, 101_000, 100)),
+        Cause::PromptChanged,
+        "two minutes, short answers: the cache was there"
+    );
+    assert_eq!(
+        cause(short(0, 100_000, 100), short(6, 101_000, 100)),
+        Cause::Idle,
+        "six minutes, short answers: it was gone"
+    );
+    assert_eq!(
+        cause(short(0, 100_000, 4_000), short(3, 101_000, 100)),
+        Cause::NotKnown,
+        "the first ran for minutes, so its cache may have died within a three-minute gap"
+    );
+    assert_eq!(
+        cause(short(0, 100_000, 100), short(6, 101_000, 3_000)),
+        Cause::NotKnown,
+        "the second ran for minutes, so it may have started in time"
+    );
+}
+
+/// One 5-minute write in a 1-hour conversation, as a web search makes, does not make its cache
+/// a 5-minute one.
+#[test]
+fn a_conversation_with_both_lifetimes_is_idle_only_after_the_longer() {
+    let cause = |minute| {
+        let search = Line {
+            short: 2_000,
+            ..main(1, 100_000, 0)
+        };
+        causes(&report(&[
+            main(0, 0, 100_000),
+            search,
+            main(minute, 0, 103_000),
+        ]))[1]
+            .0
+    };
+    assert_eq!(cause(3), Cause::PromptChanged);
+    assert_eq!(cause(21), Cause::NotKnown);
+    assert_eq!(cause(90), Cause::Idle);
+}
+
+/// Reading only an early part of what was cached is judged by the gap too: the shared start of
+/// a prompt can outlive the rest of it.
+#[test]
+fn a_partly_read_cache_is_idle_when_the_gap_is_longer_than_it_lives() {
+    let back_to_start = |minute| {
+        causes(&report(&[
+            main(0, 0, 50_000),
+            main(1, 50_000, 50_000),
+            main(minute, 50_000, 51_000),
+        ]))[1]
+    };
+    assert_eq!(back_to_start(3), (Cause::PromptChanged, 50_000));
+    assert_eq!(back_to_start(100), (Cause::Idle, 50_000));
+}
+
+/// A conversation that only read its cache in the period is priced at the lifetime its earlier
+/// lines gave. Its line names the assumed fresh size, and a subagent's gives no such advice.
+#[test]
+fn advice_uses_the_known_lifetime_and_is_not_given_for_a_subagent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let agent = |line: Line| Line {
+        cv: Some(7),
+        ..line
+    };
+    let before = [
+        json(&main(-725, 0, 200_000)),
+        json(&agent(main(-724, 0, 200_000))),
+    ];
+    write_day(dir.path(), "2026-09-09", &before);
+    let day = [
+        json(&main(-700, 200_000, 0)),
+        json(&agent(main(-699, 200_000, 0))),
+    ];
+    write_day(dir.path(), "2026-09-10", &day);
+    let report = build_report(dir.path(), 1, NOON, &PricingTable::default(), None);
+    let find = |number| {
+        report
+            .report
+            .conversations
+            .iter()
+            .find(|talk| talk.conversation == Some(number))
+            .expect("a conversation")
+    };
+    let cold = find(0)
+        .next_request_cold_usd
+        .expect("the lifetime is known");
+    assert!((cold - 1.60).abs() < 0.001, "the 1-hour rate, not {cold}");
+    assert_eq!(find(0).fresh_start_pays_after, Some(7));
+    assert_eq!(find(7).fresh_start_pays_after, None);
+    let text = render_text(&report);
+    assert_eq!(
+        text.matches("a fresh start (from 30k) pays back after 7")
+            .count(),
+        1,
+        "{text}"
+    );
 }

@@ -13,7 +13,8 @@
 //! - **The conversation number**, when the row carries one ([`Row::conversation`]).
 //! - **The exact cached length.** A request leaves `read + written` tokens in the cache, and the
 //!   next request of the same conversation reads exactly that many. A row whose `read` equals
-//!   what an earlier row of its session, model and account left behind continues that row.
+//!   what an earlier row of its session, model and account left behind continues that row. A
+//!   single candidate within 1% is taken too: the client's last breakpoint moved.
 //!
 //! A row without a conversation number that continues nothing either opened a new conversation
 //! or rebuilt an old one. The counts cannot say which, so its cause is [`Cause::NotKnown`].
@@ -34,6 +35,13 @@ const BAND_EDGES: [u64; 2] = [100_000, 200_000];
 
 const FIVE_MINUTES_MS: i64 = 5 * 60 * 1000;
 const ONE_HOUR_MS: i64 = 60 * 60 * 1000;
+
+/// The longest a request with this much output is taken to have run. A cache lives from the
+/// start of the request that last used it and a row only says when a request finished, so
+/// this bounds how far the two gaps can differ. 99.1% of 113,000 measured answers fit it.
+const fn longest_run_ms(output: u64) -> i64 {
+    30_000 + output as i64 * 50
+}
 
 /// One model's price, in USD per million tokens.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -65,6 +73,8 @@ pub struct Row<'a> {
     pub output: u64,
     /// `None` when no price covers the model.
     pub rates: Option<Rates>,
+    /// Whether the source reports cache writes. A rebuild cannot be seen where it does not.
+    pub shows_writes: bool,
     /// Whether the row is inside the reported period. A row before it only says what its
     /// conversation had already cached.
     pub counted: bool,
@@ -202,6 +212,8 @@ pub enum Cause {
     Idle,
     AccountChanged,
     ModelChanged,
+    /// Reached by elimination: same account and model, in time, and still not read. A cache
+    /// evicted early looks the same.
     PromptChanged,
     /// The prompt shrank to less than half and the longer one was never used again.
     Compacted,
@@ -226,23 +238,31 @@ impl Cause {
             Self::Idle => "idle longer than the cache lives",
             Self::AccountChanged => "moved to another account",
             Self::ModelChanged => "the model changed",
-            Self::PromptChanged => "an earlier part of the prompt changed",
+            Self::PromptChanged => "probably an earlier part of the prompt changed",
             Self::Compacted => "compacted (normal)",
             Self::Start => "start of a conversation (normal)",
-            Self::NotKnown => "not known",
+            Self::NotKnown => "not known (a new conversation or a rebuild)",
         }
+    }
+
+    /// Whether only a row that names its conversation can be given this cause.
+    const fn needs_conversation(self) -> bool {
+        !matches!(self, Self::Start | Self::NotKnown)
     }
 }
 
-/// Every large write with one cause.
+/// Every large write with one cause. The figures are `None` when no row could have shown the
+/// cause, which is not the same as none having it.
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CauseRow {
     pub cause: Cause,
-    pub count: u64,
-    pub tokens: u64,
-    /// What writing those tokens cost beyond reading them.
-    pub cost_usd: f64,
+    pub count: Option<u64>,
+    pub tokens: Option<u64>,
+    /// What writing those tokens cost beyond reading them. For [`Cause::Start`] and
+    /// [`Cause::NotKnown`] an upper bound of what was lost: those tokens may never have been
+    /// cached before.
+    pub cost_usd: Option<f64>,
     #[serde(skip_serializing_if = "is_zero")]
     pub unpriced: u64,
 }
@@ -253,7 +273,7 @@ const fn is_zero(n: &u64) -> bool {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Rebuild {
+pub struct LargeWrite {
     pub at_ms: i64,
     pub session: Option<u64>,
     pub conversation: Option<u32>,
@@ -268,7 +288,7 @@ pub struct Rebuild {
 pub struct Conversation {
     pub session: u64,
     /// 0 is the session's main conversation. Absent when the rows do not say, and then this
-    /// is a run of requests that provably continue one another, perhaps not all of them.
+    /// is a run of requests that appear to continue one another, perhaps not all of them.
     pub conversation: Option<u32>,
     pub model: String,
     pub requests: u64,
@@ -282,9 +302,11 @@ pub struct Conversation {
     pub last_at_ms: i64,
     /// Reading the whole prompt from the cache once more, before any new text or output.
     pub next_request_usd: Option<f64>,
-    /// The same request once the cache has expired.
+    /// The same request once the cache has expired. `None` too when no row said how long that
+    /// cache lives.
     pub next_request_cold_usd: Option<f64>,
     /// In how many requests a fresh start has paid for itself ([`payback_requests`]).
+    /// Always `None` for a subagent, which nobody can start afresh.
     pub fresh_start_pays_after: Option<u64>,
 }
 
@@ -297,12 +319,14 @@ pub struct Report {
     pub spend: Spend,
     pub by_prompt_size: Vec<BandRow>,
     pub causes: Vec<CauseRow>,
-    /// Requests whose row names its conversation.
+    /// Requests from a source that reports cache writes.
+    pub requests_showing_writes: u64,
+    /// Those of them whose row names its conversation.
     pub requests_naming_conversation: u64,
     /// Highest cost first.
     pub conversations: Vec<Conversation>,
     /// Highest price first.
-    pub rebuilds: Vec<Rebuild>,
+    pub large_writes: Vec<LargeWrite>,
 }
 
 /// After how many requests a fresh conversation of [`FRESH_START_TOKENS`] has cost less than
@@ -327,18 +351,85 @@ pub fn payback_requests(size: u64, rates: &Rates, one_hour: bool) -> Option<u64>
 /// conversation when the row names it.
 type CacheKey<'a> = (u64, Option<u32>, usize, &'a str);
 
-/// Requests that provably read one another's cache.
+/// Which cache lifetimes a chain's rows wrote.
+#[derive(Clone, Copy, Default)]
+struct Lives {
+    short: bool,
+    long: bool,
+}
+
+impl Lives {
+    const fn and(self, row: &Row<'_>) -> Self {
+        Self {
+            short: self.short || row.write_5m > 0,
+            long: self.long || row.write_1h > 0,
+        }
+    }
+
+    /// The shortest and the longest the cache may live after a use. They differ when both
+    /// lifetimes were written, or none was seen.
+    const fn bounds(self) -> (i64, i64) {
+        match (self.short, self.long) {
+            (true, false) => (FIVE_MINUTES_MS, FIVE_MINUTES_MS),
+            (false, true) => (ONE_HOUR_MS, ONE_HOUR_MS),
+            _ => (FIVE_MINUTES_MS, ONE_HOUR_MS),
+        }
+    }
+
+    /// Whether a conversation's cache is written for an hour, `None` when no row said.
+    const fn one_hour(self) -> Option<bool> {
+        match (self.short, self.long) {
+            (_, true) => Some(true),
+            (true, false) => Some(false),
+            (false, false) => None,
+        }
+    }
+}
+
+/// Whether a cache was still there when a later request started.
+#[derive(Clone, Copy)]
+enum Age {
+    Alive,
+    Expired,
+    /// The gap is too close to the lifetime, or the lifetime is not known.
+    NotKnown,
+}
+
+/// Whether what `last` left in the cache was still alive when `row` started.
+fn age(row: &Row<'_>, last: &Row<'_>, lives: Lives) -> Age {
+    let gap = row.at_ms - last.at_ms;
+    let (shortest, longest) = lives.bounds();
+    if gap - longest_run_ms(row.output) > longest {
+        Age::Expired
+    } else if gap + longest_run_ms(last.output) <= shortest {
+        Age::Alive
+    } else {
+        Age::NotKnown
+    }
+}
+
+/// Whether a row becomes the state its conversation's next row is compared with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Carry {
+    Yes,
+    /// It is a side request.
+    No,
+    /// It is much smaller than the conversation was, so it is one only once a later row
+    /// continues it.
+    IfContinued,
+}
+
+/// Requests that read one another's cache.
 struct Chain {
     /// Which conversation its cost is filed under.
     talk: usize,
     /// What its newest row left in the cache.
     end: u64,
-    prompt: u64,
-    at_ms: i64,
-    /// How long its cache lives after a use. `None` until a row of it writes.
-    lives_ms: Option<i64>,
-    account: usize,
-    model_row: usize,
+    lives: Lives,
+    /// Its newest row.
+    row: usize,
+    /// The larger chain it takes over from once a later row continues it.
+    replaces: Option<usize>,
 }
 
 struct Talk {
@@ -351,7 +442,8 @@ struct Talk {
     largest: u64,
     /// The newest row that carried the conversation itself, not a side request.
     now: Option<usize>,
-    one_hour: bool,
+    /// Whether its cache is written for an hour. `None` until a row says.
+    one_hour: Option<bool>,
 }
 
 /// How each row sits among the ones before it.
@@ -431,47 +523,46 @@ struct Verdict {
 }
 
 /// The cause of a row that continues no earlier cache of its conversation, whose newest state
-/// is `before`. `lives_on` says a later row still read `before`'s cache. Also says whether the
-/// row carries the conversation on; a side request does not.
-fn judge(row: &Row<'_>, model_before: &str, before: &Chain, lives_on: bool) -> (Verdict, bool) {
+/// is `before`, left by `last`. `lives_on` says a later row still read `before`'s cache.
+fn judge(row: &Row<'_>, last: &Row<'_>, before: &Chain, lives_on: bool) -> (Verdict, Carry) {
     let all = |cause| Verdict {
         cause,
         tokens: row.written(),
     };
-    if before.prompt < MIN_REBUILD_TOKENS {
+    if last.prompt() < MIN_REBUILD_TOKENS {
         // What came before was too small to be the conversation itself.
-        return (all(Cause::Start), true);
+        return (all(Cause::Start), Carry::Yes);
     }
-    let same_model = model_before == row.model;
-    if row.prompt() * 2 < before.prompt {
+    let same_model = last.model == row.model;
+    if row.prompt() * 2 < last.prompt() {
         return if lives_on {
-            (all(Cause::Start), false)
-        } else if same_model {
-            (all(Cause::Compacted), true)
+            (all(Cause::Start), Carry::No)
+        } else if !same_model {
+            // A side request, or a compaction that also changed the model.
+            (all(Cause::NotKnown), Carry::IfContinued)
+        } else if row.prompt() < MIN_REBUILD_TOKENS {
+            (all(Cause::Compacted), Carry::IfContinued)
         } else {
-            (all(Cause::NotKnown), true)
+            (all(Cause::Compacted), Carry::Yes)
         };
     }
-    let gap = row.at_ms - before.at_ms;
-    let expired = !lives_on && gap > before.lives_ms.unwrap_or(ONE_HOUR_MS);
-    let cause = if expired {
-        Cause::Idle
-    } else if before.account != row.account {
-        Cause::AccountChanged
-    } else if lives_on {
+    let age = if lives_on {
+        Age::Alive
+    } else {
+        age(row, last, before.lives)
+    };
+    let cause = match age {
+        Age::Expired => Cause::Idle,
+        Age::NotKnown => Cause::NotKnown,
+        Age::Alive if last.account != row.account => Cause::AccountChanged,
         // The cache it did not read was still good, so nothing was rebuilt for the
         // conversation; a large side request and a model tried once look the same here.
-        Cause::NotKnown
-    } else if before.lives_ms.is_none() && gap > FIVE_MINUTES_MS {
-        // Whether that cache was still alive depends on a lifetime no row gave.
-        Cause::NotKnown
-    } else if !same_model {
-        Cause::ModelChanged
-    } else {
-        Cause::PromptChanged
+        Age::Alive if lives_on => Cause::NotKnown,
+        Age::Alive if !same_model => Cause::ModelChanged,
+        Age::Alive => Cause::PromptChanged,
     };
     let tokens = before.end.min(row.cached()).saturating_sub(row.read);
-    (Verdict { cause, tokens }, true)
+    (Verdict { cause, tokens }, Carry::Yes)
 }
 
 /// Work out the report. `rows` may come in any order.
@@ -483,10 +574,11 @@ pub fn analyze(rows: &mut [Row<'_>]) -> Report {
     let mut spend = Parts::default();
     let mut requests = 0;
     let mut unpriced_requests = 0;
+    let mut showing = 0;
     let mut naming = 0;
     let mut bands = [(0u64, 0u64); 3];
     let mut causes = [(0u64, 0u64, 0u64, 0u64); Cause::ALL.len()];
-    let mut rebuilds: Vec<(u64, Rebuild)> = Vec::new();
+    let mut large_writes: Vec<(u64, LargeWrite)> = Vec::new();
 
     let mut talks: Vec<Talk> = Vec::new();
     let mut chains: Vec<Option<Chain>> = std::iter::repeat_with(|| None)
@@ -501,7 +593,8 @@ pub fn analyze(rows: &mut [Row<'_>]) -> Report {
         if row.counted {
             requests += 1;
             unpriced_requests += u64::from(cost.is_none());
-            naming += u64::from(row.conversation.is_some());
+            showing += u64::from(row.shows_writes);
+            naming += u64::from(row.shows_writes && row.conversation.is_some());
             let band = &mut bands[SizeBand::of(row.prompt()) as usize];
             band.0 += 1;
             if let Some(cost) = &cost {
@@ -517,57 +610,62 @@ pub fn analyze(rows: &mut [Row<'_>]) -> Report {
             .session
             .and_then(|session| sessions.get(&session).copied());
 
-        let (chain, mut verdict, carries_on) = match links[index] {
+        let (chain, mut verdict, carry) = match links[index] {
             Link::None => {
                 let verdict = (row.session.is_none()).then(|| Verdict {
                     cause: Cause::NotKnown,
                     tokens: row.written(),
                 });
-                (None, verdict, false)
+                (None, verdict, Carry::No)
             }
             Link::Continues(chain) => {
-                let lost = chains[chain].as_ref().map_or(0, |before| {
-                    if row.prompt() * 2 < before.prompt {
+                let before = chains[chain].as_ref();
+                let verdict = before.map(|before| {
+                    let last = &rows[before.row];
+                    // It went back to an earlier point and wrote on from there. A named
+                    // conversation did that itself; unnamed rows may be two of them.
+                    let cause = match age(row, last, before.lives) {
+                        _ if row.conversation.is_none() => Cause::NotKnown,
+                        Age::Alive => Cause::PromptChanged,
+                        Age::Expired => Cause::Idle,
+                        Age::NotKnown => Cause::NotKnown,
+                    };
+                    let tokens = if row.prompt() * 2 < last.prompt() {
                         0
                     } else {
                         before.end.min(row.cached()).saturating_sub(row.read)
-                    }
+                    };
+                    Verdict { cause, tokens }
                 });
-                // It went back to an earlier point and wrote on from there. A named
-                // conversation did that itself; unnamed rows may be two of them.
-                let cause = if row.conversation.is_some() {
-                    Cause::PromptChanged
-                } else {
-                    Cause::NotKnown
-                };
+                let replaces = before.and_then(|before| before.replaces);
                 let carries_on = main.is_none_or(|main| {
-                    main == chain
-                        || chains[main]
-                            .as_ref()
-                            .is_none_or(|before| row.prompt() * 2 >= before.prompt)
+                    let size = chains[main]
+                        .as_ref()
+                        .map_or(0, |main| rows[main.row].prompt());
+                    let took_over = replaces == Some(main)
+                        && last_row[main] < index
+                        && row.prompt() >= MIN_REBUILD_TOKENS;
+                    main == chain || row.prompt() * 2 >= size || took_over
                 });
-                let verdict = Verdict {
-                    cause,
-                    tokens: lost,
-                };
-                (Some(chain), Some(verdict), carries_on)
+                let carry = if carries_on { Carry::Yes } else { Carry::No };
+                (Some(chain), verdict, carry)
             }
             Link::Opens(chain) => {
                 let before = main.and_then(|main| {
                     let before = chains[main].as_ref()?;
                     Some((before, last_row[main] > index))
                 });
-                let (verdict, carries_on) = if let Some((before, lives_on)) = before {
-                    judge(row, rows[before.model_row].model, before, lives_on)
+                let (verdict, carry) = if let Some((before, lives_on)) = before {
+                    judge(row, &rows[before.row], before, lives_on)
                 } else {
                     let cause = match (seen, row.conversation) {
                         (None, _) | (Some(false), Some(_)) => Cause::Start,
                         _ => Cause::NotKnown,
                     };
                     let tokens = row.written();
-                    (Verdict { cause, tokens }, true)
+                    (Verdict { cause, tokens }, Carry::Yes)
                 };
-                (Some(chain), Some(verdict), carries_on)
+                (Some(chain), Some(verdict), carry)
             }
         };
         if let Some(session) = row.session {
@@ -582,9 +680,9 @@ pub fn analyze(rows: &mut [Row<'_>]) -> Report {
             total.1 += tokens;
             total.2 += price.unwrap_or(0);
             total.3 += u64::from(price.is_none());
-            rebuilds.push((
+            large_writes.push((
                 price.unwrap_or(0),
-                Rebuild {
+                LargeWrite {
                     at_ms: row.at_ms,
                     session: row.session,
                     conversation: row.conversation,
@@ -618,33 +716,36 @@ pub fn analyze(rows: &mut [Row<'_>]) -> Report {
                     first: 0,
                     largest: 0,
                     now: None,
-                    one_hour: false,
+                    one_hour: None,
                 });
                 talks.len() - 1
             }
         };
+        let entry = &mut talks[talk];
         if let Some(chain) = chain {
-            let lives_ms = if row.write_5m > 0 {
-                Some(FIVE_MINUTES_MS)
-            } else if row.write_1h > 0 {
-                Some(ONE_HOUR_MS)
+            let before = chains[chain].as_ref();
+            let lives = before.map_or_else(Lives::default, |before| before.lives);
+            let lives = lives.and(row);
+            let replaces = if carry == Carry::IfContinued {
+                main
             } else {
-                chains[chain].as_ref().and_then(|before| before.lives_ms)
+                before.and_then(|before| before.replaces)
             };
             chains[chain] = Some(Chain {
                 talk,
                 end: row.cached(),
-                prompt: row.prompt(),
-                at_ms: row.at_ms,
-                lives_ms,
-                account: row.account,
-                model_row: index,
+                lives,
+                row: index,
+                replaces,
             });
-            if carries_on && let Some(key) = named {
-                current.insert(key, chain);
+            if carry == Carry::Yes {
+                // Also from a row before the period: the cache lives as long either way.
+                entry.one_hour = lives.one_hour().or(entry.one_hour);
+                if let Some(key) = named {
+                    current.insert(key, chain);
+                }
             }
         }
-        let entry = &mut talks[talk];
         entry.conversation = entry.conversation.or(row.conversation);
         if row.counted {
             entry.requests += 1;
@@ -652,20 +753,17 @@ pub fn analyze(rows: &mut [Row<'_>]) -> Report {
                 Some(cost) => entry.cost += cost.total(),
                 None => entry.unpriced += 1,
             }
-            if carries_on && chain.is_some() {
+            if carry == Carry::Yes && chain.is_some() {
                 if entry.now.is_none() {
                     entry.first = row.prompt();
                 }
                 entry.largest = entry.largest.max(row.prompt());
                 entry.now = Some(index);
-                if row.written() > 0 {
-                    entry.one_hour = row.write_5m == 0;
-                }
             }
         }
     }
 
-    rebuilds.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.at_ms.cmp(&b.1.at_ms)));
+    large_writes.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.at_ms.cmp(&b.1.at_ms)));
     talks.sort_by(|a, b| b.cost.cmp(&a.cost).then(a.session.cmp(&b.session)));
     Report {
         requests,
@@ -686,21 +784,23 @@ pub fn analyze(rows: &mut [Row<'_>]) -> Report {
             .into_iter()
             .map(|cause| {
                 let (count, tokens, cost, unpriced) = causes[cause as usize];
+                let known = showing > 0 && (naming > 0 || !cause.needs_conversation());
                 CauseRow {
                     cause,
-                    count,
-                    tokens,
-                    cost_usd: usd(cost),
+                    count: known.then_some(count),
+                    tokens: known.then_some(tokens),
+                    cost_usd: known.then(|| usd(cost)),
                     unpriced,
                 }
             })
             .collect(),
+        requests_showing_writes: showing,
         requests_naming_conversation: naming,
         conversations: talks
             .iter()
             .filter_map(|talk| conversation(talk, rows))
             .collect(),
-        rebuilds: rebuilds.into_iter().map(|(_, rebuild)| rebuild).collect(),
+        large_writes: large_writes.into_iter().map(|(_, write)| write).collect(),
     }
 }
 
@@ -709,6 +809,8 @@ fn conversation(talk: &Talk, rows: &[Row<'_>]) -> Option<Conversation> {
     let last = &rows[talk.now?];
     let size = last.prompt();
     let at = |rate: f64| usd(nanos(size, rate));
+    let known = last.rates.zip(talk.one_hour);
+    let agent = talk.conversation.is_some_and(|number| number != 0);
     Some(Conversation {
         session: talk.session,
         conversation: talk.conversation,
@@ -721,15 +823,15 @@ fn conversation(talk: &Talk, rows: &[Row<'_>]) -> Option<Conversation> {
         now_tokens: size,
         last_at_ms: last.at_ms,
         next_request_usd: last.rates.map(|rates| at(rates.read)),
-        next_request_cold_usd: last.rates.map(|rates| {
-            at(if talk.one_hour {
+        next_request_cold_usd: known.map(|(rates, one_hour)| {
+            at(if one_hour {
                 rates.write_1h
             } else {
                 rates.write_5m
             })
         }),
-        fresh_start_pays_after: last
-            .rates
-            .and_then(|rates| payback_requests(size, &rates, talk.one_hour)),
+        fresh_start_pays_after: known
+            .filter(|_| !agent)
+            .and_then(|(rates, one_hour)| payback_requests(size, &rates, one_hour)),
     })
 }
