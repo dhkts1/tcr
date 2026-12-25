@@ -508,6 +508,10 @@ fn a_usage_row_round_trips_through_the_payload() {
         last_hour: totals,
         today_by_model: std::iter::once(("claude-opus-5".to_string(), totals)).collect(),
         seven_day_window: None,
+        spend_limit: Some(tcr_status_wire::SpendLimitRow {
+            limit_usd: 0.05,
+            state: tcr_status_wire::SpendLimitState::Near,
+        }),
     });
     let wire = serde_json::to_string(&StatusPayload::from_snapshot(
         &snapshot,
@@ -852,6 +856,7 @@ fn account_status_carries_every_codex_field_through_the_snapshot() {
             since: 1_766_966_400_000,
             totals,
         }),
+        spend_limit: None,
     };
     let mut snapshot = snapshot_with_counters();
     snapshot.accounts[0].provider = crate::base::provider::Provider::Codex;
@@ -1060,6 +1065,7 @@ fn an_anthropic_account_status_serializes_with_no_new_key() {
         last_hour: totals,
         today_by_model: std::iter::once(("claude-opus-5".to_string(), totals)).collect(),
         seven_day_window: None,
+        spend_limit: None,
     });
     assert_eq!(
         snapshot.accounts[0].provider,

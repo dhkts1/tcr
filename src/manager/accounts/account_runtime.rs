@@ -177,6 +177,8 @@ pub struct AccountRuntime {
     pub rate_limited_until_ms: Option<i64>,
     /// What armed `rate_limited_until_ms`; read only to name the gate.
     pub hold_cause: HoldCause,
+    /// Today's spend against this account's daily limit; `None` without a limit.
+    pub(crate) spend: Option<crate::manager::spend::SpendMark>,
     /// Why a Codex row's login is known dead: the OAuth code its last refresh was rejected with
     /// (`refresh_token_reused`, `invalid_grant`, …), else `http_<status>`. Set by a rejected
     /// refresh (`manager/freshness/refresh.rs`), cleared by a successful refresh or a re-login of
@@ -370,6 +372,7 @@ impl AccountRuntime {
             last_served_ms: 0,
             rate_limited_until_ms: None,
             hold_cause: HoldCause::RateLimit,
+            spend: None,
             login_error: None,
             codex_home: account.codex_home.clone(),
             pending_codex_writeback: PendingCodexWriteback::from_config(account),

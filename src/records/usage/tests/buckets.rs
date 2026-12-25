@@ -313,3 +313,53 @@ fn usage_stress_pass() {
         }
     }
 }
+
+/// The next local midnight is the first instant of the next local day, to the millisecond.
+#[test]
+fn next_local_midnight_is_where_the_local_day_turns() {
+    for hours in 0..48 {
+        let now = 1_767_225_600_000 + hours * 3_600_000 + 1_234;
+        let midnight = next_local_midnight_ms(now);
+        assert!(midnight > now);
+        assert_eq!(local_day(midnight - 1), local_day(now), "{hours}");
+        assert_ne!(local_day(midnight), local_day(now), "{hours}");
+    }
+}
+
+/// A session's spend adds up over every account that served it, counts priced requests only,
+/// and starts again the next day.
+#[test]
+fn a_sessions_spend_is_counted_across_accounts_for_one_day() {
+    let tracker = tracker();
+    let now = 1_767_268_800_000;
+    let turn = |ts_ms, model, session| UsageRecord {
+        session: Some(session),
+        ..record(ts_ms, model, 1_000_000)
+    };
+    let add = |idx, record: &UsageRecord| tracker.record(idx, record, "acct", None, None);
+
+    add(0, &turn(now, "claude-sonnet-5", 1));
+    let second = add(1, &turn(now, "claude-sonnet-5", 1));
+    assert_eq!(
+        second,
+        Some(SessionSpend {
+            before_nanos: 2_000_000_000,
+            after_nanos: 4_000_000_000,
+        })
+    );
+    add(0, &turn(now, "an-unpriced-model", 1));
+    add(0, &turn(now, "claude-sonnet-5", 2));
+    assert_eq!(tracker.session_cost_nanos(1, now), 4_000_000_000);
+    assert_eq!(tracker.session_cost_nanos(2, now), 2_000_000_000);
+
+    let tomorrow = next_local_midnight_ms(now);
+    assert_eq!(tracker.session_cost_nanos(1, tomorrow), 0);
+    add(0, &turn(tomorrow, "claude-sonnet-5", 1));
+    assert_eq!(tracker.session_cost_nanos(1, tomorrow), 2_000_000_000);
+    let late = add(0, &turn(now, "claude-sonnet-5", 1));
+    assert_eq!(
+        late, None,
+        "a late record of a past day is not today's spend"
+    );
+    assert_eq!(tracker.session_cost_nanos(1, tomorrow), 2_000_000_000);
+}

@@ -637,7 +637,7 @@ fn gate_and_hard_ok_agree_on_every_variant() {
     let now_ms = odt_to_ms(now);
     let reset = now + Duration::seconds(5_000);
 
-    const ALL: [GateReason; 12] = [
+    const ALL: [GateReason; 13] = [
         GateReason::Ok,
         GateReason::Hold,
         GateReason::Refused,
@@ -650,6 +650,7 @@ fn gate_and_hard_ok_agree_on_every_variant() {
         GateReason::Rejected,
         GateReason::Reserved,
         GateReason::Parked,
+        GateReason::SpendLimit,
     ];
 
     for reason in ALL {
@@ -765,6 +766,20 @@ fn gate_and_hard_ok_agree_on_every_variant() {
                 a.quota.standard_reset = Some(reset);
                 vec![GateCase::plain("standard limit spent", a, true)]
             }
+            // Splits on the owner's choice: a pinned conversation leaves the account only
+            // when the limit is hard.
+            GateReason::SpendLimit => {
+                let limit = crate::base::config::DailyUsd::try_from(1.0).expect("a valid limit");
+                let marked = |hard| {
+                    let mut a = gate_runtime();
+                    a.mark_spend(limit, hard, 2_000_000_000, now_ms + 60_000, now_ms);
+                    a
+                };
+                vec![
+                    GateCase::plain("soft daily limit reached", marked(false), true),
+                    GateCase::plain("hard daily limit reached", marked(true), false),
+                ]
+            }
         };
 
         for case in cases {
@@ -775,8 +790,12 @@ fn gate_and_hard_ok_agree_on_every_variant() {
                 reserved,
                 parked,
             } = case;
-            let (gate, _) = Manager::account_gate(
-                &runtime, 0.90, None, now, now_ms, is_fable, None, &reserved, &parked,
+            let (gate, _) = Manager::with_spend_gate(
+                &runtime,
+                now_ms,
+                Manager::account_gate(
+                    &runtime, 0.90, None, now, now_ms, is_fable, None, &reserved, &parked,
+                ),
             );
             assert_eq!(gate, reason, "fixture `{label}` must exhibit {reason:?}");
 

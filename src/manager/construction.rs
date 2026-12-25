@@ -125,6 +125,7 @@ impl Manager {
 
         let usage =
             crate::records::usage::UsageTracker::new(accounts.len(), config.pricing_table());
+        let spend_limits = Arc::new(config.spend_limits.clone());
 
         let manager = Arc::new(Self {
             me: std::sync::OnceLock::new(),
@@ -161,6 +162,7 @@ impl Manager {
             global_threshold,
             fable_weekly_threshold,
             groups: RwLock::new(groups),
+            spend_limits: RwLock::new(spend_limits),
             mitm: std::sync::OnceLock::new(),
             fan: std::sync::OnceLock::new(),
             codex_refused: Mutex::new(CodexRefusals::default()),
@@ -213,6 +215,9 @@ impl Manager {
                 "ACCOUNT LOCK ACTIVE — this provider's traffic pinned to one account; rotation/affinity/migration bypassed, no failover"
             );
         }
+
+        manager.mark_spend_of_every_account(crate::now_ms());
+        manager.warn_of_dead_spend_limits();
 
         manager
     }

@@ -197,7 +197,9 @@ impl Manager {
         if Self::reserved_blocks(account, group, reserved) {
             return false;
         }
-        true
+        // An account at its daily spending limit keeps its conversations, unless the owner
+        // set `spendLimits.hard`: moving one rebuilds its prompt cache, which costs more.
+        !account.spend_held_hard(now_ms)
     }
 
     /// Whether a PARKED group holds `account` out of rotation altogether.
@@ -521,6 +523,11 @@ impl Manager {
         {
             return false;
         }
+        // At its daily spending limit. Like the threshold below, this is no reason to move an
+        // existing pin; `Self::account_hard_ok` says when it is.
+        if account.spend_held_until_ms(now_ms).is_some() {
+            return false;
+        }
         let threshold = account.switch_threshold.unwrap_or(global_threshold);
         if account.quota.is_near(threshold, now) {
             return false;
@@ -710,6 +717,26 @@ impl Manager {
             .into_iter()
             .max_by_key(|&(_, at)| gate_clear_key(at))
             .unwrap_or((GateReason::Ok, None))
+    }
+
+    /// [`Self::account_gate`]'s answer with the daily spending limit added, by the same rule:
+    /// the latest-clearing gate binds, and one with no clear-instant stands. Apart from
+    /// `account_gate` because the limit does not hold out a conversation already on the
+    /// account, so a caller asking for one (`exhaustion_hint_over`) leaves it off.
+    pub(in crate::manager) fn with_spend_gate(
+        account: &AccountRuntime,
+        now_ms: i64,
+        (reason, free_at): (GateReason, Option<OffsetDateTime>),
+    ) -> (GateReason, Option<OffsetDateTime>) {
+        let Some(until_ms) = account.spend_held_until_ms(now_ms) else {
+            return (reason, free_at);
+        };
+        let until = ms_to_odt(until_ms);
+        if reason == GateReason::Ok || gate_clear_key(free_at) < gate_clear_key(until) {
+            (GateReason::SpendLimit, until)
+        } else {
+            (reason, free_at)
+        }
     }
 }
 

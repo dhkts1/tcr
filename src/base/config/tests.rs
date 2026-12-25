@@ -325,6 +325,47 @@ fn control_identity_parses_lowercase_and_defaults_to_warn() {
     );
 }
 
+/// The documented `spendLimits` block reads as written: a named account's own limit wins over
+/// the one for every account.
+#[test]
+fn spend_limits_parse_as_documented() {
+    let config: Config = serde_json::from_str(
+        r#"{ "accounts": [], "spendLimits": {
+            "accountDailyUsd": 200,
+            "accounts": { "alice@example.com": 100.5 },
+            "sessionDailyUsd": 40,
+            "hard": true
+        } }"#,
+    )
+    .unwrap();
+    let limits = &config.spend_limits;
+    let usd = |name| limits.for_account(name).map(DailyUsd::usd);
+    assert_eq!(usd("alice@example.com"), Some(100.5));
+    assert_eq!(usd("bob@example.com"), Some(200.0));
+    assert_eq!(limits.session_daily_usd.map(DailyUsd::usd), Some(40.0));
+    assert!(limits.hard);
+}
+
+/// A limit that cannot mean what its owner wrote is an error. Read as no limit, it would leave
+/// the spend it was meant to stop unlimited.
+#[test]
+fn a_spend_limit_that_means_nothing_is_an_error() {
+    for block in [
+        r#"{ "sessionDailyUsd": 0 }"#,
+        r#"{ "accountDailyUsd": -5 }"#,
+        r#"{ "accounts": { "alice@example.com": 0 } }"#,
+        r#"{ "sessionDailyUSD": 40 }"#,
+    ] {
+        let text = format!(r#"{{ "accounts": [], "spendLimits": {block} }}"#);
+        let error = serde_json::from_str::<Config>(&text).expect_err(block);
+        assert!(
+            error.to_string().contains("above 0 dollars")
+                || error.to_string().contains("sessionDailyUSD"),
+            "{block}: {error}"
+        );
+    }
+}
+
 /// `skip_serializing_if` round trip: setting then serializing must NOT emit
 /// a `null`, only either the string or an absent key — this is what makes
 /// `save_control_account`'s clear-removes-the-key contract representable.

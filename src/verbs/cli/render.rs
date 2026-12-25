@@ -4,6 +4,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use tcr_status_wire::SpendLimitState;
 use time::OffsetDateTime;
 
 use super::{import_claude_code_login_if_empty, load_config, warn_if_no_accounts};
@@ -296,7 +297,10 @@ fn cache_hit_ratio(a: &AccountSnapshot, source: StatusSource) -> Option<f64> {
 /// and not measured yet. A reading left over for a window the plan no longer
 /// reports does not bring the window back: what the plan reports decides.
 ///
-/// After `parked_groups=` a Codex row ends with what only it can say, in this
+/// An account with a daily spending limit says how much of it is spent after `parked_groups=`
+/// ([`spend_tokens`]).
+///
+/// After that a Codex row ends with what only it can say, in this
 /// order and each only when it has something to say ([`codex_tail`]): why its
 /// login died, the limit ChatGPT says it reached, a reached spend control, its
 /// credits, that it is unreachable while reserved (a Codex request carries no
@@ -418,7 +422,7 @@ pub fn render_accounts(snapshot: &StatsSnapshot, source: StatusSource) -> String
             None => String::new(),
         };
         out.push_str(&format!(
-            "account {}{} priority={}{} {} {}{}{} state={} status={}{} probe={}{}{}{}{}{}{}{}\n",
+            "account {}{} priority={}{} {} {}{}{} state={} status={}{} probe={}{}{}{}{}{}{}{}{}\n",
             a.name,
             provider,
             a.priority,
@@ -437,10 +441,37 @@ pub fn render_accounts(snapshot: &StatsSnapshot, source: StatusSource) -> String
             groups,
             reserved_groups,
             parked_groups,
+            spend_tokens(a.usage.as_ref()),
             codex_tail(a),
         ));
     }
     out
+}
+
+/// ` spend=$41.20/$50.00 spend_state=near` for an account with a daily limit, nothing without
+/// one. The spend is today's list-price cost, `not-known` when tcr has a price for none of
+/// today's requests; `unpriced_today=` counts the requests that cost leaves out.
+fn spend_tokens(usage: Option<&tcr_status_wire::UsageRow>) -> String {
+    let Some((usage, limit)) = usage.and_then(|usage| Some((usage, usage.spend_limit?))) else {
+        return String::new();
+    };
+    let spent = match usage.today.cost_usd {
+        Some(cost) => format!("${cost:.2}"),
+        None => "not-known".to_owned(),
+    };
+    let state = match limit.state {
+        SpendLimitState::Ok => "ok",
+        SpendLimitState::Near => "near",
+        SpendLimitState::Reached => "reached",
+    };
+    let unpriced = match usage.today.unpriced_requests {
+        0 => String::new(),
+        n => format!(" unpriced_today={n}"),
+    };
+    format!(
+        " spend={spent}/${:.2} spend_state={state}{unpriced}",
+        limit.limit_usd
+    )
 }
 
 /// `{label}=none` for a Codex row whose plan reported its usage windows without `window`

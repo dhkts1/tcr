@@ -237,6 +237,7 @@ impl Manager {
                 // `limit_reached_type` instead (`schedule::ProbeUrgency::of`). See
                 // `Manager::codex_refusal_gate`.
                 let (gate, free_at) = Self::codex_refusal_gate(a, threshold, now, gate, free_at);
+                let (gate, free_at) = Self::with_spend_gate(a, now_ms, (gate, free_at));
                 let reserved_groups = groups::carried_in(&a.groups, &groups.reserved);
                 let parked_groups = groups::carried_in(&a.groups, &groups.parked);
                 let control_allowed_groups = groups::carried_in(&a.groups, &groups.control_allowed);
@@ -348,16 +349,17 @@ impl Manager {
                     // reset has already elapsed does not name a start five
                     // hours before an instant that has passed. A Codex row also
                     // gets its weekly window, from the same live reset.
-                    usage: Some(
-                        self.usage_row(
+                    usage: Some(tcr_status_wire::UsageRow {
+                        spend_limit: a.spend_limit_row(now_ms),
+                        ..self.usage_row(
                             idx,
                             now_ms,
                             a.quota
                                 .live_reset(crate::records::quota::QuotaBucket::FiveHour, now)
                                 .map(odt_to_ms),
                             seven_day_span,
-                        ),
-                    ),
+                        )
+                    }),
                     codex,
                 }
             })

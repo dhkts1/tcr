@@ -139,7 +139,8 @@ extension QuotaState: Decodable {
 /// Rust spells these kebab-case (`src/records/stats.rs`'s `GateReason`, serialized by
 /// `gate_reason_token`): `ok`, `hold`, `five-hour`, `seven-day`,
 /// `fable-weekly`, `standard`, `login`, `rejected`, `disabled`, `reserved`,
-/// `parked`, `refused`.
+/// `parked`, `refused`, `spend-limit`. The last is drawn from
+/// ``UsageRow/spendLimit``, which carries the figures with it.
 ///
 /// [`Self/refused`] is the short hold the server arms after upstream answered
 /// 403 to this account's credential. Unlike `rejected` it self-frees when the
@@ -1267,6 +1268,20 @@ public struct UsageTotals: Decodable, Equatable, Sendable {
     }
 }
 
+/// An account's daily spending limit (`usage.spendLimit`), set by the owner in
+/// the tcr config.
+public struct SpendLimit: Decodable, Equatable, Sendable {
+    public let limitUsd: Double
+    /// The server's own verdict on today's spend: `ok`, `near` past 80%, or
+    /// `reached`, when the account takes no new conversation until midnight on
+    /// the server's machine. Kept as the wire token, so a later server's new
+    /// state still decodes.
+    public let state: String
+
+    public var isNear: Bool { state == "near" }
+    public var isReached: Bool { state == "reached" }
+}
+
 /// One account's measured spend — the `usage` object on its row.
 ///
 /// `nil` on ``Account/usage`` means NOT MEASURED, never "spent nothing", and
@@ -1297,19 +1312,33 @@ public struct UsageRow: Decodable, Equatable, Sendable {
     /// whose `since` is when it started. Otherwise `nil`, and a tail falls back
     /// to ``today``.
     public let sevenDayWindow: UsageTotals?
+    /// The daily spending limit the owner set for this account, held against
+    /// ``today``. `nil` when there is none, and from an older server.
+    public let spendLimit: SpendLimit?
 
     public init(
         today: UsageTotals,
         window: UsageTotals?,
         lastHour: UsageTotals,
         todayByModel: [String: UsageTotals],
-        sevenDayWindow: UsageTotals? = nil
+        sevenDayWindow: UsageTotals? = nil,
+        spendLimit: SpendLimit? = nil
     ) {
         self.today = today
         self.window = window
         self.lastHour = lastHour
         self.todayByModel = todayByModel
         self.sevenDayWindow = sevenDayWindow
+        self.spendLimit = spendLimit
+    }
+
+    /// `"$41.20 of $50.00 daily limit"`, or `nil` with no limit. Traffic tcr has
+    /// no price for is not in the figure, so a day with none priced reads
+    /// `"spend not known"`, never `$0`.
+    public var spendLimitText: String? {
+        guard let spendLimit else { return nil }
+        let spent = today.measuredCost.map(QuotaFormat.usd) ?? "spend not known"
+        return "\(spent) of \(QuotaFormat.usd(spendLimit.limitUsd)) daily limit"
     }
 
     /// The bucket the card's 5h line shows: this account's own quota window

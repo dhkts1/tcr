@@ -4142,6 +4142,27 @@ async fn handle_request(
     };
     timing.describe(request_model.as_deref(), session_key);
 
+    // The session's daily spending limit, before anything of this request is counted or sent.
+    // Only a key made from the client's own identity names one session: a prefix key is shared
+    // by every client that sends the same prompt. A relayed request belongs to a session on
+    // another Mac, whose owner is not this config's.
+    let relayed = req_headers.contains_key(RELAYED_HEADER_NAME);
+    if let (Some(key), SessionKind::Stable, false) = (session_key, session_kind, relayed)
+        && method == Method::POST
+        && provider.path_spends(&path)
+        && let Some(over) = manager.session_over_limit(key, crate::now_ms())
+    {
+        return spend_refusal(
+            provider,
+            format!(
+                "tcr: this session reached its daily spending limit: ${:.2} of ${:.2} today. \
+                 Raise spendLimits.sessionDailyUsd in the tcr config to go on; no restart is \
+                 needed.",
+                over.spent_usd, over.limit_usd
+            ),
+        );
+    }
+
     // Whether THIS request asked Anthropic's cache for the extended 1h window, read
     // off the one parse above. Two consumers: the persisted pin's TTL just below, and
     // the usage ledger's fallback when the response reported no split of its own. A
@@ -4563,10 +4584,19 @@ async fn handle_request(
             // JS original's inline-wait-retry (L3). Real exhaustion (quota
             // windows / long holds) has soonest_free >> the ceiling →
             // soft_wait_secs returns None → fall through to the honest 429.
+            let own_account = bound_to.or_else(|| {
+                manager.spend_held_home(
+                    provider,
+                    session_key,
+                    request_group.as_deref(),
+                    crate::now_ms(),
+                )
+            });
             if let Some(secs) = soft_wait_secs(
-                match (bound_to, strict_group) {
-                    // Bound history: the one account it may use is the only
-                    // clock that matters, for the same reason as the group arm.
+                match (own_account, strict_group) {
+                    // Bound history, or a conversation that may go on using an account at its
+                    // daily spending limit: the one account it waits for is the only clock
+                    // that matters, for the same reason as the group arm.
                     (Some(idx), _) => {
                         manager
                             .exhaustion_hint_for_account(now, request_is_fable, idx)
@@ -4651,10 +4681,11 @@ async fn handle_request(
                     &manager,
                     now,
                     provider_account_count,
-                    request_is_fable,
+                    wants,
                     provider,
                     strict_group,
                     bound_to,
+                    relayed,
                     fallback_ask.as_ref(),
                 )
                 .await;
@@ -4755,10 +4786,11 @@ async fn handle_request(
                         &manager,
                         now,
                         provider_account_count,
-                        request_is_fable,
+                        wants,
                         provider,
                         strict_group,
                         bound_to,
+                        relayed,
                         fallback_ask.as_ref(),
                     )
                     .await;
@@ -6253,6 +6285,11 @@ async fn handle_request(
         bound_to,
         strict_group,
     ) {
+        return answer;
+    }
+    if let (None, false) = (bound_to, relayed)
+        && let Some(answer) = spend_limit_answer(&manager, now, wants, provider, strict_group)
+    {
         return answer;
     }
     exhausted_response(
@@ -8320,14 +8357,19 @@ fn quiet_error_response(
 /// Codex path (`peer::serve::serve_is_allowed_for_path`), because Codex is not
 /// lent over the mesh in this version. Its 429 is Codex-shaped; see
 /// [`exhausted_response`].
+///
+/// Accounts held out by the daily spending limit are answered by [`spend_limit_answer`], after
+/// the provider. A **relayed** request keeps the 429: its words would tell a borrower to edit a
+/// config that is not theirs.
 async fn exhausted_or_fallback(
     manager: &Manager,
     now: OffsetDateTime,
     provider_account_count: usize,
-    is_fable: bool,
+    wants: Wants<'_>,
     provider: Provider,
     strict_group: Option<&str>,
     bound_to: Option<usize>,
+    relayed: bool,
     ask: Option<&fallback::Ask<'_>>,
 ) -> Response {
     // **A HARD ACCOUNT LOCK NEVER REACHES A PROVIDER.** `lock_account` is the
@@ -8355,15 +8397,84 @@ async fn exhausted_or_fallback(
         );
         return response;
     }
+    if let (None, false) = (bound_to, relayed)
+        && let Some(answer) = spend_limit_answer(manager, now, wants, provider, strict_group)
+    {
+        return answer;
+    }
     exhausted_response(
         manager,
         now,
         provider_account_count,
-        is_fable,
+        wants.is_fable,
         provider,
         strict_group,
         bound_to,
     )
+}
+
+/// The refusal of a request a daily spending limit stops, with no `retry-after`: waiting does
+/// not lift it before midnight.
+///
+/// 402 `billing_error` for Claude Code, measured against 2.1.355: it sends the request once,
+/// prints `API Error: 402 <message>` and ends the turn. A 429 it retries with nothing on screen,
+/// a 400 it sent twelve times. Codex gets the 400 its other final refusals carry.
+fn spend_refusal(provider: Provider, message: String) -> Response {
+    let status = match provider {
+        Provider::Anthropic => StatusCode::PAYMENT_REQUIRED,
+        Provider::Codex => StatusCode::BAD_REQUEST,
+    };
+    ClientError::new(status, ErrorKind::Billing, message).respond(provider)
+}
+
+/// The answer to a request no account took, when the daily spending limits are why; `None`
+/// leaves it to [`exhausted_response`].
+///
+/// A conversation that may go on using an account at its limit waits for that one account, so
+/// it gets a 429 timed on it. Any other request gets [`spend_refusal`], and only when nothing
+/// frees within the wait a client accepts ([`CLIENT_RETRY_AFTER_MAX_SECS`]).
+fn spend_limit_answer(
+    manager: &Manager,
+    now: OffsetDateTime,
+    wants: Wants<'_>,
+    provider: Provider,
+    strict_group: Option<&str>,
+) -> Option<Response> {
+    if let Some(home) =
+        manager.spend_held_home(provider, wants.session_key, wants.group, crate::now_ms())
+    {
+        let hint = manager.exhaustion_hint_for_account(now, wants.is_fable, home);
+        return Some(
+            ClientError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                ErrorKind::RateLimit,
+                format!(
+                    "tcr: the account this conversation is on is briefly unavailable{}. Retry in \
+                     {}s.",
+                    describe_gates(&hint.gated),
+                    hint.retry_after
+                ),
+            )
+            .retry_after(advertised_retry_after(&hint))
+            .respond(provider),
+        );
+    }
+    let gated = manager.spend_limits_refuse(
+        now,
+        wants.is_fable,
+        wants.path,
+        strict_group,
+        time::Duration::seconds(CLIENT_RETRY_AFTER_MAX_SECS),
+    )?;
+    Some(spend_refusal(
+        provider,
+        format!(
+            "tcr: no account can take this request{}. Raise spendLimits in the tcr config to go \
+             on; no restart is needed. The count starts again at midnight on the machine tcr runs \
+             on.",
+            describe_gates(&gated)
+        ),
+    ))
 }
 
 /// 429 with a fleet-wide `retry-after` hint when no account is currently usable.
@@ -8595,7 +8706,8 @@ const fn unified_claim_for(reason: GateReason) -> Option<&'static str> {
         | GateReason::Rejected
         | GateReason::Disabled
         | GateReason::Reserved
-        | GateReason::Parked => None,
+        | GateReason::Parked
+        | GateReason::SpendLimit => None,
     }
 }
 

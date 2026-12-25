@@ -483,6 +483,7 @@ fn contract_usage(second_model: &str) -> tcr_status_wire::UsageRow {
         .into_iter()
         .collect(),
         seven_day_window: None,
+        spend_limit: None,
     }
 }
 
@@ -501,6 +502,7 @@ fn contract_idle_usage() -> tcr_status_wire::UsageRow {
         last_hour: idle,
         today_by_model: std::collections::BTreeMap::new(),
         seven_day_window: None,
+        spend_limit: None,
     }
 }
 

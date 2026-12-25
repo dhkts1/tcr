@@ -151,10 +151,28 @@ impl Manager {
         path: &str,
     ) -> RoutingCandidates {
         self.reload_groups_if_changed();
+        let is_fable = crate::base::provider::Provider::of_path(path).has_fable_bucket()
+            && model.is_some_and(crate::base::model::is_fable_model);
+        self.routing_candidates_in(now, is_fable, path, None)
+    }
+
+    /// [`Self::routing_candidates`] for a request already classified, held inside
+    /// `strict_group` when it asked for one ([`Self::is_group_strict`]). A strict ask is
+    /// served by a member or not at all, so its one pass is [`PoolPass::Paced`]'s filter with
+    /// pacing left off: a member that is only paced out can serve in a moment.
+    pub(in crate::manager) fn routing_candidates_in(
+        &self,
+        now: OffsetDateTime,
+        is_fable: bool,
+        path: &str,
+        strict_group: Option<&str>,
+    ) -> RoutingCandidates {
         let groups = self.groups();
         let provider = crate::base::provider::Provider::of_path(path);
-        let is_fable =
-            provider.has_fable_bucket() && model.is_some_and(crate::base::model::is_fable_model);
+        let spends = provider.path_spends(path);
+        let outside_group = |account: &AccountRuntime| {
+            strict_group.is_some_and(|g| !account.groups.iter().any(|carried| carried == g))
+        };
         let unsupported = self.unsupported_exits(provider);
         // Each read under a lock of its own, so before the accounts lock and never nested in
         // it.
@@ -163,7 +181,7 @@ impl Manager {
         let warm = self.warm_window(None);
         let accounts = self.accounts.read().unwrap_or_else(PoisonError::into_inner);
         let control_excluded =
-            self.control_excluded(classify_request(path), None, &accounts, &groups);
+            self.control_excluded(classify_request(path), strict_group, &accounts, &groups);
         let pool_tried = exclude_control(&unsupported, control_excluded);
         // Selection spends the valve under the accounts write lock. Read it under this
         // read lock so every pass below sees the same provider-local deadline.
@@ -179,7 +197,35 @@ impl Manager {
                 groups: &groups,
                 locked,
                 warm,
+                spends,
             };
+            if let (Some(_), None) = (strict_group, locked) {
+                let found: Vec<usize> = accounts
+                    .iter()
+                    .enumerate()
+                    .filter(|&(idx, account)| {
+                        !pool_tried.contains(&idx)
+                            && Self::eligible(
+                                account,
+                                self.global_threshold,
+                                self.fable_weekly_threshold,
+                                &self.pacing,
+                                false,
+                                at,
+                                odt_to_ms(at),
+                                is_fable,
+                                provider,
+                                strict_group,
+                                strict_group,
+                                &groups.reserved,
+                                &groups.parked,
+                            )
+                            && self.pool_pick_respects_control_reserve(idx, account, at)
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+                return (!found.is_empty()).then_some((PoolPass::Paced, found));
+            }
             let pool = ask(&pool_tried);
             // The lock and revalidation do not see the control exclusion, matching
             // their actual selection paths.
@@ -226,13 +272,27 @@ impl Manager {
         let mut changes = Vec::new();
         changes.extend(ms_to_odt(revalidation_at_ms));
         let mut gated = BTreeMap::new();
+        // A locked account refused by its spending limit is the whole answer: no other account
+        // could have served.
+        let locked_at_limit = locked.filter(|&only| {
+            accounts
+                .get(only)
+                .is_some_and(|account| account.spend_held_until_ms(odt_to_ms(now)).is_some())
+        });
         for (idx, account) in accounts.iter().enumerate() {
             if account.provider != provider
                 || unsupported.contains(&idx)
                 || (!revalidation && control_excluded == Some(idx))
+                || locked_at_limit.is_some_and(|only| only != idx)
+                || outside_group(account)
             {
                 continue;
             }
+            changes.extend(
+                account
+                    .spend_held_until_ms(odt_to_ms(now))
+                    .and_then(ms_to_odt),
+            );
             changes.extend(account.rate_limited_until_ms.and_then(ms_to_odt));
             changes.extend(
                 [
@@ -246,16 +306,20 @@ impl Manager {
             );
             changes.extend(account.quota.standard_reset);
             let threshold = account.switch_threshold.unwrap_or(self.global_threshold);
-            let (reason, _) = Self::account_gate(
+            let (reason, _) = Self::with_spend_gate(
                 account,
-                threshold,
-                self.fable_weekly_threshold,
-                now,
                 odt_to_ms(now),
-                is_fable,
-                None,
-                &groups.reserved,
-                &groups.parked,
+                Self::account_gate(
+                    account,
+                    threshold,
+                    self.fable_weekly_threshold,
+                    now,
+                    odt_to_ms(now),
+                    is_fable,
+                    strict_group,
+                    &groups.reserved,
+                    &groups.parked,
+                ),
             );
             if reason != GateReason::Ok {
                 *gated.entry(reason).or_insert(0) += 1;

@@ -233,8 +233,9 @@ price of its model's own provider, per account and per model, split into input, 
 reads and cache writes. No OpenAI model has a built-in price, so a Codex request stays unpriced
 until [`pricing`](docs/configuration.md#pricing-and-usageretentiondays) names its model. The
 panel shows today's spend, the burn rate over the last hour and the cache hit rate; the terminal
-dashboard shows no spend. The ledger reloads from disk when the proxy starts, so a restart does
-not reset the day. None of this is a bill: these accounts are subscriptions, and list price is the
+dashboard shows spend only against a daily limit. [`spendLimits`](docs/configuration.md#daily-spending-limits)
+sets that limit, per account or per session. The ledger reloads from disk when the proxy starts, so a
+restart does not reset the day. None of this is a bill: these accounts are subscriptions, and list price is the
 one unit you can compare across accounts, models and days. Traffic that could not be priced shows
 no figure rather than a zero, an account that served nothing shows a real zero, and a window
 holding both shows the priced part next to the count it could not price.

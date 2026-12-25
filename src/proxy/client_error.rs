@@ -34,6 +34,8 @@ pub(super) enum ErrorKind {
     Authentication,
     Permission,
     RateLimit,
+    /// A daily spending limit (`spendLimits`) stopped the request.
+    Billing,
     /// Codex's 426, which asks its client to fall back to SSE.
     UpgradeRequired,
 }
@@ -48,6 +50,7 @@ impl ErrorKind {
             Self::Authentication => "authentication_error",
             Self::Permission => "permission_error",
             Self::RateLimit => "rate_limit_error",
+            Self::Billing => "billing_error",
             Self::UpgradeRequired => "upgrade_required",
         }
     }

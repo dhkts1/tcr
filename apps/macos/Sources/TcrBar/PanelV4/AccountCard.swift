@@ -641,6 +641,7 @@ struct AccountCard<Actions: View>: View {
             parts.append(QuotaFormat.usd(cost) + (bucket.unpricedRequests > 0 ? "+" : ""))
         }
         parts.append("\(QuotaFormat.tokens(bucket.outputTokens)) output tokens \(span)")
+        if let limit = usage.spendLimitText { parts.append(limit) }
         return parts.joined(separator: " · ")
     }
 

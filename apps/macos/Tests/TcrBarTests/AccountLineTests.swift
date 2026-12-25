@@ -59,6 +59,31 @@ final class AccountLineTests: XCTestCase {
             AccountLineText("unmeasured", .info))
     }
 
+    /// The daily spending limit, decoded from the wire: near and reached are said on the line
+    /// with the figures in the text beside them, a state this build does not know still
+    /// decodes, and no limit leaves the line as it was.
+    func testTheDailySpendingLimitIsSaidOnTheLine() throws {
+        func limited(_ state: String?) throws -> Account {
+            let row = try canonicalRow("alice@example.com")
+            var usage = try XCTUnwrap(row["usage"] as? [String: Any])
+            if let state { usage["spendLimit"] = ["limitUsd": 17.5, "state": state] }
+            return try canonical("alice@example.com", ["usage": usage])
+        }
+        let none = try limited(nil)
+        XCTAssertEqual(none.liveSignal(now: fixtureNow), AccountLineText("ready", .quiet))
+        XCTAssertNil(none.usage?.spendLimitText)
+
+        let near = try limited("near")
+        XCTAssertEqual(near.liveSignal(now: fixtureNow), AccountLineText("near limit", .near))
+        XCTAssertEqual(near.usage?.spendLimitText, "$14.2 of $17.5 daily limit")
+
+        let reached = try limited("reached")
+        XCTAssertEqual(reached.liveSignal(now: fixtureNow), AccountLineText("at limit", .bad))
+
+        let future = try limited("paused")
+        XCTAssertEqual(future.liveSignal(now: fixtureNow), AccountLineText("ready", .quiet))
+    }
+
     // MARK: - Waiting line
 
     func testOutOfTokensLineSaysWeekUsedAndBackIn() {

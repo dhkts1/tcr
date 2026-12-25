@@ -316,8 +316,10 @@ impl Manager {
                 None => return,
             }
         };
-        self.usage
+        let session = self
+            .usage
             .record(idx, &record, &name, uuid.as_deref(), org.as_deref());
+        self.note_spend(idx, &name, &record, session);
     }
 
     /// Observe the successful response's own model, independently of usage bookkeeping.
@@ -389,8 +391,12 @@ impl Manager {
         retention_days: u32,
     ) -> crate::records::usage::ReplayReport {
         let accounts = self.ledger_accounts();
-        self.usage
-            .attach_ledger(dir, retention_days, &accounts, crate::now_ms())
+        let now_ms = crate::now_ms();
+        let report = self
+            .usage
+            .attach_ledger(dir, retention_days, &accounts, now_ms);
+        self.mark_spend_of_every_account(now_ms);
+        report
     }
 
     /// Replace today's usage totals with a fresh replay of the ledger files —
@@ -402,7 +408,10 @@ impl Manager {
         &self,
     ) -> Result<crate::records::usage::ReplayReport, crate::records::usage::RebuildSkipped> {
         let accounts = self.ledger_accounts();
-        self.usage.rebuild_from_ledger(&accounts, crate::now_ms())
+        let now_ms = crate::now_ms();
+        let report = self.usage.rebuild_from_ledger(&accounts, now_ms)?;
+        self.mark_spend_of_every_account(now_ms);
+        Ok(report)
     }
 
     /// Every account as the ledger resolves lines to it, in rotation order.

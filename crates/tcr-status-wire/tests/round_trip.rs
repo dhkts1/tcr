@@ -521,3 +521,28 @@ fn reset_credits_round_trip_and_older_rows_remain_absent() {
         );
     }
 }
+
+/// The daily spending limit crosses the wire with its state, is left out when there is none,
+/// and an older server's row without the key reads as no limit.
+#[test]
+fn a_spend_limit_round_trips_and_is_absent_when_unset() {
+    let limited = UsageRow {
+        spend_limit: Some(tcr_status_wire::SpendLimitRow {
+            limit_usd: 50.0,
+            state: tcr_status_wire::SpendLimitState::Near,
+        }),
+        ..UsageRow::default()
+    };
+    let value = serde_json::to_value(&limited).expect("usage serializes");
+    assert_eq!(
+        value["spendLimit"],
+        serde_json::json!({"limitUsd": 50.0, "state": "near"})
+    );
+    let back: UsageRow = serde_json::from_value(value).expect("usage parses");
+    assert_eq!(back, limited);
+
+    let unset = serde_json::to_value(UsageRow::default()).expect("usage serializes");
+    assert!(unset.get("spendLimit").is_none());
+    let back: UsageRow = serde_json::from_value(unset).expect("usage parses");
+    assert_eq!(back.spend_limit, None);
+}

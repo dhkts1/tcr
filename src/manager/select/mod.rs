@@ -231,6 +231,9 @@ pub(super) struct PoolAsk<'a> {
     pub(super) locked: Option<usize>,
     /// The session's warm window, which [`PoolPass::Revalidation`]'s hard gate reads.
     pub(super) warm: WarmWindow,
+    /// Whether serving it costs money ([`crate::base::provider::Provider::path_spends`]), so
+    /// that an account at its daily spending limit is out for it on every pass.
+    pub(super) spends: bool,
 }
 
 /// `tried` plus the control account an inference pool pick may not select

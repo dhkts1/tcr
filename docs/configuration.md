@@ -57,6 +57,7 @@ keys is `src/base/config_keys.rs`.
 | `sharedUpstreamPool` | bool | **`false`** (OFF) | no | serve every account through one upstream connection pool instead of one per account; a trial switch, see below |
 | `pricing` | object | `{}` → the built-in table only | no | per-model price overrides for the usage figures, see below |
 | `usageRetentionDays` | u32 | **`90`** | no | how many days of usage ledger files to keep |
+| `spendLimits` | object | absent → no limit | no | daily dollar limits for accounts and sessions, see [below](#daily-spending-limits) |
 | `resetUrgencyTierHours` | u32 | **`24`** | no | width of the reset-urgency bucket rotation ranks by inside a priority tier; `0` disables it, see below |
 | `accounts` | array | `[]` | no | the rotatable accounts |
 
@@ -121,6 +122,68 @@ that record's own instant, so a day boundary is correct across a daylight-saving
 names are UTC dates and need not agree with it — the file name is a shard key, not a claim about your
 calendar. If the machine's UTC offset cannot be read at all, day boundaries fall back to UTC and the
 server says so once in its boot log.
+
+## Daily spending limits
+
+`spendLimits` stops an account, or one client session, once its traffic has cost a set amount at list
+price in one day. With no `spendLimits` nothing is limited.
+
+```json
+"spendLimits": {
+  "accountDailyUsd": 200,
+  "accounts": { "alice@example.com": 100 },
+  "sessionDailyUsd": 40,
+  "hard": false
+}
+```
+
+| json key | type | default | what it does |
+|---|---|---|---|
+| `spendLimits.accountDailyUsd` | number | none | the limit of every account that `accounts` does not name |
+| `spendLimits.accounts` | object | `{}` | one account's own limit, by its `name`; it applies to every account with that name |
+| `spendLimits.sessionDailyUsd` | number | none | the limit of each client session, over all accounts that serve it |
+| `spendLimits.hard` | bool | `false` | also stop the conversations already on an account that reached its limit |
+
+A limit must be above 0; leave the key out for no limit. An unknown key in the block is an error.
+
+**An account at its limit** takes no new conversation; those go to the other accounts. A conversation
+already on it stays, because a move makes its prompt cache start cold. With `"hard": true` that
+conversation moves too, and stops when no other account can take it. A locked account
+(`lockAccount`) honours its limit the same way. When every account is out and at least one of them is
+at its limit, a new request is refused:
+
+```
+API Error: 402 tcr: no account can take this request: 2 at the daily spending limit, 1 in the 5-hour window. Raise spendLimits in the tcr config to go on; no restart is needed. The count starts again at midnight on the machine tcr runs on.
+```
+
+When an account not at its limit frees within a minute, the request gets the usual 429 and Claude Code
+retries. A proxy that may [borrow from a peer](#tcr-peersjson) asks the peer before it refuses.
+
+**A session at its limit** is refused on every account:
+
+```
+API Error: 402 tcr: this session reached its daily spending limit: $40.12 of $40.00 today. Raise spendLimits.sessionDailyUsd in the tcr config to go on; no restart is needed.
+```
+
+Claude Code prints either sentence once and ends the turn; it does not retry. A Codex client gets the
+same words with status 400.
+
+**An edit applies to the next request**, with no restart: raise the number, or take the key out. The
+count itself is not reset. It starts again at local midnight, and a restart keeps it, because boot
+replays the day from the usage ledger. The server logs a warning at 80% of a limit and again when it
+is reached.
+
+What the limits do not do:
+
+- **They do not cut off a running request.** A request is counted when it ends, so a limit is passed by
+  whatever was in flight.
+- **They do not count traffic with no price.** Codex traffic has none until [`pricing`](#pricing-and-usageretentiondays)
+  names its model, so it never reaches a limit; `tcr status` prints `spend=not-known` or `unpriced_today=<n>`.
+- **The session limit needs `sessionAffinity` on** (the default), and a client that identifies itself.
+  A client that sends only its own `x-api-key` counts as one session, whatever it runs. One that sends
+  neither that nor a `metadata.user_id` has no session limit.
+- **A request relayed from a peer** counts against the account that serves it. It never gets the
+  session refusal or the sentence above.
 
 ## `proxy.*`
 
@@ -289,7 +352,7 @@ Two behaviours are deliberate:
 Set `"resetUrgencyTierHours": 0` to disable the term entirely and restore the previous
 `(priority, least-recently-selected, reset)` ordering — a config-only rollback, no rebuild.
 
-Like every key here except `groups` and `groupSettings`, this is read **once at boot**. An edit
+Like every key here except `groups`, `groupSettings` and `spendLimits`, this is read **once at boot**. An edit
 needs a restart before the serving process rotates by it, and `tcr status` reports the running
 process's view rather than the file's.
 

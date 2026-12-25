@@ -151,6 +151,7 @@ fn only_a_quota_gate_is_a_codex_usage_limit() {
         GateReason::Reserved,
         GateReason::Parked,
         GateReason::FableWeekly,
+        GateReason::SpendLimit,
     ] {
         assert!(
             !codex_limit_is_quota(&hint(Some(other), &[(other, 1), (GateReason::SevenDay, 1)])),
