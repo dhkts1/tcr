@@ -104,18 +104,13 @@ fn build_report(
     let mut lines: Vec<(bool, LedgerLine)> = Vec::new();
     for (index, date) in dates.iter().enumerate() {
         let (day, malformed) = usage::parse_ledger_day(dir, *date);
-        let counted = index >= context
-            || crate::broken_for("days_before_the_period_are_context_and_not_counted");
+        let counted = index >= context;
         if counted {
             malformed_lines += malformed;
         }
         lines.extend(
             day.into_iter()
-                .filter(|line| {
-                    session.is_none()
-                        || line.s == session
-                        || crate::broken_for("one_session_lists_all_of_its_own_and_nothing_else")
-                })
+                .filter(|line| session.is_none() || line.s == session)
                 .map(|line| (counted, line)),
         );
     }
@@ -255,12 +250,7 @@ const fn band_words(band: SizeBand) -> &'static str {
 /// What the reader must know before reading a cause, or `None` when every request in the
 /// period could be told apart.
 fn causes_note(report: &CacheReport) -> Option<String> {
-    let named =
-        if crate::broken_for("a_partly_named_period_says_how_many_requests_the_causes_cover") {
-            report.report.requests_showing_writes
-        } else {
-            report.report.requests_naming_conversation
-        };
+    let named = report.report.requests_naming_conversation;
     let all = report.report.requests_showing_writes;
     if named == all {
         return None;

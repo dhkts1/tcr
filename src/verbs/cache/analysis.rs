@@ -99,14 +99,7 @@ impl Row<'_> {
         Some(Parts {
             input: nanos(self.input, rates.input),
             // Each length is rounded on its own, as a price table bills it.
-            writes: nanos(
-                self.write_5m,
-                if crate::broken_for("totals_equal_wraps") {
-                    rates.write_1h
-                } else {
-                    rates.write_5m
-                },
-            ) + nanos(self.write_1h, rates.write_1h),
+            writes: nanos(self.write_5m, rates.write_5m) + nanos(self.write_1h, rates.write_1h),
             reads: nanos(self.read, rates.read),
             output: nanos(self.output, rates.output),
         })
@@ -122,14 +115,7 @@ impl Row<'_> {
         }
         let write = (self.write_5m as f64 * rates.write_5m + self.write_1h as f64 * rates.write_1h)
             / written as f64;
-        Some(nanos(
-            tokens,
-            if crate::broken_for("a_rebuild_is_priced_at_the_write_rate_less_the_read_rate") {
-                write
-            } else {
-                (write - rates.read).max(0.0)
-            },
-        ))
+        Some(nanos(tokens, (write - rates.read).max(0.0)))
     }
 }
 
@@ -358,14 +344,7 @@ pub fn payback_requests(size: u64, rates: &Rates, one_hour: bool) -> Option<u64>
         return None;
     }
     let extra = FRESH_START_TOKENS as f64 * (write - rates.read).max(0.0);
-    Some(
-        (extra / saved).floor() as u64
-            + if crate::broken_for("a_fresh_start_pays_back_at_the_first_cheaper_request") {
-                2
-            } else {
-                1
-            },
-    )
+    Some((extra / saved).floor() as u64 + 1)
 }
 
 /// The part of a session whose cached lengths can be compared: one model on one account, in one
@@ -380,27 +359,18 @@ struct Lives {
 }
 
 impl Lives {
-    fn and(self, row: &Row<'_>) -> Self {
+    const fn and(self, row: &Row<'_>) -> Self {
         Self {
             short: self.short || row.write_5m > 0,
-            long: (self.long || row.write_1h > 0)
-                && !(crate::broken_for(
-                    "a_conversation_with_both_lifetimes_is_idle_only_after_the_longer",
-                ) && row.write_5m > 0),
+            long: self.long || row.write_1h > 0,
         }
     }
 
     /// The shortest and the longest the cache may live after a use. They differ when both
     /// lifetimes were written, or none was seen.
-    fn bounds(self) -> (i64, i64) {
+    const fn bounds(self) -> (i64, i64) {
         match (self.short, self.long) {
-            (true, false) => {
-                if crate::broken_for("a_five_minute_cache_is_judged_by_five_minutes") {
-                    (ONE_HOUR_MS, ONE_HOUR_MS)
-                } else {
-                    (FIVE_MINUTES_MS, FIVE_MINUTES_MS)
-                }
-            }
+            (true, false) => (FIVE_MINUTES_MS, FIVE_MINUTES_MS),
             (false, true) => (ONE_HOUR_MS, ONE_HOUR_MS),
             _ => (FIVE_MINUTES_MS, ONE_HOUR_MS),
         }
@@ -426,32 +396,12 @@ enum Age {
 }
 
 /// Whether what `last` left in the cache was still alive when `row` started.
-fn age(row: &Row<'_>, last: &Row<'_>, lives: Lives) -> Age {
+const fn age(row: &Row<'_>, last: &Row<'_>, lives: Lives) -> Age {
     let gap = row.at_ms - last.at_ms;
     let (shortest, longest) = lives.bounds();
-    if gap
-        - if crate::broken_for("a_long_answer_that_may_have_started_in_time_is_not_called_idle") {
-            0
-        } else {
-            longest_run_ms(row.output)
-        }
-        > longest
-        && !(crate::broken_for("an_idle_gap_longer_than_the_cache_lives_is_idle")
-            || crate::broken_for(
-                "a_partly_read_cache_is_idle_when_the_gap_is_longer_than_it_lives",
-            ))
-    {
+    if gap - longest_run_ms(row.output) > longest {
         Age::Expired
-    } else if gap
-        + if crate::broken_for(
-            "a_cache_that_may_have_died_during_a_long_answer_is_not_called_alive",
-        ) {
-            0
-        } else {
-            longest_run_ms(last.output)
-        }
-        <= shortest
-    {
+    } else if gap + longest_run_ms(last.output) <= shortest {
         Age::Alive
     } else {
         Age::NotKnown
@@ -528,13 +478,7 @@ fn link_rows(rows: &[Row<'_>]) -> (Vec<Link>, Vec<usize>) {
                 .then(|| {
                     // A conversation served by an older build has no number in its earlier rows.
                     ends.get(&(key, row.read))
-                        .or_else(|| {
-                            ends.get(&(unnamed, row.read)).filter(|_| {
-                                !crate::broken_for(
-                                    "a_conversation_carries_over_from_lines_written_before_the_key",
-                                )
-                            })
-                        })
+                        .or_else(|| ends.get(&(unnamed, row.read)))
                         .copied()
                 })
                 .flatten();
@@ -595,27 +539,11 @@ fn judge(row: &Row<'_>, last: &Row<'_>, before: &Chain, lives_on: bool) -> (Verd
             (all(Cause::Start), Carry::No)
         } else if !same_model {
             // A side request, or a compaction that also changed the model.
-            (
-                all(Cause::NotKnown),
-                if crate::broken_for("a_side_request_does_not_hide_a_move_to_another_account")
-                    || crate::broken_for("a_side_request_does_not_shrink_an_idle_rebuild")
-                {
-                    Carry::Yes
-                } else {
-                    Carry::IfContinued
-                },
-            )
+            (all(Cause::NotKnown), Carry::IfContinued)
         } else if row.prompt() < MIN_REBUILD_TOKENS {
             (all(Cause::Compacted), Carry::IfContinued)
         } else {
-            (
-                all(Cause::Compacted),
-                if crate::broken_for("a_prompt_that_shrank_for_good_was_compacted") {
-                    Carry::No
-                } else {
-                    Carry::Yes
-                },
-            )
+            (all(Cause::Compacted), Carry::Yes)
         };
     }
     let age = if lives_on {
@@ -626,25 +554,11 @@ fn judge(row: &Row<'_>, last: &Row<'_>, before: &Chain, lives_on: bool) -> (Verd
     let cause = match age {
         Age::Expired => Cause::Idle,
         Age::NotKnown => Cause::NotKnown,
-        Age::Alive
-            if last.account != row.account
-                && !crate::broken_for(
-                    "a_move_to_another_account_is_named_unless_the_cache_had_expired",
-                ) =>
-        {
-            Cause::AccountChanged
-        }
+        Age::Alive if last.account != row.account => Cause::AccountChanged,
         // The cache it did not read was still good, so nothing was rebuilt for the
         // conversation; a large side request and a model tried once look the same here.
         Age::Alive if lives_on => Cause::NotKnown,
-        Age::Alive
-            if !same_model
-                && !crate::broken_for(
-                    "a_model_change_is_named_and_a_side_request_on_another_model_is_not_one",
-                ) =>
-        {
-            Cause::ModelChanged
-        }
+        Age::Alive if !same_model => Cause::ModelChanged,
         Age::Alive => Cause::PromptChanged,
     };
     let tokens = before.end.min(row.cached()).saturating_sub(row.read);
@@ -678,9 +592,7 @@ pub fn analyze(rows: &mut [Row<'_>]) -> Report {
         let cost = row.cost();
         if row.counted {
             requests += 1;
-            unpriced_requests += u64::from(
-                cost.is_none() && !crate::broken_for("unpriced_requests_are_not_shown_as_free"),
-            );
+            unpriced_requests += u64::from(cost.is_none());
             showing += u64::from(row.shows_writes);
             naming += u64::from(row.shows_writes && row.conversation.is_some());
             let band = &mut bands[SizeBand::of(row.prompt()) as usize];
@@ -691,13 +603,7 @@ pub fn analyze(rows: &mut [Row<'_>]) -> Report {
             }
         }
 
-        let named = row.session.zip(
-            if crate::broken_for("interleaved_conversations_are_not_rebuilds") {
-                Some(0)
-            } else {
-                row.conversation
-            },
-        );
+        let named = row.session.zip(row.conversation);
         let main = named.and_then(|key| current.get(&key).copied());
         // Whether an unnamed row of this session came earlier; `None` for a new session.
         let seen = row
@@ -736,9 +642,7 @@ pub fn analyze(rows: &mut [Row<'_>]) -> Report {
                     let size = chains[main]
                         .as_ref()
                         .map_or(0, |main| rows[main.row].prompt());
-                    let took_over = !crate::broken_for(
-                        "a_smaller_prompt_on_another_model_takes_over_when_it_is_continued",
-                    ) && replaces == Some(main)
+                    let took_over = replaces == Some(main)
                         && last_row[main] < index
                         && row.prompt() >= MIN_REBUILD_TOKENS;
                     main == chain || row.prompt() * 2 >= size || took_over
@@ -756,15 +660,7 @@ pub fn analyze(rows: &mut [Row<'_>]) -> Report {
                 } else {
                     let cause = match (seen, row.conversation) {
                         (None, _) | (Some(false), Some(_)) => Cause::Start,
-                        _ => {
-                            if crate::broken_for(
-                                "a_line_without_a_conversation_is_never_given_a_cause",
-                            ) {
-                                Cause::Start
-                            } else {
-                                Cause::NotKnown
-                            }
-                        }
+                        _ => Cause::NotKnown,
                     };
                     let tokens = row.written();
                     (Verdict { cause, tokens }, Carry::Yes)
@@ -844,11 +740,7 @@ pub fn analyze(rows: &mut [Row<'_>]) -> Report {
             });
             if carry == Carry::Yes {
                 // Also from a row before the period: the cache lives as long either way.
-                entry.one_hour = lives.one_hour().or(entry.one_hour).map(|hour| {
-                    hour && !crate::broken_for(
-                        "a_conversation_that_only_read_is_priced_at_its_known_lifetime",
-                    )
-                });
+                entry.one_hour = lives.one_hour().or(entry.one_hour);
                 if let Some(key) = named {
                     current.insert(key, chain);
                 }
@@ -892,8 +784,7 @@ pub fn analyze(rows: &mut [Row<'_>]) -> Report {
             .into_iter()
             .map(|cause| {
                 let (count, tokens, cost, unpriced) = causes[cause as usize];
-                let known = showing > 0 && (naming > 0 || !cause.needs_conversation())
-                    || crate::broken_for("a_cause_nothing_could_show_is_not_a_zero");
+                let known = showing > 0 && (naming > 0 || !cause.needs_conversation());
                 CauseRow {
                     cause,
                     count: known.then_some(count),
@@ -940,12 +831,7 @@ fn conversation(talk: &Talk, rows: &[Row<'_>]) -> Option<Conversation> {
             })
         }),
         fresh_start_pays_after: known
-            .filter(|_| {
-                !agent
-                    || crate::broken_for(
-                        "fresh_start_advice_names_its_assumption_and_skips_subagents",
-                    )
-            })
+            .filter(|_| !agent)
             .and_then(|(rates, one_hour)| payback_requests(size, &rates, one_hour)),
     })
 }

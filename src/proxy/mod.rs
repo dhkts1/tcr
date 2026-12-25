@@ -946,18 +946,9 @@ fn conversation_key(
                     .ok()
                     .map(str::trim)
                     .filter(|id| !id.is_empty())
-                    .map(|id| (stable_hash("agent:", id) as u32).max(1))
-                    .or_else(|| {
-                        crate::broken_for("an_unusable_agent_header_names_no_conversation")
-                            .then_some(MAIN)
-                    }),
+                    .map(|id| (stable_hash("agent:", id) as u32).max(1)),
                 None => claude_code_version(headers)
-                    .is_some_and(|version| {
-                        version >= CLAUDE_CODE_NAMES_AGENTS_SINCE
-                            || crate::broken_for(
-                                "conversation_key_tells_a_subagent_from_its_session",
-                            )
-                    })
+                    .is_some_and(|version| version >= CLAUDE_CODE_NAMES_AGENTS_SINCE)
                     .then_some(MAIN),
             }
         }
