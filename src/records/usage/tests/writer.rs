@@ -119,6 +119,7 @@ fn write_failures_warn_once_per_transition_and_never_move_dropped_lines() {
         p: None,
         m: None,
         s: None,
+        cv: None,
         i: 1,
         c5: 0,
         c1: 0,
