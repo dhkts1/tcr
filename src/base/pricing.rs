@@ -321,8 +321,8 @@ mod tests {
 
     /// Opus 5.5 is its own row, not priced off Opus 5 by the shorter prefix.
     /// Until 2026-10-06 it was: every Opus 5.5 request read as $5/$25 with
-    /// cache reads at $0.50, and `tcr wrap` showed $66,044 for a week that
-    /// cost $36,916 at the published rates.
+    /// cache reads at $0.50, so `tcr wrap` showed far more than the published
+    /// rates come to.
     #[test]
     fn opus_5_5_is_not_priced_off_opus_5() {
         let price = table().lookup("claude-opus-5-5").expect("in the table");
