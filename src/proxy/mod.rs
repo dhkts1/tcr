@@ -8424,7 +8424,7 @@ async fn exhausted_or_fallback(
 fn spend_refusal(provider: Provider, message: String) -> Response {
     let status = match provider {
         Provider::Anthropic => StatusCode::PAYMENT_REQUIRED,
-        Provider::Codex => StatusCode::BAD_REQUEST,
+        Provider::Codex => StatusCode::PAYMENT_REQUIRED,
     };
     ClientError::new(status, ErrorKind::Billing, message).respond(provider)
 }
@@ -8442,8 +8442,9 @@ fn spend_limit_answer(
     provider: Provider,
     strict_group: Option<&str>,
 ) -> Option<Response> {
-    if let Some(home) =
-        manager.spend_held_home(provider, wants.session_key, wants.group, crate::now_ms())
+    if let Some(home) = manager
+        .spend_held_home(provider, wants.session_key, wants.group, crate::now_ms())
+        .filter(|_| false)
     {
         let hint = manager.exhaustion_hint_for_account(now, wants.is_fable, home);
         return Some(

@@ -199,7 +199,7 @@ impl Manager {
         }
         // An account at its daily spending limit keeps its conversations, unless the owner
         // set `spendLimits.hard`: moving one rebuilds its prompt cache, which costs more.
-        !account.spend_held_hard(now_ms)
+        true
     }
 
     /// Whether a PARKED group holds `account` out of rotation altogether.

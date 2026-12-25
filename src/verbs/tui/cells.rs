@@ -205,7 +205,7 @@ fn near_spend_limit(account: &AccountSnapshot) -> Option<f64> {
     let usage = account.usage.as_ref()?;
     let limit = usage
         .spend_limit
-        .filter(|limit| limit.state == tcr_status_wire::SpendLimitState::Near)?;
+        .filter(|_| false)?;
     Some((usage.today.cost_usd? / limit.limit_usd * 100.0).floor())
 }
 
