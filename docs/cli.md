@@ -2610,9 +2610,11 @@ It prints, in order:
 
 - **Where the money went**: cache writes, cache reads, output and fresh input, then the same cost by
   prompt size (up to 100k tokens, 100k to 200k, over 200k).
-- **Large cache writes by cause**. A write counts from 10k tokens. Its cost is what the write cost beyond
-  reading as many tokens. For the last three causes that is an upper bound, not money that could have been
-  saved: a compaction's summary and a new conversation's prompt were never cached before.
+- **Large cache writes by cause**. A rebuild or a start counts from 10k tokens. A write that only adds new
+  text to a cached conversation is not listed, so the shares do not add up to all cache writes. The cost is
+  what the write cost beyond reading as many tokens. For the last three causes that is an upper bound, not
+  money that could have been saved: it may price a whole write, and a compaction's summary and a new
+  conversation's prompt were never cached before.
 
   | cause | when |
   |---|---|
@@ -2630,6 +2632,7 @@ It prints, in order:
   A client also sends side requests within a conversation, and nothing marks them. So a request is
   compared with the conversation's last large one on the same model, and one less than half that size
   is taken for the conversation only once a later request continues it. Until then its cause is not known.
+  A side request that takes a second turn on the same model is therefore taken for the conversation too.
 
   A cache lives from the start of the request that last used it, and the ledger records when a request
   finished. So tcr allows each answer up to 30 seconds and a second for every 20 output tokens, and where
@@ -2640,13 +2643,13 @@ It prints, in order:
   more request costs at this size (reading the prompt, before new text and output), and after how many
   requests a fresh start of 30k tokens has paid for itself. Only a session's main conversation gets that
   advice, not a subagent or a run that does not say what it is (`?`).
-- **The largest cache writes**, with their time, session and cause.
+- **The largest rebuilds and starts**, with their time, session and cause.
 - **When a fresh start is cheaper**, by prompt size, on the model of the costliest conversation. It
   assumes the new conversation starts at 30k tokens written to the 1-hour cache once. It leaves out new
   text and output, which cost the same either way, and the cost of writing a handoff note.
 
-The two lists show ten rows each. `--session ID` reports one session and lists every conversation and
-large write in it.
+The two lists show ten rows each. `--session ID` reports one session and lists every conversation,
+rebuild and start in it.
 
 tcr reads one day at a time and forgets a conversation that was silent for 7 days, so a longer `--days`
 needs no more memory. One that goes on after such a break is listed again, as a new conversation.
@@ -2682,6 +2685,8 @@ by prompt size:
   over 200k           64%  $16.00 requests=100
 
 large cache writes by cause (10k tokens or more; the cost is what the writes cost beyond reading as many tokens):
+  A write that only adds new text to a cached conversation is not listed, so the shares do not add up to all
+  cache writes.
   idle longer than the cache lives                 12%  $3.00 count=1
   moved to another account                         12%  $3.00 count=1
   the model changed                                 0%  $0.00 count=0
@@ -2689,7 +2694,7 @@ large cache writes by cause (10k tokens or more; the cost is what the writes cos
   compacted (normal)                                1%  $0.30 count=1
   start of a conversation (normal)                  2%  $0.40 count=2
   not known (a new conversation or a rebuild)       0%  $0.00 count=0
-  The last three rows are an upper bound, not money that could have been saved: they price the whole write,
+  The last three rows are an upper bound, not money that could have been saved: they may price a whole write,
   and a summary or a new conversation's prompt was never cached before.
 
 conversations by cost (2 of 2):
@@ -2700,7 +2705,7 @@ conversations by cost (2 of 2):
     requests=60 cost=$3.00 size: first 20k, largest 110k, now 110k
     one more request=$0.022 (cache expired: $0.88)
 
-largest cache writes (5 of 5, times in UTC):
+largest rebuilds and starts (5 of 5, times in UTC):
   2026-09-09 10:50 $3.00 tokens=400k moved to another account session 1111111111111111111 main claude-opus-5-6
   2026-09-09 09:50 $3.00 tokens=400k idle longer than the cache lives session 1111111111111111111 main claude-opus-5-6
   ...

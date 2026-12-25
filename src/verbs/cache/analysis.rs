@@ -623,12 +623,13 @@ impl Analysis {
     /// Take the next day's rows, in any order. Days come oldest first.
     pub fn add_day(&mut self, mut rows: Vec<Row>) {
         rows.sort_by_key(|row| row.at_ms);
-        let newest = rows.last().map(|row| row.at_ms);
+        // The day's first row, so that one late on it cannot cut an earlier one's memory short.
+        let began = rows.first().map(|row| row.at_ms);
         let linked = rows.into_iter().map(|row| self.link(row)).collect();
         for item in std::mem::replace(&mut self.pending, linked) {
             self.file(item);
         }
-        if let Some(now_ms) = newest {
+        if let Some(now_ms) = began {
             self.forget(now_ms);
         }
     }
@@ -779,14 +780,11 @@ impl Analysis {
             if lives_on {
                 return (whole(Cause::Start), false);
             }
-            // Nobody went on from it: a side request, or a compaction too recent to tell.
-            // Continued on another model it is the conversation, compacted or not.
-            let cause = if continued && same_model {
-                Cause::Compacted
-            } else {
-                Cause::NotKnown
-            };
-            return (whole(cause), continued);
+            if !continued || !same_model {
+                // Nobody went on from it: a side request, or a compaction too recent to tell.
+                // Continued on another model it is the conversation, compacted or not.
+                return (whole(Cause::NotKnown), continued);
+            }
         }
         if !same_model
             && (lives_on || (!continued && self.returns_to(row, &last.model, item.index)))

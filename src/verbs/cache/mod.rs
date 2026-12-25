@@ -368,6 +368,10 @@ fn render_text(report: &CacheReport) -> String {
          reading as many tokens):\n",
         size(MIN_REBUILD_TOKENS)
     ));
+    out.push_str(
+        "  A write that only adds new text to a cached conversation is not listed, so the shares do \
+         not add up to all\n  cache writes.\n",
+    );
     for note in [causes_note(report), codex_note(report)]
         .into_iter()
         .flatten()
@@ -386,8 +390,8 @@ fn render_text(report: &CacheReport) -> String {
         });
     }
     out.push_str(
-        "  The last three rows are an upper bound, not money that could have been saved: they price \
-         the whole write,\n  and a summary or a new conversation's prompt was never cached before.\n",
+        "  The last three rows are an upper bound, not money that could have been saved: they may \
+         price a whole write,\n  and a summary or a new conversation's prompt was never cached before.\n",
     );
 
     out.push_str(&format!(
@@ -411,7 +415,7 @@ fn render_text(report: &CacheReport) -> String {
     }
 
     out.push_str(&format!(
-        "\nlargest cache writes ({} of {}, times in UTC):\n",
+        "\nlargest rebuilds and starts ({} of {}, times in UTC):\n",
         inner.large_writes.len(),
         inner.large_writes_total
     ));

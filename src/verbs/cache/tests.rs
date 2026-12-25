@@ -777,3 +777,41 @@ fn a_side_conversation_on_another_model_does_not_hide_a_move() {
     ]);
     assert_eq!(causes(&report)[2], (Cause::AccountChanged, 586_000));
 }
+
+/// The second cause when a 300k conversation goes on from a much smaller prompt, which a third
+/// request then continues.
+fn shrunk_cause(minute: i64, account: &'static str) -> (Cause, u64) {
+    let on = |line: Line| Line { account, ..line };
+    causes(&report(&[
+        main(0, 0, 300_000),
+        on(main(minute, 0, 120_000)),
+        on(main(minute + 1, 120_000, 500)),
+    ]))[1]
+}
+
+/// The cache was gone before the prompt shrank to under half of it.
+#[test]
+fn a_much_smaller_prompt_after_a_long_silence_is_idle() {
+    assert_eq!(shrunk_cause(180, ALICE), (Cause::Idle, 120_000));
+}
+
+#[test]
+fn a_much_smaller_prompt_on_another_account_is_a_move() {
+    assert_eq!(shrunk_cause(2, BOB), (Cause::AccountChanged, 120_000));
+}
+
+/// A request late on the day does not make tcr forget what one early on it goes on from.
+#[test]
+fn a_conversation_silent_for_less_than_seven_days_is_remembered() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let began = main(-7 * 1440 + 660, 0, 100_000);
+    write_day(dir.path(), "2026-09-03", &[json(&began)]);
+    let late = Line {
+        session: 2,
+        ..main(700, 0, 50_000)
+    };
+    let day = [json(&main(-700, 0, 101_000)), json(&late)];
+    write_day(dir.path(), "2026-09-10", &day);
+    let report = build_report(dir.path(), 1, NOON, &PricingTable::default(), None);
+    assert_eq!(causes(&report)[0], (Cause::Idle, 100_000));
+}
