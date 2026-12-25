@@ -624,7 +624,13 @@ impl Analysis {
     pub fn add_day(&mut self, mut rows: Vec<Row>) {
         rows.sort_by_key(|row| row.at_ms);
         // The day's first row, so that one late on it cannot cut an earlier one's memory short.
-        let began = rows.first().map(|row| row.at_ms);
+        let began =
+            if crate::broken_for("a_conversation_silent_for_less_than_seven_days_is_remembered") {
+                rows.last()
+            } else {
+                rows.first()
+            }
+            .map(|row| row.at_ms);
         let linked = rows.into_iter().map(|row| self.link(row)).collect();
         for item in std::mem::replace(&mut self.pending, linked) {
             self.file(item);
@@ -779,6 +785,13 @@ impl Analysis {
         if much_smaller {
             if lives_on {
                 return (whole(Cause::Start), false);
+            }
+            if (crate::broken_for("a_much_smaller_prompt_after_a_long_silence_is_idle")
+                || crate::broken_for("a_much_smaller_prompt_on_another_account_is_a_move"))
+                && continued
+                && same_model
+            {
+                return (whole(Cause::Compacted), true);
             }
             if !continued || !same_model {
                 // Nobody went on from it: a side request, or a compaction too recent to tell.
