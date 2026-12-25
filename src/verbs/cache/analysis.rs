@@ -942,8 +942,8 @@ impl Analysis {
             Chain {
                 talk,
                 lives,
-                index,
                 row,
+                index,
             },
         );
     }

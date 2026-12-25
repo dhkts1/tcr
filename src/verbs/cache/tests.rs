@@ -758,3 +758,22 @@ fn a_longer_period_needs_no_more_memory() {
     assert_eq!(report.large_writes_total as u64, 60 * PER_DAY);
     assert_eq!(report.large_writes.len(), TOP);
 }
+
+/// Even one that took a second turn: the next request is compared with the last on its model.
+#[test]
+fn a_side_conversation_on_another_model_does_not_hide_a_move() {
+    let sonnet = |minute, read, write| Line {
+        model: SONNET,
+        ..main(minute, read, write)
+    };
+    let report = report(&[
+        main(0, 0, 595_000),
+        sonnet(1, 0, 322_000),
+        sonnet(2, 322_000, 1_000),
+        Line {
+            account: BOB,
+            ..main(3, 0, 586_000)
+        },
+    ]);
+    assert_eq!(causes(&report)[2], (Cause::AccountChanged, 586_000));
+}
