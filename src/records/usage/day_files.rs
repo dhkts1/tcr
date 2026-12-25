@@ -85,6 +85,13 @@ pub(crate) struct LedgerLine {
     pub(crate) m: Option<String>,
     #[serde(default)]
     pub(crate) s: Option<u64>,
+    /// Which conversation of session `s` the request belongs to: 0 for the main one, else a
+    /// short hash of the subagent id the client's header gave (never the id itself). `s`
+    /// alone cannot say, because a subagent sends its parent's session id. Absent when the
+    /// client does not name its conversations, and on every line written before this key
+    /// existed; those lines cannot be split afterwards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cv: Option<u32>,
     pub(crate) i: u64,
     pub(crate) c5: u64,
     pub(crate) c1: u64,
@@ -442,6 +449,7 @@ pub(super) fn ledger_record(line: &LedgerLine, provider: Provider) -> Option<Usa
         ts_ms: line.t,
         model: line.m.clone(),
         session: line.s,
+        conversation: line.cv,
         quota_input: line
             .i
             .checked_add(line.c5)?

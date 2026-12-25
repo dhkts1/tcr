@@ -1043,3 +1043,45 @@ async fn read_capped_body_surfaces_transport_error() {
     let result = read_capped_body(futures::stream::iter(chunks), 1024).await;
     assert!(matches!(result, Err(BodyReadError::Transport)));
 }
+
+/// Which conversation a request is, for the ledger's `cv`: Claude Code's subagents share the
+/// session and differ in the agent header; the main conversation is 0, and only from a client
+/// new enough that a missing header means that.
+#[test]
+fn conversation_key_tells_a_subagent_from_its_session() {
+    let body = crate::records::request_body::RequestBody::parse(
+        Bytes::from_static(br#"{"metadata":{"user_id":"{\"session_id\":\"s-1\"}"},"messages":[]}"#),
+        false,
+    );
+    let uid = body.affinity_user_id().map(|uid| stable_hash("uid:", uid));
+    let headers = |agent: Option<&'static str>, client: &'static str| {
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", HeaderValue::from_static(client));
+        if let Some(agent) = agent {
+            headers.insert(CLAUDE_CODE_AGENT_HEADER, HeaderValue::from_static(agent));
+        }
+        headers
+    };
+    let key = |agent, client, session| {
+        conversation_key(&headers(agent, client), &body, session, "/v1/messages")
+    };
+    let new = "claude-cli/2.1.355 (external, cli)";
+    assert!(uid.is_some());
+    assert_eq!(key(None, new, uid), Some(0), "the main conversation");
+    let one = key(Some("a0f886dbbec11e6c8"), new, uid).expect("a subagent is named");
+    let two = key(Some("a741747841cb0b5ba"), new, uid).expect("a subagent is named");
+    assert!(one != 0 && two != 0 && one != two);
+    assert_eq!(key(None, "claude-cli/2.1.139", uid), Some(0));
+    assert_eq!(
+        key(None, "claude-cli/2.1.138 (external, cli)", uid),
+        None,
+        "its subagents send no header, so a missing one says nothing"
+    );
+    assert_eq!(key(None, "curl/8.7.1", uid), None);
+    assert_eq!(
+        key(None, new, Some(1)),
+        None,
+        "a session keyed on something else may hold many clients"
+    );
+    assert_eq!(key(None, new, None), None, "no session, nothing to split");
+}

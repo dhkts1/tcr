@@ -212,6 +212,7 @@ fn fake_line(t: i64, n: u64) -> String {
             .to_string(),
         ),
         s: Some(n.wrapping_mul(0x9e37_79b9_7f4a_7c15) % 4_000),
+        cv: None,
         i: n % 7,
         c5: (n * 131) % 9_000,
         c1: (n * 17) % 40_000,
@@ -343,5 +344,32 @@ fn ledger_day_compression_on_a_generated_day() {
         report.gz_bytes,
         report.gz_bytes as f64 / report.plain_bytes as f64 * 100.0
     );
+    std::fs::remove_dir_all(&dir).log_debug("removing a test directory");
+}
+
+/// A line's conversation is written under `cv` when the client named one, 0 included, and the
+/// key is absent when it did not. Both read back, and so does a line from before the key.
+#[test]
+fn a_line_carries_its_conversation_only_when_the_client_named_one() {
+    let dir = scratch("conversation");
+    let now = crate::now_ms();
+    let tracker = tracker();
+    tracker.attach_ledger(dir.clone(), 90, &[named("alice@example.com")], now);
+    for conversation in [Some(0), Some(77), None] {
+        let record = UsageRecord {
+            session: Some(1),
+            conversation,
+            ..record(now, "claude-opus-5", 10)
+        };
+        tracker.record(0, &record, "alice@example.com", None, None);
+    }
+    assert!(tracker.flush_ledger(), "the writer answered the flush");
+    let text = std::fs::read_to_string(plain_day_path(&dir, ledger_date(now))).expect("a day");
+    let keys: Vec<bool> = text.lines().map(|line| line.contains(r#""cv":"#)).collect();
+    assert_eq!(keys, [true, true, false]);
+    let (lines, malformed) = parse_ledger_day(&dir, ledger_date(now));
+    assert_eq!(malformed, 0);
+    let read: Vec<_> = lines.iter().map(|line| line.cv).collect();
+    assert_eq!(read, [Some(0), Some(77), None]);
     std::fs::remove_dir_all(&dir).log_debug("removing a test directory");
 }

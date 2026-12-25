@@ -1,5 +1,6 @@
 //! The verbs layer, the top of the library: the work behind each `tcr` subcommand.
 
+pub mod cache;
 pub mod cli;
 pub mod codex_route;
 pub mod demo;

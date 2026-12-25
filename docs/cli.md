@@ -2598,6 +2598,59 @@ note: 120 older ledger line(s) carry no provider; filed by model id
 
 ---
 
+## `tcr cache`
+
+`tcr cache [--days N] [--session ID] [--json]`: what the prompt cache cost over the last `N` days
+(default 7, ending today UTC), read from the usage ledger like [`tcr wrap`](#tcr-wrap). It needs no
+running proxy, and its totals are `tcr wrap`'s for the same days. Every dollar is the API list price;
+a subscription is not billed it.
+
+It prints, in order:
+
+- **Where the money went**: cache writes, cache reads, output and fresh input, then the same cost by
+  prompt size (up to 100k tokens, 100k to 200k, over 200k).
+- **Large cache writes by cause**. A write counts when at least 10k tokens were written again. Its cost
+  is what writing them cost beyond reading them.
+
+  | cause | when |
+  |---|---|
+  | idle longer than the cache lives | the gap since the conversation's last request, finish to finish, is over an hour (5 minutes for a 5-minute cache) |
+  | moved to another account | caches belong to one account |
+  | the model changed | caches belong to one model |
+  | an earlier part of the prompt changed | none of the above: same account and model, in time, and the prompt no longer matched |
+  | compacted (normal) | the prompt shrank to less than half and the longer one was not used again |
+  | start of a conversation (normal) | its first request in the period or the 7 days before it, or a small side request within it |
+  | not known | the ledger cannot tell |
+
+  Each write gets one cause. When the cache had expired and the account changed too, the cause is
+  idle, because that cache was gone either way.
+- **Conversations by cost**: the prompt's size at the first request, at its largest and now, what one
+  more request costs at this size (reading the prompt, before new text and output), and after how many
+  requests a fresh start has paid for itself.
+- **The largest rebuilds**, with their time, session and cause.
+- **When a fresh start is cheaper**, by prompt size, on the model of the costliest conversation. It
+  assumes the new conversation starts at 30k tokens written to the 1-hour cache once. It leaves out new
+  text and output, which cost the same either way, and the cost of writing a handoff note.
+
+The two lists show ten rows each. `--session ID` reports one session and lists every conversation and
+rebuild in it.
+
+**Causes are known only from the day a tcr with this command serves your requests.** A Claude Code
+session and its subagents share one session number, so tcr records which conversation each request
+belongs to (`cv`, [configuration.md](configuration.md#pricing-and-usageretentiondays)). Older lines do
+not have it and cannot be split afterwards: a large write there reads "not known", and a conversation
+is listed as `?`, a run of requests of which each read exactly what an earlier one had cached. The
+report says from which day causes are known. `--json` has the same as `causesKnownFrom`, `null` when
+no request names its conversation, beside `requestsNamingConversation`.
+
+Example (fake data):
+
+```
+EXAMPLE
+```
+
+---
+
 ## `tcr update`
 
 Self-update. One flag, `--force`: rebuild or reinstall even when the source reports it is

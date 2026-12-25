@@ -909,6 +909,66 @@ fn stable_session_key(
     prefix_session_key(system, tools).map(|key| (key, SessionKind::Prefix))
 }
 
+/// The header in which Claude Code names the subagent a request belongs to. Its main
+/// conversation sends none.
+const CLAUDE_CODE_AGENT_HEADER: &str = "x-claude-code-agent-id";
+
+/// The first Claude Code release whose subagents send [`CLAUDE_CODE_AGENT_HEADER`]
+/// (its changelog, 2.1.139). Before it, a request without the header may be either.
+const CLAUDE_CODE_NAMES_AGENTS_SINCE: (u32, u32, u32) = (2, 1, 139);
+
+/// Which conversation of its session a request belongs to, for the usage ledger's `cv`: 0 for
+/// the main one, a short hash of the agent id for a subagent's. `None` when that cannot be
+/// told: the session key does not come from one client session (a team's API key, a hashed
+/// prompt), or the client is not one that names its subagents.
+///
+/// A Codex session id already names one conversation, so its requests are all 0. Accounting
+/// only: nothing routes on it.
+fn conversation_key(
+    headers: &HeaderMap,
+    body: &crate::records::request_body::RequestBody,
+    session_key: Option<u64>,
+    path: &str,
+) -> Option<u32> {
+    const MAIN: u32 = 0;
+    let session = session_key?;
+    match Provider::of_path(path) {
+        Provider::Codex => codex_session_id(headers).map(|_| MAIN),
+        Provider::Anthropic => {
+            if stable_hash("uid:", body.affinity_user_id()?) != session {
+                return None;
+            }
+            let agent = headers
+                .get(CLAUDE_CODE_AGENT_HEADER)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            match agent {
+                Some(id) => Some((stable_hash("agent:", id) as u32).max(1)),
+                None => claude_code_version(headers)
+                    .is_some_and(|version| version >= CLAUDE_CODE_NAMES_AGENTS_SINCE)
+                    .then_some(MAIN),
+            }
+        }
+    }
+}
+
+/// The version in a `claude-cli/<major>.<minor>.<patch> (...)` user agent.
+fn claude_code_version(headers: &HeaderMap) -> Option<(u32, u32, u32)> {
+    let agent = headers.get(USER_AGENT)?.to_str().ok()?;
+    let version = agent
+        .strip_prefix("claude-cli/")?
+        .split_whitespace()
+        .next()?;
+    let mut parts = version.split('.').map(|part| {
+        let digits = part
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(part.len());
+        part[..digits].parse().ok()
+    });
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
 /// Path of the read-only live-status endpoint [`status_handler`] serves.
 ///
 /// The `_tcr/` prefix is what makes the route safe to add to a transparent
@@ -4140,6 +4200,7 @@ async fn handle_request(
         },
         None => (None, SessionKind::Fallback),
     };
+    let conversation = conversation_key(&req_headers, &request, session_key, &path);
     timing.describe(request_model.as_deref(), session_key);
 
     // Whether THIS request asked Anthropic's cache for the extended 1h window, read
@@ -5875,6 +5936,7 @@ async fn handle_request(
                 account_name: account_name.clone(),
                 path: path.clone(),
                 session_key,
+                conversation,
                 wire_session_id: wire_session_id.clone(),
                 request_model: request_model.clone(),
                 extended_ttl,
@@ -6211,6 +6273,7 @@ async fn handle_request(
                     account_name: account_name.clone(),
                     path: path.clone(),
                     session_key,
+                    conversation,
                     wire_session_id: wire_session_id.clone(),
                     request_model: request_model.clone(),
                     extended_ttl,

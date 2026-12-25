@@ -118,6 +118,10 @@ enum Command {
     /// usage ledger — cost, tokens, cache-hit ratio, by model/account/day, and
     /// the busiest sessions.
     Wrap(WrapArgs),
+    /// Print what the prompt cache cost over the last N days (default 7), read from the
+    /// usage ledger: where the money went, which conversations grew large, which rebuilt
+    /// their cache and why, and when starting fresh is cheaper.
+    Cache(CacheArgs),
     /// Self-update: `git pull --ff-only` + `cargo build --release` in the checkout.
     Update(UpdateArgs),
     /// Render the TUI against fake accounts (for a sanitized README screenshot).
@@ -686,6 +690,24 @@ struct WrapArgs {
 }
 
 #[derive(clap::Args)]
+struct CacheArgs {
+    /// Path to the config file, consulted only for pricing overrides, never
+    /// for accounts.
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// How many days back to report, ending today (UTC).
+    #[arg(long, default_value_t = 7)]
+    days: u32,
+    /// Report one session only, with every conversation and every rebuild in it. The number
+    /// is the one this command and `tcr wrap` print.
+    #[arg(long, value_name = "ID")]
+    session: Option<u64>,
+    /// Emit the report as one JSON object instead of plain text.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
 struct UpdateArgs {
     /// Rebuild even when `git pull` reports the checkout is already up to date.
     #[arg(long)]
@@ -953,6 +975,7 @@ async fn run_main() -> anyhow::Result<()> {
         }
         Some(Command::List(args)) => run_list(args).await,
         Some(Command::Wrap(args)) => run_wrap(args),
+        Some(Command::Cache(args)) => run_cache(args),
         Some(Command::Update(args)) => update::run_update(args.force),
         Some(Command::Demo) => demo::run_demo().await.map_err(anyhow::Error::from),
         Some(Command::Ui) => run_ui(),
@@ -1328,6 +1351,12 @@ async fn run_list(args: ListArgs) -> anyhow::Result<()> {
 fn run_wrap(args: WrapArgs) -> anyhow::Result<()> {
     let config_path = args.config.unwrap_or_else(config::default_path);
     cli::wrap(&config_path, args.days, args.json)
+}
+
+/// `tcr cache [--days N] [--session ID] [--json]`: what the prompt cache cost.
+fn run_cache(args: CacheArgs) -> anyhow::Result<()> {
+    let config_path = args.config.unwrap_or_else(config::default_path);
+    cli::cache(&config_path, args.days, args.session, args.json)
 }
 
 /// `tcr ui` — open TcrBar, the macOS menu-bar app.
