@@ -138,11 +138,7 @@ impl ServedTurn {
             self.session_key,
             || self.extended_ttl,
         );
-        record.conversation = self.conversation.filter(|_| {
-            !crate::broken_for(
-                "a_subagents_request_is_written_to_the_ledger_as_its_own_conversation",
-            )
-        });
+        record.conversation = self.conversation;
         tracing::info!(
             account = self.account_name.as_deref().unwrap_or("?"),
             account_index = self.idx,

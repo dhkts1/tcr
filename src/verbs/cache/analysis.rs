@@ -89,14 +89,7 @@ impl Row<'_> {
         Some(Parts {
             input: nanos(self.input, rates.input),
             // Each length is rounded on its own, as a price table bills it.
-            writes: nanos(
-                self.write_5m,
-                if crate::broken_for("totals_equal_wraps") {
-                    rates.write_1h
-                } else {
-                    rates.write_5m
-                },
-            ) + nanos(self.write_1h, rates.write_1h),
+            writes: nanos(self.write_5m, rates.write_5m) + nanos(self.write_1h, rates.write_1h),
             reads: nanos(self.read, rates.read),
             output: nanos(self.output, rates.output),
         })
@@ -112,14 +105,7 @@ impl Row<'_> {
         }
         let write = (self.write_5m as f64 * rates.write_5m + self.write_1h as f64 * rates.write_1h)
             / written as f64;
-        Some(nanos(
-            tokens,
-            if crate::broken_for("a_rebuild_is_priced_at_the_write_rate_less_the_read_rate") {
-                write
-            } else {
-                (write - rates.read).max(0.0)
-            },
-        ))
+        Some(nanos(tokens, (write - rates.read).max(0.0)))
     }
 }
 
@@ -334,14 +320,7 @@ pub fn payback_requests(size: u64, rates: &Rates, one_hour: bool) -> Option<u64>
         return None;
     }
     let extra = FRESH_START_TOKENS as f64 * (write - rates.read).max(0.0);
-    Some(
-        (extra / saved).floor() as u64
-            + if crate::broken_for("a_fresh_start_pays_back_at_the_first_cheaper_request") {
-                2
-            } else {
-                1
-            },
-    )
+    Some((extra / saved).floor() as u64 + 1)
 }
 
 /// The part of a session whose cached lengths can be compared: one model on one account, in one
@@ -407,13 +386,7 @@ fn link_rows(rows: &[Row<'_>]) -> (Vec<Link>, Vec<usize>) {
                 .then(|| {
                     // A conversation served by an older build has no number in its earlier rows.
                     ends.get(&(key, row.read))
-                        .or_else(|| {
-                            ends.get(&(unnamed, row.read)).filter(|_| {
-                                !crate::broken_for(
-                                    "a_conversation_carries_over_from_lines_written_before_the_key",
-                                )
-                            })
-                        })
+                        .or_else(|| ends.get(&(unnamed, row.read)))
                         .copied()
                 })
                 .flatten();
@@ -474,28 +447,16 @@ fn judge(row: &Row<'_>, model_before: &str, before: &Chain, lives_on: bool) -> (
         return if lives_on {
             (all(Cause::Start), false)
         } else if same_model {
-            (
-                all(Cause::Compacted),
-                !crate::broken_for("a_prompt_that_shrank_for_good_was_compacted"),
-            )
+            (all(Cause::Compacted), true)
         } else {
             (all(Cause::NotKnown), true)
         };
     }
     let gap = row.at_ms - before.at_ms;
-    let expired = !lives_on
-        && gap
-            > before.lives_ms.unwrap_or(ONE_HOUR_MS)
-                * if crate::broken_for("an_idle_gap_longer_than_the_cache_lives_is_idle") {
-                    2
-                } else {
-                    1
-                };
+    let expired = !lives_on && gap > before.lives_ms.unwrap_or(ONE_HOUR_MS);
     let cause = if expired {
         Cause::Idle
-    } else if before.account != row.account
-        && !crate::broken_for("a_move_to_another_account_is_named_unless_the_cache_had_expired")
-    {
+    } else if before.account != row.account {
         Cause::AccountChanged
     } else if lives_on {
         // The cache it did not read was still good, so nothing was rebuilt for the
@@ -504,11 +465,7 @@ fn judge(row: &Row<'_>, model_before: &str, before: &Chain, lives_on: bool) -> (
     } else if before.lives_ms.is_none() && gap > FIVE_MINUTES_MS {
         // Whether that cache was still alive depends on a lifetime no row gave.
         Cause::NotKnown
-    } else if !same_model
-        && !crate::broken_for(
-            "a_model_change_is_named_and_a_side_request_on_another_model_is_not_one",
-        )
-    {
+    } else if !same_model {
         Cause::ModelChanged
     } else {
         Cause::PromptChanged
@@ -543,9 +500,7 @@ pub fn analyze(rows: &mut [Row<'_>]) -> Report {
         let cost = row.cost();
         if row.counted {
             requests += 1;
-            unpriced_requests += u64::from(
-                cost.is_none() && !crate::broken_for("unpriced_requests_are_not_shown_as_free"),
-            );
+            unpriced_requests += u64::from(cost.is_none());
             naming += u64::from(row.conversation.is_some());
             let band = &mut bands[SizeBand::of(row.prompt()) as usize];
             band.0 += 1;
@@ -555,13 +510,7 @@ pub fn analyze(rows: &mut [Row<'_>]) -> Report {
             }
         }
 
-        let named = row.session.zip(
-            if crate::broken_for("interleaved_conversations_are_not_rebuilds") {
-                Some(0)
-            } else {
-                row.conversation
-            },
-        );
+        let named = row.session.zip(row.conversation);
         let main = named.and_then(|key| current.get(&key).copied());
         // Whether an unnamed row of this session came earlier; `None` for a new session.
         let seen = row
@@ -613,15 +562,7 @@ pub fn analyze(rows: &mut [Row<'_>]) -> Report {
                 } else {
                     let cause = match (seen, row.conversation) {
                         (None, _) | (Some(false), Some(_)) => Cause::Start,
-                        _ => {
-                            if crate::broken_for(
-                                "a_line_without_a_conversation_is_never_given_a_cause",
-                            ) {
-                                Cause::Start
-                            } else {
-                                Cause::NotKnown
-                            }
-                        }
+                        _ => Cause::NotKnown,
                     };
                     let tokens = row.written();
                     (Verdict { cause, tokens }, true)
