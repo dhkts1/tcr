@@ -99,13 +99,18 @@ fn build_report(
     let mut lines: Vec<(bool, LedgerLine)> = Vec::new();
     for (index, date) in dates.iter().enumerate() {
         let (day, malformed) = usage::parse_ledger_day(dir, *date);
-        let counted = index >= context;
+        let counted = index >= context
+            || crate::broken_for("days_before_the_period_are_context_and_not_counted");
         if counted {
             malformed_lines += malformed;
         }
         lines.extend(
             day.into_iter()
-                .filter(|line| session.is_none() || line.s == session)
+                .filter(|line| {
+                    session.is_none()
+                        || line.s == session
+                        || crate::broken_for("one_session_lists_all_of_its_own_and_nothing_else")
+                })
                 .map(|line| (counted, line)),
         );
     }

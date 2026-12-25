@@ -946,7 +946,12 @@ fn conversation_key(
             match agent {
                 Some(id) => Some((stable_hash("agent:", id) as u32).max(1)),
                 None => claude_code_version(headers)
-                    .is_some_and(|version| version >= CLAUDE_CODE_NAMES_AGENTS_SINCE)
+                    .is_some_and(|version| {
+                        version >= CLAUDE_CODE_NAMES_AGENTS_SINCE
+                            || crate::broken_for(
+                                "conversation_key_tells_a_subagent_from_its_session",
+                            )
+                    })
                     .then_some(MAIN),
             }
         }

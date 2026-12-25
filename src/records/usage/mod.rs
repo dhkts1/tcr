@@ -929,7 +929,12 @@ impl UsageTracker {
                 p: (!record.provider.is_anthropic()).then(|| record.provider.as_str().to_string()),
                 m: record.model.clone(),
                 s: record.session,
-                cv: record.conversation,
+                cv: record.conversation.filter(|cv| {
+                    *cv != 0
+                        || !crate::broken_for(
+                            "a_line_carries_its_conversation_only_when_the_client_named_one",
+                        )
+                }),
                 i: record.input,
                 c5: record.cache_5m,
                 c1: record.cache_1h,
