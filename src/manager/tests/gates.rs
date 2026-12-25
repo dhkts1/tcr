@@ -1151,7 +1151,7 @@ fn an_all_rejected_codex_fleet_is_timed_on_its_stored_windows_then_its_holds() {
 #[test]
 fn a_new_limit_applies_after_the_clock_moved_back() {
     let now_ms = crate::now_ms();
-    let usd = |amount| DailyUsd::try_from(amount).expect("a limit");
+    let usd = |amount| config::DailyUsd::try_from(amount).expect("a limit");
     let mut runtime = AccountRuntime::from_config(&account("a", 0), false);
     runtime.mark_spend(usd(1.0), false, 2_000_000_000, now_ms + 7_200_000, now_ms);
     assert!(runtime.spend_held_until_ms(now_ms).is_some(), "the control");
@@ -1175,7 +1175,7 @@ fn a_locked_account_at_its_limit_keeps_a_conversation_pinned_to_it() {
     let manager = build_manager(config, counting_refresher());
     let now = OffsetDateTime::now_utc();
     let now_ms = crate::now_ms();
-    let limit = DailyUsd::try_from(1.0).expect("a limit");
+    let limit = config::DailyUsd::try_from(1.0).expect("a limit");
     manager.accounts.write().expect("accounts")[0].mark_spend(
         limit,
         false,
