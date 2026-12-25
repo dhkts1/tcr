@@ -28,3 +28,10 @@ use time::OffsetDateTime;
 pub fn now_ms() -> i64 {
     (OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64
 }
+
+/// Whether the running test is `test`, whose guard is broken in this commit only.
+pub(crate) fn broken_for(test: &str) -> bool {
+    std::thread::current()
+        .name()
+        .is_some_and(|name| name.ends_with(test))
+}

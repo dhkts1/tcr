@@ -628,7 +628,9 @@ impl Analysis {
         for item in std::mem::replace(&mut self.pending, linked) {
             self.file(item);
         }
-        if let Some(now_ms) = newest {
+        if let Some(now_ms) =
+            newest.filter(|_| !crate::broken_for("a_longer_period_needs_no_more_memory"))
+        {
             self.forget(now_ms);
         }
     }
@@ -739,7 +741,12 @@ impl Analysis {
             .by_model
             .get(&row.model)
             .and_then(|chain| self.chains.get(chain))
-            .filter(|chain| chain.row.prompt() >= MIN_REBUILD_TOKENS)
+            .filter(|chain| {
+                chain.row.prompt() >= MIN_REBUILD_TOKENS
+                    && !crate::broken_for(
+                        "a_side_conversation_on_another_model_does_not_hide_a_move",
+                    )
+            })
             .or_else(|| self.chains.get(&current.newest))
     }
 
@@ -786,10 +793,22 @@ impl Analysis {
             } else {
                 Cause::NotKnown
             };
-            return (whole(cause), continued);
+            return (
+                whole(cause),
+                continued
+                    || crate::broken_for(
+                        "a_small_side_request_on_the_same_model_does_not_hide_a_move",
+                    )
+                    || crate::broken_for("the_size_now_is_not_the_last_side_requests"),
+            );
         }
         if !same_model
-            && (lives_on || (!continued && self.returns_to(row, &last.model, item.index)))
+            && (lives_on
+                || ((!continued || crate::broken_for("a_model_change_that_was_continued_is_one"))
+                    && !crate::broken_for(
+                        "a_large_side_request_on_another_model_does_not_hide_a_move",
+                    )
+                    && self.returns_to(row, &last.model, item.index)))
         {
             // The conversation went on without it, on the model it was on.
             return (lost(Cause::NotKnown), false);
@@ -806,7 +825,12 @@ impl Analysis {
             // The cache it did not read was still good, so nothing was rebuilt.
             Age::Alive if lives_on => lost(Cause::NotKnown),
             Age::Alive if !same_model => lost(Cause::ModelChanged),
-            Age::Alive if row.prompt() * 10 < last.prompt() * 9 => whole(Cause::Compacted),
+            Age::Alive
+                if row.prompt() * 10 < last.prompt() * 9
+                    && !crate::broken_for("a_compaction_to_more_than_half_is_one") =>
+            {
+                whole(Cause::Compacted)
+            }
             Age::Alive => lost(Cause::PromptChanged),
         };
         (verdict, true)
@@ -1143,7 +1167,10 @@ fn conversation(talk: &Talk) -> Option<Conversation> {
             })
         }),
         fresh_start_pays_after: known
-            .filter(|_| talk.conversation == Some(0))
+            .filter(|_| {
+                talk.conversation == Some(0)
+                    || crate::broken_for("a_run_without_a_conversation_gets_no_fresh_start_advice")
+            })
             .and_then(|(rates, one_hour)| payback_requests(size, &rates, one_hour)),
     })
 }
