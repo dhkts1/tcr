@@ -285,9 +285,11 @@ fn usage_status(row: &AccountStatusRow) -> UsageStatus {
     }
     match parse_token(&row.gate, Gate::Unrecognized) {
         Gate::Login => UsageStatus::ReloginRequired,
-        Gate::Unrecognized | Gate::Refused | Gate::SpendLimit => UsageStatus::Unavailable,
+        Gate::Unrecognized => UsageStatus::Unavailable,
         Gate::Ok
         | Gate::Hold
+        | Gate::Refused
+        | Gate::SpendLimit
         | Gate::FiveHour
         | Gate::SevenDay
         | Gate::FableWeekly
