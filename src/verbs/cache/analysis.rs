@@ -553,22 +553,19 @@ pub fn analyze(rows: &mut [Row<'_>]) -> Report {
                 (Some(chain), Some(verdict), carries_on)
             }
             Link::Opens(chain) => {
-                let (verdict, carries_on) = match main.and_then(|main| {
-                    chains[main]
-                        .as_ref()
-                        .map(|before| (before, last_row[main] > index))
-                }) {
-                    Some((before, lives_on)) => {
-                        judge(row, rows[before.model_row].model, before, lives_on)
-                    }
-                    None => {
-                        let cause = match (seen, row.conversation) {
-                            (None, _) | (Some(false), Some(_)) => Cause::Start,
-                            _ => Cause::NotKnown,
-                        };
-                        let tokens = row.written();
-                        (Verdict { cause, tokens }, true)
-                    }
+                let before = main.and_then(|main| {
+                    let before = chains[main].as_ref()?;
+                    Some((before, last_row[main] > index))
+                });
+                let (verdict, carries_on) = if let Some((before, lives_on)) = before {
+                    judge(row, rows[before.model_row].model, before, lives_on)
+                } else {
+                    let cause = match (seen, row.conversation) {
+                        (None, _) | (Some(false), Some(_)) => Cause::Start,
+                        _ => Cause::NotKnown,
+                    };
+                    let tokens = row.written();
+                    (Verdict { cause, tokens }, true)
                 };
                 (Some(chain), Some(verdict), carries_on)
             }
