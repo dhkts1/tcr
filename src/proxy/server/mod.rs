@@ -1694,6 +1694,9 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServeOutcome> {
     let control_account = manager.control_name();
     let control_pooled = manager.control_pooled();
     let control_identity = manager.control_identity().as_str();
+    // Default OFF, and on it changes whose limits a `codex` client reads
+    // (`Config::codex_pooled_usage_enabled`), so the running process says which way it read it.
+    let codex_pooled_usage = manager.codex_pooled_usage_enabled();
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         sha = build_info::SHA,
@@ -1716,6 +1719,7 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServeOutcome> {
         control_account,
         control_pooled,
         control_identity,
+        codex_pooled_usage,
         "server started"
     );
 

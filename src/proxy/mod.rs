@@ -4054,6 +4054,21 @@ async fn handle_request(
         },
     };
     if let Some(mode) = relay {
+        //     One relayed call may be answered by the pool instead: a Codex client's own
+        //     usage read, when `codexPooledUsage` is on ([`pooled_codex_usage`]). The
+        //     read must carry the client's bearer, so a call that came without one still
+        //     leaves without one, and must name no routing of its own. `None` from it is
+        //     "relay as before".
+        if mode == RelayMode::ClientCredential
+            && method == Method::GET
+            && path == crate::base::provider::CODEX_USAGE_PATH
+            && client_bearer.is_some()
+            && !names_codex_routing(&req_headers)
+            && manager.codex_pooled_usage_enabled()
+            && let Some(answer) = pooled_codex_usage(&manager, &path_and_query, &req_headers).await
+        {
+            return answer;
+        }
         return relay_upstream(
             &manager,
             mode,
@@ -6951,6 +6966,85 @@ static RELAY_CLIENT: std::sync::LazyLock<crate::clients::wake::SleepAwareClient<
             build_relay_client(relay_client_builder())
         })
     });
+
+/// A Codex client's own usage read (`GET /backend-api/wham/usage`), answered by an account
+/// the pool can serve from. Why, and why it is opt-in:
+/// [`config::Config::codex_pooled_usage_enabled`].
+///
+/// The account is the first one [`Manager::routing_candidates`] names for a new Codex model
+/// call: the same read-only question `tcr routing` asks, so this answer and the routing
+/// document cannot disagree about whether the pool can serve. The read leaves the way a
+/// pooled model call does ([`build_codex_upstream_headers`]: the pooled bearer with its own
+/// account's id) and comes back the way one does ([`ServedBy::PooledAccount`]: the body, and
+/// none of the serving account's quota headers).
+///
+/// It spends nothing the rotation owns, as a relay spends nothing: no `select`, no in-flight
+/// slot, no throttle token, no pin, no `record_served`. The usage endpoint runs no inference.
+///
+/// `None` hands the read back to the client-credential relay, so the client's own login
+/// answers as it does with the key off. That is every case in which no pooled account's
+/// usage can be read: no account can serve, the one that can has no usable token, the
+/// backend refused the pooled read, or the read failed in transport. A refusal is never
+/// forwarded: it describes the pooled login, and the client would read it as its own.
+async fn pooled_codex_usage(
+    manager: &Manager,
+    path_and_query: &str,
+    req_headers: &HeaderMap,
+) -> Option<Response> {
+    let provider = Provider::Codex;
+    let found = manager.routing_candidates(
+        OffsetDateTime::now_utc(),
+        None,
+        crate::base::provider::CODEX_RESPONSES_PATH,
+    );
+    found.pass?;
+    let idx = *found.accounts.first()?;
+    manager.ensure_fresh(idx).await;
+    if manager.account_status(idx) == Some(AccountStatus::Error) {
+        return None;
+    }
+    let token = manager.access_token(idx)?;
+    let id = manager.codex_account_id(idx);
+    let headers = build_codex_upstream_headers(req_headers, &token, id.as_deref());
+    let client = relay_client()?;
+    let url = format!("{}{}", manager.upstream_for(provider), path_and_query);
+    let account = manager.account_name(idx).unwrap_or_default();
+    let resp = match client.get(&url).headers(headers).send().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            tracing::info!(
+                account = %account,
+                error = ?err,
+                "pooled usage read failed in transport; relaying on the client's own login"
+            );
+            return None;
+        }
+    };
+    let status = resp.status();
+    if !status.is_success() {
+        tracing::info!(
+            account = %account,
+            status = status.as_u16(),
+            "pooled usage read refused; relaying on the client's own login"
+        );
+        return None;
+    }
+    let up_headers = resp.headers().clone();
+    let Ok(bytes) = read_capped_body(resp.bytes_stream(), MAX_BODY_BYTES).await else {
+        tracing::info!(
+            account = %account,
+            "pooled usage read's body could not be read; relaying on the client's own login"
+        );
+        return None;
+    };
+    tracing::debug!(account = %account, "usage read answered by a pooled account");
+    Some(build_response(
+        status,
+        &up_headers,
+        Body::from(bytes),
+        ServedBy::PooledAccount,
+    ))
+}
 
 /// Forward a request upstream WITHOUT touching account rotation — see the `1c`
 /// block in [`handle`] for which requests land here and why.

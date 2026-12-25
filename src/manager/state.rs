@@ -63,6 +63,14 @@ impl Manager {
             .cache_ttl_rewrite_enabled()
     }
 
+    /// See [`crate::base::config::Config::codex_pooled_usage_enabled`].
+    pub fn codex_pooled_usage_enabled(&self) -> bool {
+        self.config
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .codex_pooled_usage_enabled()
+    }
+
     /// See [`crate::base::config::Config::divert_budget`].
     pub fn divert_budget(&self) -> u32 {
         self.config

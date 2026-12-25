@@ -287,11 +287,15 @@ impl Drop for Server {
 /// key and the first in the file, alice, takes the first turn; once she has served, the unpinned
 /// pick is bob. So a second turn that stays on alice is the `session-id` pin and nothing else.
 /// With bob a priority behind, alice wins every pick and step 2 passes with the pin deleted.
-fn write_config(path: &Path, port: u16, upstream: &str, codex_upstream: &str) {
+///
+/// `extra_keys` is written into the top level as it is: nothing, or whole members each ending
+/// in a comma (`"codexPooledUsage": true,`).
+fn write_config(path: &Path, port: u16, upstream: &str, codex_upstream: &str, extra_keys: &str) {
     std::fs::write(path, format!(r#"{{
   "proxy": {{ "port": {port} }},
   "upstream": "{upstream}",
   "codexUpstream": "{codex_upstream}",
+  {extra_keys}
   "sessionAffinity": true,
   "quotaProbeSeconds": 0,
   "accounts": [
@@ -313,11 +317,17 @@ fn write_config(path: &Path, port: u16, upstream: &str, codex_upstream: &str) {
 /// for a sibling `codex_e2e` server, serving the same fleet, could pass a test it never ran.
 /// `RUST_LOG` is pinned because the line is logged at info.
 async fn start_server(upstream: &str, codex_upstream: &str) -> Server {
+    start_server_configured(upstream, codex_upstream, "").await
+}
+
+/// [`start_server`] with `extra_keys` in the config's top level ([`write_config`]).
+async fn start_server_configured(upstream: &str, codex_upstream: &str, extra_keys: &str) -> Server {
     start_server_with_first_port(
         upstream,
         codex_upstream,
         dead_port(),
         tempfile::tempdir().unwrap(),
+        extra_keys,
     )
     .await
 }
@@ -327,6 +337,7 @@ async fn start_server_with_first_port(
     codex_upstream: &str,
     mut port: u16,
     home: tempfile::TempDir,
+    extra_keys: &str,
 ) -> Server {
     // Reserving then releasing an ephemeral port races every concurrently booting stub.
     // Retry only an exited child that never advertised its own successful bind; never replace
@@ -340,7 +351,7 @@ async fn start_server_with_first_port(
             .join(".config")
             .join(tcr::base::paths::CONFIG_FILE);
         std::fs::create_dir_all(config.parent().unwrap()).unwrap();
-        write_config(&config, port, upstream, codex_upstream);
+        write_config(&config, port, upstream, codex_upstream, extra_keys);
         let log = std::fs::File::create(home.path().join(SERVER_LOG)).unwrap();
         let mut command = scratch_tcr(home.path());
         command
@@ -413,7 +424,7 @@ async fn a_codex_test_server_retries_a_port_claimed_before_its_child_bound() {
             .unwrap();
         }
         let server =
-            start_server_with_first_port(&upstream, &codex_upstream, occupied_port, home).await;
+            start_server_with_first_port(&upstream, &codex_upstream, occupied_port, home, "").await;
         assert_ne!(server.port, occupied_port);
         assert_eq!(incumbent.local_addr().unwrap().port(), occupied_port);
         assert!(std::net::TcpListener::bind(("127.0.0.1", occupied_port)).is_err());
@@ -578,6 +589,43 @@ async fn a_codex_turn_is_pooled_pinned_measured_and_relayed_correctly() {
     assert_eq!(bare.account_id, None, "and with no account id");
 
     assert_each_reached_its_own_origin(&ledger);
+}
+
+/// **`codexPooledUsage` in the config file reaches the running server.** With the key set, the
+/// real binary answers a `codex` client's usage read with a pooled account's usage: the read
+/// reaches the Codex origin on alice's bearer and id, the first Codex account that can serve,
+/// the client receives the body the origin sent, and the boot line names the knob. Without the
+/// key the same read is relayed on the client's own bearer, which step 5 of
+/// `a_codex_turn_is_pooled_pinned_measured_and_relayed_correctly` holds.
+///
+/// Watched red: read another key name in `Config::codex_pooled_usage_enabled` and the read
+/// arrives on `Bearer client-own` with the client's own account id.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_codex_usage_read_is_answered_by_the_pool_when_the_config_asks() {
+    let (upstream, codex_upstream, ledger) = spawn_origins().await;
+    let server =
+        start_server_configured(&upstream, &codex_upstream, r#""codexPooledUsage": true,"#).await;
+
+    let resp = client()
+        .get(format!("{}/backend-api/wham/usage", server.base()))
+        .header("authorization", "Bearer client-own")
+        .header("chatgpt-account-id", "99999999-9999-4999-8999-999999999999")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.text().await.unwrap(), WHAM_USAGE);
+    let read = ledger.last();
+    assert_eq!(read.origin, CODEX_ORIGIN);
+    assert_eq!(read.path, "/backend-api/wham/usage");
+    assert_eq!(read.authorization.as_deref(), Some("Bearer at-alice"));
+    assert_eq!(read.account_id.as_deref(), Some(ACCOUNT_ID_A));
+    assert!(
+        server.log().contains("codex_pooled_usage=true"),
+        "the boot line names the knob: {}",
+        server.log()
+    );
 }
 
 /// Watched red: drop the provider check in `manager::select::eligible` and the second

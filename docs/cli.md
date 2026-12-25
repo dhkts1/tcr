@@ -1865,7 +1865,9 @@ pooled response has its per-account `x-codex-*` quota headers stripped, because 
 whichever account served that one request, so `codex`'s in-session limit line goes blank.
 `codex`'s own usage call (`/backend-api/wham/usage`) is relayed on the client's own login, so its
 `/status` shows that login's limits, not the serving account's. The pool's limits are in TcrBar
-and `tcr status`.
+and `tcr status`. Setting `codexPooledUsage` answers that call with the usage of an account the
+pool can serve from, for a client that holds its work back while the reading says spent
+([configuration.md](configuration.md#codexpooledusage-whose-limits-a-codex-client-reads)).
 
 ### The `usage` object on `--json`
 
