@@ -1096,6 +1096,7 @@ async fn first_run_import_stops_when_another_process_imported_first() {
         refresh_token: Some("rt-fake-second".to_string()),
         expires_at: Some(4_102_444_800_000),
         subscription_type: Some("max".to_string()),
+        scopes: Vec::new(),
     };
 
     let outcome = import_claude_code_login(

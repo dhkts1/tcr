@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use tcr::base::config::Config;
+use tcr::clients::claude_code_login::{self, ClaudeCodeLogin};
 use tcr::proxy::{self, GROUP_HEADER_NAME};
 use tcr::verbs::cli::{self, validate_group_label_chars};
 use tcr::verbs::doctor::{no_proxy_entry_exempts, points_at_tcr};
@@ -15,6 +16,7 @@ use super::server::load_config;
 use crate::cmd::tool_env;
 
 mod launch_env;
+mod login_handoff;
 #[cfg(test)]
 mod tests;
 
@@ -220,7 +222,14 @@ pub(crate) async fn run_harness(args: RunArgs) -> anyhow::Result<()> {
         // ONE read of the running proxy's status per launch. It decides the request key (sent
         // only to a server that reports `requestKeyMode`), and, for a config that holds Codex
         // accounts and no Claude one, whether the proxy will refuse this whole session.
-        let live = live_client::fetch_live_status(&config).await;
+        // Beside it, the login a headless `claude` is handed: see `login_handoff`.
+        let (live, login) = tokio::join!(
+            live_client::fetch_live_status(&config),
+            login_for_launch(&args.args),
+        );
+        if let Some(login) = login {
+            login_handoff::apply(&mut cmd, &login, tcr::now_ms());
+        }
         if holds_only_codex(&config)
             && let Ok(payload) = &live
             && let Some(warning) = no_claude_account_warning(port, payload)
@@ -260,6 +269,26 @@ pub(crate) async fn run_harness(args: RunArgs) -> anyhow::Result<()> {
     }
 
     Err(exec_agent(&mut cmd)).context("failed to launch `claude` — is it on PATH?")
+}
+
+/// Claude Code's own login when this launch is one to hand it to
+/// ([`login_handoff::wanted`]). A failed read is said on stderr and the launch goes
+/// on: `claude` then reads its login itself, as it always did.
+async fn login_for_launch(args: &[String]) -> Option<ClaudeCodeLogin> {
+    if !login_handoff::wanted(args, &|name| std::env::var(name).ok()) {
+        return None;
+    }
+    let read = tokio::task::spawn_blocking(claude_code_login::read_login_for_launch)
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|read| read);
+    match read {
+        Ok(login) => login,
+        Err(error) => {
+            eprintln!("[tcr] could not read claude's login to hand it over: {error:#}");
+            None
+        }
+    }
 }
 
 /// Replace this process with the agent, so the terminal's foreground program is

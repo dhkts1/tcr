@@ -1049,3 +1049,59 @@ printf 'nested-codex-pooled\n'
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("nested-codex-pooled"), "stdout={stdout}");
 }
+
+/// A headless `claude` gets its own login from `tcr run`, scopes included, so a Keychain
+/// read that times out on a loaded Mac cannot end it with "Not logged in". An interactive
+/// one is left to read the login itself.
+#[test]
+fn a_headless_claude_is_handed_its_own_login_and_an_interactive_one_is_not() {
+    let scratch = tempfile::tempdir().unwrap();
+    let home = scratch.path();
+    let status = StatusStub::new();
+    let port = status.listener.local_addr().unwrap().port();
+    let config = home.join("config.json");
+    std::fs::write(
+        &config,
+        format!(
+            r#"{{"proxy": {{"port": {port}}}, "claudeCodeImport": false,
+                "accounts": [{{"name": "alice@example.com", "accessToken": "fixture-claude"}}]}}"#
+        ),
+    )
+    .unwrap();
+    let login = home.join("login.json");
+    std::fs::write(
+        &login,
+        r#"{"claudeAiOauth": {"accessToken": "fixture-login", "expiresAt": 4102444800000,
+            "scopes": ["user:inference", "user:mcp_servers"]}}"#,
+    )
+    .unwrap();
+    let claude = home.join("claude");
+    script(
+        &claude,
+        r#"printf '%s|%s' "${CLAUDE_CODE_OAUTH_TOKEN-unset}" "${CLAUDE_CODE_OAUTH_SCOPES-unset}""#,
+    );
+    let launch = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_tcr"))
+            .args(["run", "--config"])
+            .arg(&config)
+            .arg("--")
+            .args(args)
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", "/usr/bin:/bin")
+            .env("SHELL", "/bin/bash")
+            .env("TCR_CLAUDE_BIN", &claude)
+            .env("TCR_CLAUDE_CODE_CREDENTIALS", &login)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{stderr}");
+        assert!(!stderr.contains("fixture-login"), "{stderr}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    assert_eq!(
+        launch(&["-p", "hi"]),
+        "fixture-login|user:inference user:mcp_servers"
+    );
+    assert_eq!(launch(&["--resume"]), "unset|unset");
+}
