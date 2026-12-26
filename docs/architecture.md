@@ -118,6 +118,9 @@ codex   HTTPS_PROXY=http://tcr-codex@127.0.0.1:<port>   CODEX_CA_CERTIFICATE=~/.
   |
   |-- every other /backend-api/ path, wham/usage included
           -> relayed under the client's own bearer, never pooled
+             (one opt-in exception: with codexPooledUsage on, GET wham/usage is answered
+              with the usage of an account the pool can serve from; claudePooledUsage does
+              the same for Claude Code's GET /api/oauth/usage)
 ```
 
 Three details of the `codex` client shape that path. The citations are to

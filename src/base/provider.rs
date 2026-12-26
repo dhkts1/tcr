@@ -57,6 +57,11 @@ pub const CODEX_ROUTING_HEADERS: [&str; 2] =
 pub const CODEX_SESSION_HEADER: &str = "session-id";
 /// The quota probe (`backend-client/src/client/rate_limit_resets.rs:127`). No inference, no cost.
 pub const CODEX_USAGE_PATH: &str = "/backend-api/wham/usage";
+/// Claude's usage read: what Claude Code's `/usage` asks (measured 2026-12-26 on 2.1.358, as
+/// `?cedar_ember=1`) and what the quota probe asks. No inference, no cost.
+pub const CLAUDE_USAGE_PATH: &str = "/api/oauth/usage";
+/// Claude's model call.
+pub const CLAUDE_MESSAGES_PATH: &str = "/v1/messages";
 
 impl Provider {
     /// Every provider, in declaration order: what a server built from this source can store,
@@ -88,7 +93,7 @@ impl Provider {
     /// the client's own key), `/backend-api/codex/responses/anything` is not for Codex.
     pub fn is_inference_path(self, path: &str) -> bool {
         match self {
-            Self::Anthropic => path == "/v1/messages" || path == "/v1/messages/count_tokens",
+            Self::Anthropic => path == CLAUDE_MESSAGES_PATH || path == "/v1/messages/count_tokens",
             Self::Codex => matches!(
                 path,
                 CODEX_RESPONSES_PATH
@@ -97,6 +102,22 @@ impl Provider {
                     | "/backend-api/codex/memories/trace_summarize"
                     | "/backend-api/codex/alpha/search"
             ),
+        }
+    }
+
+    /// Where this provider's client reads how much of its limits is used.
+    pub const fn usage_path(self) -> &'static str {
+        match self {
+            Self::Anthropic => CLAUDE_USAGE_PATH,
+            Self::Codex => CODEX_USAGE_PATH,
+        }
+    }
+
+    /// Where this provider's client sends a model call.
+    pub const fn model_call_path(self) -> &'static str {
+        match self {
+            Self::Anthropic => CLAUDE_MESSAGES_PATH,
+            Self::Codex => CODEX_RESPONSES_PATH,
         }
     }
 

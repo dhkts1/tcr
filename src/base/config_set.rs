@@ -43,7 +43,7 @@ use serde_json::{Map, Value};
 
 use crate::base::config::{self, ConfigError};
 
-/// The eleven top-level keys `tcr config set` writes, each spelled once.
+/// The thirteen top-level keys `tcr config set` writes, each spelled once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingKey {
     SwitchThreshold,
@@ -52,6 +52,8 @@ pub enum SettingKey {
     ResetUrgencyTierHours,
     SessionAffinity,
     ControlPooled,
+    CodexPooledUsage,
+    ClaudePooledUsage,
     AccountThrottle,
     FleetThrottle,
     Pacing,
@@ -61,13 +63,15 @@ pub enum SettingKey {
 
 impl SettingKey {
     /// Every key, in the order `tcr config show` prints them.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
         Self::SwitchThreshold,
         Self::ControlReserve,
         Self::FableWeeklyThreshold,
         Self::ResetUrgencyTierHours,
         Self::SessionAffinity,
         Self::ControlPooled,
+        Self::CodexPooledUsage,
+        Self::ClaudePooledUsage,
         Self::AccountThrottle,
         Self::FleetThrottle,
         Self::Pacing,
@@ -84,6 +88,8 @@ impl SettingKey {
             Self::ResetUrgencyTierHours => "resetUrgencyTierHours",
             Self::SessionAffinity => "sessionAffinity",
             Self::ControlPooled => "controlPooled",
+            Self::CodexPooledUsage => "codexPooledUsage",
+            Self::ClaudePooledUsage => "claudePooledUsage",
             Self::AccountThrottle => "accountThrottle",
             Self::FleetThrottle => "fleetThrottle",
             Self::Pacing => "pacing",
@@ -105,7 +111,11 @@ impl SettingKey {
             Self::ControlReserve => "a share of quota from 0 to 50%, as 5% or 0.05",
             Self::ResetUrgencyTierHours => "a whole number of hours, 0 to turn the tier off",
             Self::UsageRetentionDays => "a whole number of days",
-            Self::SessionAffinity | Self::ControlPooled | Self::Http1Only => "on or off",
+            Self::SessionAffinity
+            | Self::ControlPooled
+            | Self::CodexPooledUsage
+            | Self::ClaudePooledUsage
+            | Self::Http1Only => "on or off",
             Self::AccountThrottle | Self::FleetThrottle => {
                 "two whole numbers of at least 1, the milliseconds between sends and the burst, or off"
             }
@@ -141,6 +151,8 @@ pub enum Setting {
     ResetUrgencyTierHours(u32),
     SessionAffinity(bool),
     ControlPooled(bool),
+    CodexPooledUsage(bool),
+    ClaudePooledUsage(bool),
     /// `None` is the bucket turned off (`{}` in the file).
     AccountThrottle(Option<Throttle>),
     FleetThrottle(Option<Throttle>),
@@ -202,6 +214,12 @@ impl Setting {
             }
             SettingKey::SessionAffinity => Self::SessionAffinity(switch(value).ok_or_else(refuse)?),
             SettingKey::ControlPooled => Self::ControlPooled(switch(value).ok_or_else(refuse)?),
+            SettingKey::CodexPooledUsage => {
+                Self::CodexPooledUsage(switch(value).ok_or_else(refuse)?)
+            }
+            SettingKey::ClaudePooledUsage => {
+                Self::ClaudePooledUsage(switch(value).ok_or_else(refuse)?)
+            }
             SettingKey::Http1Only => Self::Http1Only(switch(value).ok_or_else(refuse)?),
             SettingKey::AccountThrottle => {
                 Self::AccountThrottle(throttle(value).ok_or_else(refuse)?)
@@ -229,6 +247,8 @@ impl Setting {
             Self::ResetUrgencyTierHours(_) => SettingKey::ResetUrgencyTierHours,
             Self::SessionAffinity(_) => SettingKey::SessionAffinity,
             Self::ControlPooled(_) => SettingKey::ControlPooled,
+            Self::CodexPooledUsage(_) => SettingKey::CodexPooledUsage,
+            Self::ClaudePooledUsage(_) => SettingKey::ClaudePooledUsage,
             Self::AccountThrottle(_) => SettingKey::AccountThrottle,
             Self::FleetThrottle(_) => SettingKey::FleetThrottle,
             Self::Pacing(_) => SettingKey::Pacing,
@@ -250,7 +270,11 @@ impl Setting {
             Self::FableWeeklyThreshold(None) => "default".into(),
             Self::FableWeeklyThreshold(Some(f)) => f.to_string(),
             Self::ResetUrgencyTierHours(n) | Self::UsageRetentionDays(n) => n.to_string(),
-            Self::SessionAffinity(b) | Self::ControlPooled(b) | Self::Http1Only(b) => on_off(*b),
+            Self::SessionAffinity(b)
+            | Self::ControlPooled(b)
+            | Self::CodexPooledUsage(b)
+            | Self::ClaudePooledUsage(b)
+            | Self::Http1Only(b) => on_off(*b),
             Self::AccountThrottle(t) | Self::FleetThrottle(t) => bucket(t),
             Self::Pacing(None) => "off".into(),
             Self::Pacing(Some(n)) => n.to_string(),
@@ -291,9 +315,11 @@ impl Setting {
             Self::SwitchThreshold(f) | Self::ControlReserve(f) => number(*f),
             Self::FableWeeklyThreshold(f) => f.and_then(number),
             Self::ResetUrgencyTierHours(n) | Self::UsageRetentionDays(n) => Some(Value::from(*n)),
-            Self::SessionAffinity(b) | Self::ControlPooled(b) | Self::Http1Only(b) => {
-                Some(Value::Bool(*b))
-            }
+            Self::SessionAffinity(b)
+            | Self::ControlPooled(b)
+            | Self::CodexPooledUsage(b)
+            | Self::ClaudePooledUsage(b)
+            | Self::Http1Only(b) => Some(Value::Bool(*b)),
             Self::AccountThrottle(t) | Self::FleetThrottle(t) => Some(bucket(t)),
             // The cap is pacing's one knob here; a `minSpacingMs` already in
             // the file is the operator's and stays. Off removes the key,
@@ -430,6 +456,14 @@ mod tests {
             parsed("controlPooled", "true"),
             Setting::ControlPooled(true)
         );
+        assert_eq!(
+            parsed("codexPooledUsage", "on"),
+            Setting::CodexPooledUsage(true)
+        );
+        assert_eq!(
+            parsed("claudePooledUsage", "off"),
+            Setting::ClaudePooledUsage(false)
+        );
         assert_eq!(parsed("http1Only", "on"), Setting::Http1Only(true));
         assert_eq!(
             parsed("accountThrottle", "350 24"),
@@ -463,6 +497,8 @@ mod tests {
             ("pacing", "4"),
             ("pacing", "off"),
             ("usageRetentionDays", "7"),
+            ("codexPooledUsage", "on"),
+            ("claudePooledUsage", "on"),
             ("http1Only", "on"),
         ] {
             let setting = parsed(key, value);

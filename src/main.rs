@@ -389,7 +389,8 @@ enum ConfigAction {
     /// Keys and values: switchThreshold, controlReserve and
     /// fableWeeklyThreshold take a share (90% or 0.9; fableWeeklyThreshold
     /// also `default`); resetUrgencyTierHours and usageRetentionDays a whole
-    /// number; sessionAffinity, controlPooled and http1Only on or off;
+    /// number; sessionAffinity, controlPooled, codexPooledUsage,
+    /// claudePooledUsage and http1Only on or off;
     /// accountThrottle and fleetThrottle `off` or two numbers, the
     /// milliseconds between sends and the burst; pacing `off` or a count.
     Set(ConfigSetArgs),

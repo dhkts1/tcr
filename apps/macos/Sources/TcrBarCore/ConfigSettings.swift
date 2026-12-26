@@ -45,6 +45,11 @@ public struct ConfigSettings: Decodable, Equatable, Sendable {
     public let sessionAffinity: Bool
     public let controlAccount: String?
     public let controlPooled: Bool
+    /// Whose usage a client's own usage read is answered with: a pooled
+    /// account's when `true`. `false` from a `tcr` too old to say, which does
+    /// not do it.
+    public let codexPooledUsage: Bool
+    public let claudePooledUsage: Bool
     public let accountThrottle: ConfigThrottle?
     public let fleetThrottle: ConfigThrottle?
     public let pacing: ConfigPacing?
@@ -64,7 +69,9 @@ public struct ConfigSettings: Decodable, Equatable, Sendable {
         configPath: String, switchThreshold: Double, controlReserve: Double,
         fableWeeklyThreshold: Double, fableWeeklyThresholdFollows: Bool = false,
         resetUrgencyTierHours: Int, sessionAffinity: Bool,
-        controlAccount: String?, controlPooled: Bool, accountThrottle: ConfigThrottle?,
+        controlAccount: String?, controlPooled: Bool,
+        codexPooledUsage: Bool = false, claudePooledUsage: Bool = false,
+        accountThrottle: ConfigThrottle?,
         fleetThrottle: ConfigThrottle?, pacing: ConfigPacing?, usageRetentionDays: Int,
         http1Only: Bool, running: ConfigSettings? = nil
     ) {
@@ -77,6 +84,8 @@ public struct ConfigSettings: Decodable, Equatable, Sendable {
         self.sessionAffinity = sessionAffinity
         self.controlAccount = controlAccount
         self.controlPooled = controlPooled
+        self.codexPooledUsage = codexPooledUsage
+        self.claudePooledUsage = claudePooledUsage
         self.accountThrottle = accountThrottle
         self.fleetThrottle = fleetThrottle
         self.pacing = pacing
@@ -88,6 +97,7 @@ public struct ConfigSettings: Decodable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case configPath, switchThreshold, controlReserve, fableWeeklyThreshold
         case fableWeeklyThresholdFollows, resetUrgencyTierHours, sessionAffinity
+        case codexPooledUsage, claudePooledUsage
         case controlAccount, controlPooled, accountThrottle, fleetThrottle, pacing
         case usageRetentionDays, http1Only, running
     }
@@ -104,6 +114,8 @@ public struct ConfigSettings: Decodable, Equatable, Sendable {
         sessionAffinity = try c.decode(Bool.self, forKey: .sessionAffinity)
         controlAccount = try c.decodeIfPresent(String.self, forKey: .controlAccount)
         controlPooled = try c.decode(Bool.self, forKey: .controlPooled)
+        codexPooledUsage = try c.decodeIfPresent(Bool.self, forKey: .codexPooledUsage) ?? false
+        claudePooledUsage = try c.decodeIfPresent(Bool.self, forKey: .claudePooledUsage) ?? false
         accountThrottle = try c.decodeIfPresent(ConfigThrottle.self, forKey: .accountThrottle)
         fleetThrottle = try c.decodeIfPresent(ConfigThrottle.self, forKey: .fleetThrottle)
         pacing = try c.decodeIfPresent(ConfigPacing.self, forKey: .pacing)
@@ -130,6 +142,8 @@ public struct ConfigSettings: Decodable, Equatable, Sendable {
             (SettingsRowBadge.resetUrgencyTier, resetUrgencyTierHours != running.resetUrgencyTierHours),
             (SettingsRowBadge.sessionAffinity, sessionAffinity != running.sessionAffinity),
             (SettingsRowBadge.controlPooled, controlPooled != running.controlPooled),
+            (SettingsRowBadge.codexPooledUsage, codexPooledUsage != running.codexPooledUsage),
+            (SettingsRowBadge.claudePooledUsage, claudePooledUsage != running.claudePooledUsage),
             (SettingsRowBadge.accountThrottle, accountThrottle != running.accountThrottle),
             (SettingsRowBadge.fleetThrottle, fleetThrottle != running.fleetThrottle),
             (SettingsRowBadge.pacing, pacing != running.pacing),
@@ -240,7 +254,7 @@ public enum ConfigSettingsFormat {
     }
 
     /// The row text for one Rotation or Limits key (``SettingsRowBadge``),
-    /// or `nil` for a key that is not one of those twelve.
+    /// or `nil` for a key that is not one of those fourteen.
     public static func text(for key: String, in settings: ConfigSettings) -> String? {
         switch key {
         case SettingsRowBadge.switchThreshold: return percent(settings.switchThreshold)
@@ -251,6 +265,8 @@ public enum ConfigSettingsFormat {
         case SettingsRowBadge.sessionAffinity: return onOff(settings.sessionAffinity)
         case SettingsRowBadge.controlAccount: return controlAccount(settings.controlAccount)
         case SettingsRowBadge.controlPooled: return onOff(settings.controlPooled)
+        case SettingsRowBadge.codexPooledUsage: return onOff(settings.codexPooledUsage)
+        case SettingsRowBadge.claudePooledUsage: return onOff(settings.claudePooledUsage)
         case SettingsRowBadge.accountThrottle: return throttle(settings.accountThrottle)
         case SettingsRowBadge.fleetThrottle: return throttle(settings.fleetThrottle)
         case SettingsRowBadge.pacing: return pacing(settings.pacing)
@@ -260,13 +276,14 @@ public enum ConfigSettingsFormat {
         }
     }
 
-    /// The twelve keys ``text(for:in:)`` answers, in the order the pane draws
+    /// The fourteen keys ``text(for:in:)`` answers, in the order the pane draws
     /// them.
     public static let keys: [String] = [
         SettingsRowBadge.switchThreshold, SettingsRowBadge.controlReserve,
         SettingsRowBadge.fableWeeklyThreshold, SettingsRowBadge.resetUrgencyTier,
         SettingsRowBadge.sessionAffinity, SettingsRowBadge.controlAccount,
-        SettingsRowBadge.controlPooled, SettingsRowBadge.accountThrottle,
+        SettingsRowBadge.controlPooled, SettingsRowBadge.codexPooledUsage,
+        SettingsRowBadge.claudePooledUsage, SettingsRowBadge.accountThrottle,
         SettingsRowBadge.fleetThrottle, SettingsRowBadge.pacing,
         SettingsRowBadge.usageRetentionDays, SettingsRowBadge.http1Only,
     ]
@@ -356,6 +373,8 @@ public enum ConfigSetCommand {
         case SettingsRowBadge.resetUrgencyTier: return "resetUrgencyTierHours"
         case SettingsRowBadge.sessionAffinity: return "sessionAffinity"
         case SettingsRowBadge.controlPooled: return "controlPooled"
+        case SettingsRowBadge.codexPooledUsage: return "codexPooledUsage"
+        case SettingsRowBadge.claudePooledUsage: return "claudePooledUsage"
         case SettingsRowBadge.accountThrottle: return "accountThrottle"
         case SettingsRowBadge.fleetThrottle: return "fleetThrottle"
         case SettingsRowBadge.pacing: return "pacing"

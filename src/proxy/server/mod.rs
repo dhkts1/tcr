@@ -25,6 +25,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::base::config::Config;
+use crate::base::provider::Provider;
 use crate::manager::Manager;
 use crate::{
     base::build_info, base::tls, proxy::live_client, proxy::mitm, stores::affinity,
@@ -1574,7 +1575,7 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServeOutcome> {
     //
     // Whether the pool holds a Codex account only words the CA notices: once one does, they
     // name `CODEX_CA_CERTIFICATE` too, the variable codex trusts a CA from.
-    let holds_codex = manager.provider_account_count(crate::base::provider::Provider::Codex) > 0;
+    let holds_codex = manager.provider_account_count(Provider::Codex) > 0;
     let tls = match tls {
         TlsSetup::Load => match tls::load_tls(holds_codex) {
             Ok(assets) => {
@@ -1694,6 +1695,10 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServeOutcome> {
     let control_account = manager.control_name();
     let control_pooled = manager.control_pooled();
     let control_identity = manager.control_identity().as_str();
+    // Default OFF, and on each changes whose limits a client reads
+    // (`Manager::pooled_usage_enabled`), so the running process says which way it read them.
+    let codex_pooled_usage = manager.pooled_usage_enabled(Provider::Codex);
+    let claude_pooled_usage = manager.pooled_usage_enabled(Provider::Anthropic);
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         sha = build_info::SHA,
@@ -1716,6 +1721,8 @@ pub async fn serve(options: ServeOptions) -> anyhow::Result<ServeOutcome> {
         control_account,
         control_pooled,
         control_identity,
+        codex_pooled_usage,
+        claude_pooled_usage,
         "server started"
     );
 

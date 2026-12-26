@@ -92,6 +92,8 @@ public enum SettingsRowBadge {
     public static let sessionAffinity = "rotation.sessionAffinity"
     public static let controlAccount = "rotation.controlAccount"
     public static let controlPooled = "rotation.controlPooled"
+    public static let codexPooledUsage = "rotation.codexPooledUsage"
+    public static let claudePooledUsage = "rotation.claudePooledUsage"
     /// `Limits` section — also boot-time.
     public static let accountThrottle = "limits.accountThrottle"
     public static let fleetThrottle = "limits.fleetThrottle"
@@ -149,6 +151,8 @@ public enum SettingsRowBadge {
         sessionAffinity: .boot,
         controlAccount: .boot,
         controlPooled: .boot,
+        codexPooledUsage: .boot,
+        claudePooledUsage: .boot,
         accountThrottle: .boot,
         fleetThrottle: .boot,
         pacing: .boot,

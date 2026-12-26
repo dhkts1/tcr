@@ -81,6 +81,13 @@ pub struct ConfigSettings {
     /// The control account's name, or `null` when none is set.
     pub control_account: Option<String>,
     pub control_pooled: bool,
+    /// Whose usage a `codex` client reads. Absent from a proxy built before the key, which
+    /// does not do it: `false` is what that proxy runs. The same for the next field.
+    #[serde(default)]
+    pub codex_pooled_usage: bool,
+    /// Whose usage Claude Code's `/usage` reads.
+    #[serde(default)]
+    pub claude_pooled_usage: bool,
     /// `null` when the per-organization throttle is off.
     pub account_throttle: Option<ThrottleSetting>,
     /// `null` when the per-provider fleet ceiling is off.
@@ -101,7 +108,7 @@ impl ConfigSettings {
     /// The table `tcr config show` prints without `--json`: one `key: value`
     /// line per setting, keyed by the config file's own key names.
     pub fn render_text(&self) -> String {
-        let rows: [(&str, String); 13] = [
+        let rows: [(&str, String); 15] = [
             ("config", self.config_path.display().to_string()),
             ("switchThreshold", percent(self.switch_threshold)),
             ("controlReserve", percent(self.control_reserve)),
@@ -118,6 +125,8 @@ impl ConfigSettings {
                     .unwrap_or_else(|| "none".into()),
             ),
             ("controlPooled", on_off(self.control_pooled)),
+            ("codexPooledUsage", on_off(self.codex_pooled_usage)),
+            ("claudePooledUsage", on_off(self.claude_pooled_usage)),
             ("accountThrottle", throttle(self.account_throttle)),
             ("fleetThrottle", throttle(self.fleet_throttle)),
             ("pacing", pacing(self.pacing)),
@@ -184,6 +193,14 @@ impl ConfigShow {
             (
                 "controlPooled",
                 saved.control_pooled != running.control_pooled,
+            ),
+            (
+                "codexPooledUsage",
+                saved.codex_pooled_usage != running.codex_pooled_usage,
+            ),
+            (
+                "claudePooledUsage",
+                saved.claude_pooled_usage != running.claude_pooled_usage,
             ),
             (
                 "accountThrottle",
@@ -293,6 +310,8 @@ mod tests {
         assert!(s.session_affinity, "affinity defaults ON");
         assert_eq!(s.control_account, None);
         assert!(!s.control_pooled);
+        assert!(!s.codex_pooled_usage, "ships OFF");
+        assert!(!s.claude_pooled_usage, "ships OFF");
         assert_eq!(
             s.account_throttle,
             Some(ThrottleSetting {
@@ -325,6 +344,8 @@ mod tests {
                 "sessionAffinity": false,
                 "controlAccount": "alice@example.com",
                 "controlPooled": true,
+                "codexPooledUsage": true,
+                "claudePooledUsage": true,
                 "accountThrottle": {},
                 "fleetThrottle": {"minSpacingMs": 50},
                 "pacing": {"maxInFlightPerAccount": 0, "minSpacingMs": 200},
@@ -339,6 +360,8 @@ mod tests {
         assert!(!s.session_affinity);
         assert_eq!(s.control_account.as_deref(), Some("alice@example.com"));
         assert!(s.control_pooled);
+        assert!(s.codex_pooled_usage);
+        assert!(s.claude_pooled_usage);
         assert_eq!(s.account_throttle, None, "an empty object turns it off");
         assert_eq!(
             s.fleet_throttle,
@@ -379,6 +402,8 @@ mod tests {
             keys,
             [
                 "accountThrottle",
+                "claudePooledUsage",
+                "codexPooledUsage",
                 "configPath",
                 "controlAccount",
                 "controlPooled",

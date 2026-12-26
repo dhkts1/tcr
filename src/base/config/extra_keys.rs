@@ -125,6 +125,45 @@ impl Config {
             .unwrap_or(true)
     }
 
+    /// Whether a Codex client's own usage read (`GET /backend-api/wham/usage`) is answered by
+    /// an account the pool can serve from, read from the unmodelled top-level
+    /// `codexPooledUsage` (**default `false`**). Same read pattern as
+    /// [`Self::session_affinity_enabled`].
+    ///
+    /// Off, the read is relayed on the client's own login, so `codex` shows that login's
+    /// limits: the rule for every identity call, and what `/status` in `codex` has always
+    /// meant here. That is wrong for a client that ACTS on the reading. T3 Code reads usage
+    /// through `codex app-server` and holds every agent-started Codex thread while it says
+    /// 100%, so on a fleet whose local login has spent its week those threads stay held
+    /// while another pooled account serves every request sent to it. On, the reading is the
+    /// usage of an account a new request would be served by, so such a client waits only
+    /// when the pool is spent.
+    ///
+    /// It ships off because it changes what a person reads in `codex`'s own `/status`: the
+    /// limits shown stop being their login's. The fallbacks, and the requests that are never
+    /// answered this way, are on `proxy::pooled_usage`.
+    pub fn codex_pooled_usage_enabled(&self) -> bool {
+        self.extra
+            .get("codexPooledUsage")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// The same for Claude: whether Claude Code's own usage read (`GET /api/oauth/usage`, its
+    /// `/usage` page) is answered by an account the pool can serve from, read from the
+    /// unmodelled top-level `claudePooledUsage` (**default `false`**).
+    ///
+    /// A key of its own and not one for both: whose limits `/usage` shows and whose limits
+    /// `codex` acts on are two choices, made by the people using two clients. The read reaches
+    /// tcr only from a client whose HTTPS goes through it (`tcr run`); in base-URL mode Claude
+    /// Code asks Anthropic directly.
+    pub fn claude_pooled_usage_enabled(&self) -> bool {
+        self.extra
+            .get("claudePooledUsage")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
     /// Whether `Noise`-classified traffic (`/api/event_logging*`,
     /// `/mcp-registry*` — see `manager::select::classify_request`)
     /// skips the PER-ORG GCRA, read from the unmodelled top-level

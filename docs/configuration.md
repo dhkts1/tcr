@@ -485,7 +485,7 @@ unchanged from the value already running in production, and only the fleet ceili
 
 ## Keys read from the unmodelled map
 
-These ten are not fields of `Config`. They land in the flattened `extra` map and are read
+These twelve are not fields of `Config`. They land in the flattened `extra` map and are read
 back out by name across the manager (see `src/manager/state.rs` and `src/manager/serving/throttle.rs`).
 They are fully live config with a caller in the boot or request path, not compatibility
 leftovers.
@@ -535,6 +535,8 @@ Consequences worth knowing before you tune either number:
 | `cacheTtlRewrite` | bool | **on unless some account's `type` is a string tcr does not recognize** | no | rewrite every `cache_control` breakpoint to `"ttl":"1h"` before forwarding. Measured 2026-10-06: a 1h write costs a subscription's 5-hour window what a 5m write does and a read costs it nothing visible, so the hour is free and spares the full re-write after a 5-60 minute idle gap. A row of an unrecognized `type` is a static key tcr cannot classify and may be billed at the published rates, where a 1h write is 2x input against 1.25x, so a fleet holding one forwards bodies as sent unless this is set `true`. An `apikey` row cannot turn it off, because it never loads. `tcr wrap` still prices 1h writes at the API's 2x, so its dollar figure rises while a subscription's quota does not |
 | `throttleExemptNoise` | bool | **`false`** (OFF) | no | let `Noise`-classified traffic (`/api/event_logging*`, `/mcp-registry*`) skip the **per-org** bucket instead of queueing behind inference. It still pays `fleetThrottle`, so exempt traffic is never entirely unpaced. Only a request with **no client bearer** is classified at all — one that carries its own is relayed under it and never enters a bucket (see [`controlIdentity`](#controlidentity-the-client-must-be-the-control-account)) |
 | `divertBudget` | u32 | **`0`** (unlimited) | no | max distinct destination accounts one session may be diverted to inside a single hold episode; `0` = unlimited, today's behaviour byte-for-byte |
+| `codexPooledUsage` | bool | **`false`** (OFF) | no | answer a `codex` client's own usage read (`GET /backend-api/wham/usage`) with the usage of an account the pool can serve from, instead of relaying it on the client's own login. See [below](#codexpooledusage-whose-limits-a-codex-client-reads) |
+| `claudePooledUsage` | bool | **`false`** (OFF) | no | the same for Claude Code's own usage read (`GET /api/oauth/usage`, its `/usage` page). See [below](#claudepooledusage-the-same-for-claude-code) |
 | `claudeCodeImport` | bool | absent (import allowed) | no | `false` stops an empty fleet from importing this Mac's Claude Code login on its own. `tcr remove` writes it when it deletes the last account, so the next `tcr status` (TcrBar polls it every few seconds) does not put the login straight back. `tcr login --from-claude-code` still imports |
 
 ### `sessionAffinity` also pins identity-less loopback requests
@@ -572,8 +574,9 @@ that off turns this off too.
 
 ### Which knobs are opt-in and which are opt-out
 
-Eight knobs ship OFF and must be turned on deliberately: `warmupSeconds`,
-`loadBalanceMigration`, `pacing`, `lockAccount`, `http1Only`, `sharedUpstreamPool`, `throttleExemptNoise` and
+Ten knobs ship OFF and must be turned on deliberately: `warmupSeconds`,
+`loadBalanceMigration`, `pacing`, `lockAccount`, `http1Only`, `sharedUpstreamPool`, `throttleExemptNoise`,
+`codexPooledUsage`, `claudePooledUsage` and
 `divertBudget` (whose off state is `0`, unlimited, today's behaviour). (An older README said
 three; `pacing` and `lockAccount` were missing from that list. `sessionAffinity` was on this
 list too until it flipped to default ON — see below.)
@@ -586,6 +589,64 @@ off-switch is an empty object rather than a `false`.
 `loadBalanceMigration` is off because Anthropic's prompt cache is per-account: every
 balancing move costs a full prompt-cache re-creation of the whole conversation prefix on
 the target account. The reasoning is in the doc comment on that knob.
+
+### `codexPooledUsage`: whose limits a `codex` client reads
+
+`codex` asks the backend how much of its limits is used (`GET /backend-api/wham/usage`), for
+its `/status` line and for any program that reads limits through `codex app-server`. By
+default tcr relays that read on the client's own login, like every other call that is not a
+model call, so the answer describes that login and not the account serving its requests.
+
+That default is wrong for a client that acts on the answer. T3 Code holds every agent-started
+Codex thread while the reading says 100%, until the reset the reading names. So on a fleet
+whose local login has spent its week, those threads stay held while another pooled account
+serves every request sent to it.
+
+```json
+{ "codexPooledUsage": true }
+```
+
+With the key on, the read is answered with the usage of the first account `tcr routing` would
+name for a new Codex model call. So the client reads "limit reached" only when no pooled
+account can serve. The read leaves with the pooled bearer and that account's
+`chatgpt-account-id`, as a pooled model call does. The answer carries the body, without the
+serving account's quota headers and without the fields that belong to its login alone:
+`user_id`, `account_id`, `email` and `rate_limit_reset_credits`. The last is the count of banked
+resets, which `codex` would offer to spend, and a spend goes out on the client's own login. The
+read spends no quota, takes no rotation slot and pins nothing.
+
+In four cases the read is relayed as it came, exactly as with the key off:
+
+- no pooled Codex account can serve, or the one that can has no usable token;
+- the backend refused the pooled read, it failed in transport, or its answer is not a JSON
+  object (the refusal is not forwarded: it describes the pooled login);
+- the read carries no bearer of its own;
+- the read names a workspace routing of its own (FedRAMP, data residency), which is never
+  pooled.
+
+It ships off because it changes what a person sees: with it on, `/status` in `codex` shows a
+pooled account's limits, not the limits of the login it runs under. The boot line reports the
+value the running process read, as `codex_pooled_usage=`. Like every key except group
+membership, it is read at boot, so a change needs a restart.
+
+`tcr config set codexPooledUsage on` writes the key, and so does the switch "Pooled usage in
+Codex" in TcrBar's Settings, under Groups & Rotation.
+
+### `claudePooledUsage`: the same for Claude Code
+
+Claude Code's `/usage` page reads `GET /api/oauth/usage`. With `claudePooledUsage` on, tcr answers
+that read as it answers `codex`'s with `codexPooledUsage`: with the usage of the first account
+`tcr routing` would name for a new Claude model call, and on the client's own login in the same
+cases (the workspace routing is Codex's alone). The answer leaves out `cedar_ember`, the account's
+banked resets, because Claude Code spends one on the client's own login.
+
+The read reaches tcr only from a session whose HTTPS goes through the proxy, which is how `tcr run`
+starts one (measured 2026-12-26, Claude Code 2.1.358). In base-URL mode Claude Code asks Anthropic
+directly (measured 2026-12-25, same version), so the key changes nothing there.
+
+The two keys are separate because they are read by two clients: neither turns the other on. This
+one is also off by default and read at boot (`claude_pooled_usage=` on the boot line). Set it with
+`tcr config set claudePooledUsage on`, or the switch "Pooled usage in Claude Code" in TcrBar.
 
 ### `warmupSeconds` spends real quota
 

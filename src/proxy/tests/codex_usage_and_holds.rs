@@ -1464,3 +1464,442 @@ async fn the_anthropic_exhausted_429_counts_only_anthropic_accounts() {
         "only the two Anthropic accounts are counted: {body}"
     );
 }
+
+/// The ChatGPT account id the CLIENT sends with its own bearer in the `codexPooledUsage`
+/// tests. A fixture, and never the serving account's ([`CODEX_SERVING_ID`]).
+const USAGE_CLIENT_ID: &str = "99999999-9999-4999-8999-999999999999";
+
+/// [`codex_fleet`] on a dead Anthropic origin, with `codexPooledUsage` as given: `None` leaves
+/// the key out of the config.
+fn pooled_usage_fleet(codex: &str, pooled_usage: Option<bool>) -> Config {
+    let mut config = codex_fleet("http://127.0.0.1:9", codex);
+    if let Some(on) = pooled_usage {
+        config
+            .extra
+            .insert("codexPooledUsage".to_string(), serde_json::json!(on));
+    }
+    config
+}
+
+/// A usage read as `codex` sends one: its own bearer, its own account's id, and `extra`.
+async fn read_codex_usage(manager: Arc<Manager>, extra: &[(&str, &str)]) -> Response {
+    let mut headers = vec![
+        ("authorization", "Bearer client-own"),
+        (crate::base::provider::CODEX_ACCOUNT_HEADER, USAGE_CLIENT_ID),
+    ];
+    headers.extend_from_slice(extra);
+    drive_full(
+        manager,
+        Method::GET,
+        crate::base::provider::CODEX_USAGE_PATH,
+        Some(loopback_peer()),
+        &headers,
+        "",
+    )
+    .await
+}
+
+/// **With `codexPooledUsage` on, a client's usage read is answered by an account the pool
+/// can serve from.** A client that holds its launches back while its usage reads spent
+/// (T3 Code holds every agent-started Codex thread while the reading says 100%) otherwise
+/// waits on its own login's reset while the pool serves every request it sends. The read
+/// leaves with the pooled bearer and that account's id, one of each, as a pooled model call
+/// does.
+#[tokio::test]
+async fn a_codex_usage_read_is_answered_by_a_pooled_account_when_codex_pooled_usage_is_on() {
+    let codex = CapturingUpstream::spawn().await;
+    let manager = Manager::with_live_refresher(pooled_usage_fleet(&codex.url, Some(true)), None);
+
+    let response = read_codex_usage(manager, &[]).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(codex.request_count(), 1, "one read, one upstream call");
+    let seen = codex.last_request();
+    assert_eq!(seen.path, crate::base::provider::CODEX_USAGE_PATH);
+    assert_eq!(seen.header("authorization"), Some("Bearer at-bob"));
+    assert_eq!(seen.header_count("authorization"), 1);
+    assert_eq!(
+        seen.header(crate::base::provider::CODEX_ACCOUNT_HEADER),
+        Some(CODEX_SERVING_ID),
+        "the pooled bearer travels with its own account's id"
+    );
+    assert_eq!(
+        seen.header_count(crate::base::provider::CODEX_ACCOUNT_HEADER),
+        1
+    );
+}
+
+/// **Without the key, and with it `false`, the usage read keeps the client's own login**:
+/// the relay as it was before `codexPooledUsage` existed, bearer and account id as sent.
+#[tokio::test]
+async fn a_codex_usage_read_keeps_the_clients_login_unless_codex_pooled_usage_is_on() {
+    for pooled_usage in [None, Some(false)] {
+        let codex = CapturingUpstream::spawn().await;
+        let manager =
+            Manager::with_live_refresher(pooled_usage_fleet(&codex.url, pooled_usage), None);
+
+        let response = read_codex_usage(manager, &[]).await;
+
+        assert_eq!(response.status(), StatusCode::OK, "{pooled_usage:?}");
+        assert_eq!(codex.request_count(), 1, "{pooled_usage:?}");
+        let seen = codex.last_request();
+        assert_eq!(
+            seen.header("authorization"),
+            Some("Bearer client-own"),
+            "{pooled_usage:?}"
+        );
+        assert_eq!(
+            seen.header(crate::base::provider::CODEX_ACCOUNT_HEADER),
+            Some(USAGE_CLIENT_ID),
+            "{pooled_usage:?}"
+        );
+    }
+}
+
+/// **When no pooled account can serve, the read is the client's own again.** A spent pool has
+/// no account whose usage says "you can send", so the client's login answers for itself, as
+/// it does with the key off.
+#[tokio::test]
+async fn a_codex_usage_read_keeps_the_clients_login_when_no_pooled_account_can_serve() {
+    let codex = CapturingUpstream::spawn().await;
+    let mut config = pooled_usage_fleet(&codex.url, Some(true));
+    // Off so a held account is not offered as a revalidation serve.
+    config
+        .extra
+        .insert("revalidationServe".to_string(), serde_json::json!(false));
+    let manager = Manager::with_live_refresher(config, None);
+    manager.mark_rate_limited(1, 600);
+
+    let response = read_codex_usage(manager, &[]).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(codex.request_count(), 1);
+    assert_eq!(
+        codex.last_request().header("authorization"),
+        Some("Bearer client-own")
+    );
+}
+
+/// **A pooled read the backend refuses falls back to the client's own login.** The client
+/// still gets a usage answer, its own, and the refusal is not handed to it as if its own
+/// login had been refused.
+#[tokio::test]
+async fn a_refused_pooled_usage_read_falls_back_to_the_clients_login() {
+    let bearers: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let seen = Arc::clone(&bearers);
+    let origin = Router::new().fallback(move |req: Request| {
+        let seen = Arc::clone(&seen);
+        async move {
+            let bearer = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let pooled = bearer == "Bearer at-bob";
+            seen.lock().expect("bearer record poisoned").push(bearer);
+            let (status, body) = if pooled {
+                (StatusCode::UNAUTHORIZED, "pooled login refused")
+            } else {
+                (StatusCode::OK, r#"{"plan_type":"own"}"#)
+            };
+            Response::builder()
+                .status(status)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("usage response")
+        }
+    });
+    let codex_url = stub::http(origin).url();
+    let manager = Manager::with_live_refresher(pooled_usage_fleet(&codex_url, Some(true)), None);
+
+    let response = read_codex_usage(manager, &[]).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_text(response).await, r#"{"plan_type":"own"}"#);
+    assert_eq!(
+        *bearers.lock().expect("bearer record poisoned"),
+        ["Bearer at-bob", "Bearer client-own"],
+        "the pooled read first, then the client's own"
+    );
+}
+
+/// **A login that names a workspace routing of its own is never answered by the pool.** Its
+/// workspace is served by another backend, so no pooled account's usage describes what it
+/// can send, with the key on as with it off.
+#[tokio::test]
+async fn a_codex_usage_read_naming_its_own_routing_keeps_the_clients_login() {
+    let codex = CapturingUpstream::spawn().await;
+    let manager = Manager::with_live_refresher(pooled_usage_fleet(&codex.url, Some(true)), None);
+
+    let response = read_codex_usage(manager, &[("x-openai-fedramp", "true")]).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(codex.request_count(), 1);
+    let seen = codex.last_request();
+    assert_eq!(seen.header("authorization"), Some("Bearer client-own"));
+    assert_eq!(seen.header("x-openai-fedramp"), Some("true"));
+}
+
+/// **A usage read that came without a bearer leaves without one, with the key on too.** The
+/// pooled answer is for a `codex` client asking about its own limits; a call that names no
+/// login is relayed as it came, never under a pooled one.
+#[tokio::test]
+async fn a_codex_usage_read_without_a_bearer_is_never_answered_by_the_pool() {
+    let codex = CapturingUpstream::spawn().await;
+    let manager = Manager::with_live_refresher(pooled_usage_fleet(&codex.url, Some(true)), None);
+
+    let response = drive_full(
+        manager,
+        Method::GET,
+        crate::base::provider::CODEX_USAGE_PATH,
+        Some(loopback_peer()),
+        &[],
+        "",
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(codex.request_count(), 1);
+    assert_eq!(codex.last_request().header("authorization"), None);
+}
+
+/// **A pooled usage answer carries the body and none of the serving account's headers.** The
+/// body is the point: it is the usage the client asked for. The quota headers beside it are
+/// stripped as they are from a pooled model call, so the two pooled surfaces agree.
+#[tokio::test]
+async fn a_pooled_usage_answer_carries_the_body_and_no_serving_account_headers() {
+    let origin = Router::new().fallback(|| async {
+        (
+            [
+                (CONTENT_TYPE, "application/json"),
+                (
+                    HeaderName::from_static("x-codex-primary-used-percent"),
+                    "25",
+                ),
+            ],
+            r#"{"plan_type":"pro"}"#,
+        )
+    });
+    let codex_url = stub::http(origin).url();
+    let manager = Manager::with_live_refresher(pooled_usage_fleet(&codex_url, Some(true)), None);
+
+    let response = read_codex_usage(manager, &[]).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get("x-codex-primary-used-percent"),
+        None,
+        "the serving account's quota header reached the client"
+    );
+    assert_eq!(body_text(response).await, r#"{"plan_type":"pro"}"#);
+}
+
+/// A `codex` origin that answers every read on the pooled bearer with `pooled`, and every
+/// other read with the client's own usage.
+fn usage_origin(pooled: &'static str) -> Router {
+    Router::new().fallback(move |req: Request| async move {
+        let on_the_pool = req
+            .headers()
+            .get("authorization")
+            .is_some_and(|bearer| bearer == "Bearer at-bob");
+        let body = if on_the_pool {
+            pooled
+        } else {
+            r#"{"plan_type":"own"}"#
+        };
+        ([(CONTENT_TYPE, "application/json")], body)
+    })
+}
+
+/// **A pooled usage answer does not name the account it was read on, nor offer its banked
+/// resets.** The limits stay. A reset is spent on the client's own login, so the serving
+/// account's count would have the client spend its own.
+#[tokio::test]
+async fn a_pooled_usage_answer_names_no_login_and_offers_no_banked_reset() {
+    let codex_url = stub::http(usage_origin(
+        r#"{
+            "user_id": "user-bob",
+            "account_id": "22222222-2222-4222-8222-222222222222",
+            "email": "bob@example.com",
+            "plan_type": "pro",
+            "rate_limit": {"allowed": true, "primary_window": {"used_percent": 25}},
+            "credits": {"balance": "0"},
+            "rate_limit_reset_credits": {"available_count": 3}
+        }"#,
+    ))
+    .url();
+    let manager = Manager::with_live_refresher(pooled_usage_fleet(&codex_url, Some(true)), None);
+
+    let response = read_codex_usage(manager, &[]).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_str(&body_text(response).await).expect("a JSON usage answer");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "plan_type": "pro",
+            "rate_limit": {"allowed": true, "primary_window": {"used_percent": 25}},
+            "credits": {"balance": "0"},
+        })
+    );
+}
+
+/// **A pooled answer that is not a JSON object is not forwarded.** Nothing in it can be shown
+/// to name no login, so the client's own login answers instead.
+#[tokio::test]
+async fn an_unreadable_pooled_usage_answer_falls_back_to_the_clients_login() {
+    let codex_url = stub::http(usage_origin("<html>bob@example.com</html>")).url();
+    let manager = Manager::with_live_refresher(pooled_usage_fleet(&codex_url, Some(true)), None);
+
+    let response = read_codex_usage(manager, &[]).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_text(response).await, r#"{"plan_type":"own"}"#);
+}
+
+/// [`codex_fleet`] with alice, the one Claude account, on `claude`, a dead Codex origin, and
+/// `claudePooledUsage` as given: `None` leaves the key out of the config.
+fn claude_pooled_usage_fleet(claude: &str, pooled_usage: Option<bool>) -> Config {
+    let mut config = codex_fleet(claude, "http://127.0.0.1:9");
+    if let Some(on) = pooled_usage {
+        config
+            .extra
+            .insert("claudePooledUsage".to_string(), serde_json::json!(on));
+    }
+    config
+}
+
+/// A usage read as Claude Code sends one for its `/usage` page: its own bearer and its query.
+async fn read_claude_usage(manager: Arc<Manager>) -> Response {
+    drive_full(
+        manager,
+        Method::GET,
+        "/api/oauth/usage?cedar_ember=1",
+        Some(loopback_peer()),
+        &[
+            ("authorization", "Bearer client-own"),
+            ("anthropic-beta", "oauth-2025-04-20"),
+        ],
+        "",
+    )
+    .await
+}
+
+/// **With `claudePooledUsage` on, Claude Code's usage read is answered by an account the pool
+/// can serve from**: the pooled bearer, the client's own query and beta header.
+#[tokio::test]
+async fn a_claude_usage_read_is_answered_by_a_pooled_account_when_claude_pooled_usage_is_on() {
+    let claude = CapturingUpstream::spawn().await;
+    let manager =
+        Manager::with_live_refresher(claude_pooled_usage_fleet(&claude.url, Some(true)), None);
+
+    let response = read_claude_usage(manager).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(claude.request_count(), 1, "one read, one upstream call");
+    let seen = claude.last_request();
+    assert!(
+        seen.path
+            .starts_with(crate::base::provider::CLAUDE_USAGE_PATH),
+        "{}",
+        seen.path
+    );
+    assert_eq!(seen.header("authorization"), Some("Bearer at-alice"));
+    assert_eq!(seen.header_count("authorization"), 1);
+    assert_eq!(seen.header("anthropic-beta"), Some("oauth-2025-04-20"));
+}
+
+/// **Without `claudePooledUsage`, and with only Codex's key on, Claude Code's usage read keeps
+/// the client's own login.** One key per client: turning Codex's on changes nothing here.
+#[tokio::test]
+async fn a_claude_usage_read_keeps_the_clients_login_unless_its_own_key_is_on() {
+    for (pooled_usage, codex_key) in [(None, false), (Some(false), false), (None, true)] {
+        let claude = CapturingUpstream::spawn().await;
+        let mut config = claude_pooled_usage_fleet(&claude.url, pooled_usage);
+        config
+            .extra
+            .insert("codexPooledUsage".to_string(), serde_json::json!(codex_key));
+        let manager = Manager::with_live_refresher(config, None);
+
+        let response = read_claude_usage(manager).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(claude.request_count(), 1);
+        assert_eq!(
+            claude.last_request().header("authorization"),
+            Some("Bearer client-own"),
+            "claude key {pooled_usage:?}, codex key {codex_key}"
+        );
+    }
+}
+
+/// **A pooled Claude usage answer keeps the limits and drops the banked resets**, which Claude
+/// Code offers to spend on the client's own login.
+#[tokio::test]
+async fn a_pooled_claude_usage_answer_offers_no_banked_reset() {
+    let origin = Router::new().fallback(|req: Request| async move {
+        let pooled = req
+            .headers()
+            .get("authorization")
+            .is_some_and(|bearer| bearer == "Bearer at-alice");
+        let body = if pooled {
+            r#"{"seven_day":{"utilization":9.0},"limits":[{"kind":"weekly","percent":9}],"cedar_ember":{"eligible":true,"grants":[{"id":"grant-alice"}]}}"#
+        } else {
+            r#"{"seven_day":{"utilization":100.0}}"#
+        };
+        (
+            [
+                (CONTENT_TYPE, "application/json"),
+                (
+                    HeaderName::from_static("anthropic-organization-id"),
+                    "11111111-1111-4111-8111-111111111111",
+                ),
+            ],
+            body,
+        )
+    });
+    let claude_url = stub::http(origin).url();
+    let manager =
+        Manager::with_live_refresher(claude_pooled_usage_fleet(&claude_url, Some(true)), None);
+
+    let response = read_claude_usage(manager).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get("anthropic-organization-id"),
+        None,
+        "the serving account's organization reached the client"
+    );
+    let body: Value =
+        serde_json::from_str(&body_text(response).await).expect("a JSON usage answer");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "seven_day": {"utilization": 9.0},
+            "limits": [{"kind": "weekly", "percent": 9}],
+        })
+    );
+}
+
+/// **When no pooled Claude account can serve, the read is the client's own again.**
+#[tokio::test]
+async fn a_claude_usage_read_keeps_the_clients_login_when_no_pooled_account_can_serve() {
+    let claude = CapturingUpstream::spawn().await;
+    let mut config = claude_pooled_usage_fleet(&claude.url, Some(true));
+    config
+        .extra
+        .insert("revalidationServe".to_string(), serde_json::json!(false));
+    let manager = Manager::with_live_refresher(config, None);
+    manager.mark_rate_limited(0, 600);
+
+    let response = read_claude_usage(manager).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(claude.request_count(), 1);
+    assert_eq!(
+        claude.last_request().header("authorization"),
+        Some("Bearer client-own")
+    );
+}

@@ -4054,6 +4054,21 @@ async fn handle_request(
         },
     };
     if let Some(mode) = relay {
+        //     One relayed call may be answered by the pool instead: a client's own usage
+        //     read, when its provider's key is on ([`pooled_usage`]). The read must carry
+        //     the client's bearer, so a call that came without one still leaves without
+        //     one, and must name no routing of its own. `None` from it is "relay as before".
+        if mode == RelayMode::ClientCredential
+            && method == Method::GET
+            && path == provider.usage_path()
+            && client_bearer.is_some()
+            && !names_codex_routing(&req_headers)
+            && manager.pooled_usage_enabled(provider)
+            && let Some(answer) =
+                pooled_usage(&manager, provider, &path_and_query, &req_headers).await
+        {
+            return answer;
+        }
         return relay_upstream(
             &manager,
             mode,
@@ -6951,6 +6966,124 @@ static RELAY_CLIENT: std::sync::LazyLock<crate::clients::wake::SleepAwareClient<
             build_relay_client(relay_client_builder())
         })
     });
+
+/// A client's own usage read ([`Provider::usage_path`]), answered by an account the pool can
+/// serve from. Why, and why it is opt-in: [`config::Config::codex_pooled_usage_enabled`] and
+/// [`config::Config::claude_pooled_usage_enabled`].
+///
+/// The account is the first one [`Manager::routing_candidates`] names for a new model call:
+/// the same read-only question `tcr routing` asks, so this answer and the routing document
+/// cannot disagree about whether the pool can serve. The read leaves the way a pooled model
+/// call does (the pooled bearer, and for Codex its own account's id beside it) and comes back
+/// the way one does ([`ServedBy::PooledAccount`]: none of the serving account's quota
+/// headers), its body without the fields that belong to the serving login alone
+/// ([`usage_owner_fields`]).
+///
+/// It spends nothing the rotation owns, as a relay spends nothing: no `select`, no in-flight
+/// slot, no throttle token, no pin, no `record_served`. A usage endpoint runs no inference.
+///
+/// `None` hands the read back to the client-credential relay, so the client's own login
+/// answers as it does with the key off. That is every case in which no pooled account's
+/// usage can be read: no account can serve, the one that can has no usable token, the
+/// backend refused the pooled read, the read failed in transport, or its body is not a JSON
+/// object. A refusal is never forwarded: it describes the pooled login, and the client would
+/// read it as its own. Each fallback logs at debug: a client polls this, and a line per poll
+/// would say one thing all day.
+async fn pooled_usage(
+    manager: &Manager,
+    provider: Provider,
+    path_and_query: &str,
+    req_headers: &HeaderMap,
+) -> Option<Response> {
+    let found =
+        manager.routing_candidates(OffsetDateTime::now_utc(), None, provider.model_call_path());
+    found.pass?;
+    let idx = *found.accounts.first()?;
+    manager.ensure_fresh(idx).await;
+    if manager.account_status(idx) == Some(AccountStatus::Error) {
+        return None;
+    }
+    let token = manager.access_token(idx)?;
+    let headers = match provider {
+        Provider::Anthropic => build_upstream_headers(req_headers, &token),
+        Provider::Codex => {
+            let id = manager.codex_account_id(idx);
+            build_codex_upstream_headers(req_headers, &token, id.as_deref())
+        }
+    };
+    let client = relay_client()?;
+    let url = format!("{}{}", manager.upstream_for(provider), path_and_query);
+    let account = manager.account_name(idx).unwrap_or_default();
+    let resp = match client.get(&url).headers(headers).send().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            tracing::debug!(
+                account = %account,
+                error = ?err,
+                "pooled usage read failed in transport; relaying on the client's own login"
+            );
+            return None;
+        }
+    };
+    let status = resp.status();
+    if !status.is_success() {
+        tracing::debug!(
+            account = %account,
+            status = status.as_u16(),
+            "pooled usage read refused; relaying on the client's own login"
+        );
+        return None;
+    }
+    let up_headers = resp.headers().clone();
+    let Ok(bytes) = read_capped_body(resp.bytes_stream(), MAX_BODY_BYTES).await else {
+        tracing::debug!(
+            account = %account,
+            "pooled usage read's body could not be read; relaying on the client's own login"
+        );
+        return None;
+    };
+    let Some(body) = strip_usage_owner(provider, &bytes) else {
+        tracing::debug!(
+            account = %account,
+            "pooled usage read's body is not a JSON object; relaying on the client's own login"
+        );
+        return None;
+    };
+    tracing::debug!(account = %account, "usage read answered by a pooled account");
+    Some(build_response(
+        status,
+        &up_headers,
+        Body::from(body),
+        ServedBy::PooledAccount,
+    ))
+}
+
+/// The top-level fields of a usage answer that belong to the login it was read on, and say
+/// nothing about how much a client may send.
+///
+/// Codex names that login in the first three. The rest, for both, are the banked resets it
+/// holds, which the client offers to spend: the spend (Codex's `POST
+/// /backend-api/wham/rate-limit-reset-credits/consume`, Claude's `POST
+/// /api/organizations/<org>/reset_rate_limits`) goes out on the CLIENT's own login, so a
+/// pooled account's bank would have the client spend a reset of its own, or one it does not
+/// hold. Claude's `cedar_ember` is that bank ([`crate::records::claude_resets`]); its usage
+/// answer named no login when measured (2026-12-26). `codex` reads all four as optional.
+const fn usage_owner_fields(provider: Provider) -> &'static [&'static str] {
+    match provider {
+        Provider::Anthropic => &["cedar_ember"],
+        Provider::Codex => &["user_id", "account_id", "email", "rate_limit_reset_credits"],
+    }
+}
+
+/// A pooled usage answer's body without [`usage_owner_fields`]. `None` when it is not a JSON
+/// object: what cannot be read cannot be shown to name nobody, so it is not forwarded.
+fn strip_usage_owner(provider: Provider, body: &[u8]) -> Option<String> {
+    let mut usage: serde_json::Map<String, Value> = serde_json::from_slice(body).ok()?;
+    for field in usage_owner_fields(provider) {
+        usage.remove(*field);
+    }
+    Some(Value::Object(usage).to_string())
+}
 
 /// Forward a request upstream WITHOUT touching account rotation — see the `1c`
 /// block in [`handle`] for which requests land here and why.
