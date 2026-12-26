@@ -141,10 +141,25 @@ impl Config {
     ///
     /// It ships off because it changes what a person reads in `codex`'s own `/status`: the
     /// limits shown stop being their login's. The fallbacks, and the requests that are never
-    /// answered this way, are on `proxy::pooled_codex_usage`.
+    /// answered this way, are on `proxy::pooled_usage`.
     pub fn codex_pooled_usage_enabled(&self) -> bool {
         self.extra
             .get("codexPooledUsage")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// The same for Claude: whether Claude Code's own usage read (`GET /api/oauth/usage`, its
+    /// `/usage` page) is answered by an account the pool can serve from, read from the
+    /// unmodelled top-level `claudePooledUsage` (**default `false`**).
+    ///
+    /// A key of its own and not one for both: whose limits `/usage` shows and whose limits
+    /// `codex` acts on are two choices, made by the people using two clients. The read reaches
+    /// tcr only from a client whose HTTPS goes through it (`tcr run`); in base-URL mode Claude
+    /// Code asks Anthropic directly.
+    pub fn claude_pooled_usage_enabled(&self) -> bool {
+        self.extra
+            .get("claudePooledUsage")
             .and_then(Value::as_bool)
             .unwrap_or(false)
     }

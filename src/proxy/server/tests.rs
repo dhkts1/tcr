@@ -934,7 +934,7 @@ fn boot_line_test_config() -> Config {
                 "loadBalanceMigration": true,
                 "quotaProbeSeconds": 1234,
                 "warmupSeconds": 777,
-                "codexPooledUsage": true,
+                "codexPooledUsage": true, "claudePooledUsage": true,
                 "pacing": { "minSpacingMs": 500 },
                 "accountThrottle": {},
                 "fleetThrottle": {},
@@ -1287,6 +1287,7 @@ fn assert_boot_line_knobs(boot_line: &str) {
         "lock_account=\"test-fixture-account\"",
         "control_account=\"test-fixture-account\"",
         "codex_pooled_usage=true",
+        "claude_pooled_usage=true",
     ] {
         assert!(
             boot_line.contains(expected),

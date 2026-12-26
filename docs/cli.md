@@ -2302,6 +2302,8 @@ resetUrgencyTierHours  24 h
 sessionAffinity        on
 controlAccount         none
 controlPooled          off
+codexPooledUsage       off
+claudePooledUsage      off
 accountThrottle        1 per 350 ms, bursts of 24
 fleetThrottle          1 per 100 ms, bursts of 32
 pacing                 off
@@ -2317,7 +2319,7 @@ settings, or one that cannot be read, gets a line on stderr and is treated as no
 `--json` prints one object with the same settings as values: `configPath`, `switchThreshold`,
 `controlReserve` and `fableWeeklyThreshold` as fractions (`0.95`), `fableWeeklyThresholdFollows`
 (`true` when the file sets no Fable override, so the value is the switch threshold's), `resetUrgencyTierHours`,
-`sessionAffinity`, `controlAccount` (the name, or `null`), `controlPooled`, `accountThrottle` and
+`sessionAffinity`, `controlAccount` (the name, or `null`), `controlPooled`, `codexPooledUsage`, `claudePooledUsage`, `accountThrottle` and
 `fleetThrottle` (`{minSpacingMs, burst}`, or `null` when off), `pacing`
 (`{maxInFlightPerAccount, minSpacingMs}`, either `null`, or the whole key `null` when off),
 `usageRetentionDays` and `http1Only`. Each value is the one the server applies: `controlReserve`
@@ -2346,7 +2348,7 @@ Saves one rotation or limit setting, under its config-file name:
 | `controlReserve` | a share from 0 to 50%: `5%` or `0.05` |
 | `fableWeeklyThreshold` | a share like `switchThreshold`, or `default` to follow `switchThreshold` again |
 | `resetUrgencyTierHours` | whole hours; `0` turns the tier off |
-| `sessionAffinity`, `controlPooled`, `http1Only` | `on` or `off` |
+| `sessionAffinity`, `controlPooled`, `codexPooledUsage`, `claudePooledUsage`, `http1Only` | `on` or `off` |
 | `accountThrottle`, `fleetThrottle` | two whole numbers of at least 1, the milliseconds between sends and the burst (`350 24`), or `off` |
 | `pacing` | the most requests one account may have in flight, at least 1, or `off` |
 | `usageRetentionDays` | whole days |

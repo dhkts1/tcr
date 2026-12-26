@@ -22,6 +22,8 @@ impl Config {
             session_affinity: self.session_affinity_enabled(),
             control_account: self.control_account_name().map(str::to_owned),
             control_pooled: self.control_pooled,
+            codex_pooled_usage: self.codex_pooled_usage_enabled(),
+            claude_pooled_usage: self.claude_pooled_usage_enabled(),
             account_throttle: ThrottleSetting::effective(&self.account_throttle),
             fleet_throttle: ThrottleSetting::effective(&self.fleet_throttle),
             pacing: PacingSetting::effective(&self.pacing),

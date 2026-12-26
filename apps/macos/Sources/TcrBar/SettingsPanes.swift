@@ -642,6 +642,28 @@ struct GroupsRotationSettingsPane: View {
                 ) { s in
                     toggle("Pooled control", isOn: s.controlPooled, key: SettingsRowBadge.controlPooled)
                 }
+                // Only on a fleet holding a Codex account, like the Server pane's Codex row:
+                // on any other there is no pooled account to answer from.
+                if poller.state.loadedFleet?.holdsCodex == true {
+                    editableRow(
+                        "Pooled usage in Codex",
+                        "codex reads the limits of an account that can serve now, not its own login's.",
+                        key: SettingsRowBadge.codexPooledUsage
+                    ) { s in
+                        toggle(
+                            "Pooled usage in Codex", isOn: s.codexPooledUsage,
+                            key: SettingsRowBadge.codexPooledUsage)
+                    }
+                }
+                editableRow(
+                    "Pooled usage in Claude Code",
+                    "/usage shows an account that can serve now, not this Mac's login.",
+                    key: SettingsRowBadge.claudePooledUsage
+                ) { s in
+                    toggle(
+                        "Pooled usage in Claude Code", isOn: s.claudePooledUsage,
+                        key: SettingsRowBadge.claudePooledUsage)
+                }
             } header: {
                 SectionHeader(title: "Rotation", timing: rotationSectionTiming)
             }

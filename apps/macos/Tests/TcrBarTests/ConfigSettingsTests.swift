@@ -20,6 +20,8 @@ final class ConfigSettingsTests: XCTestCase {
           "sessionAffinity": true,
           "controlAccount": "alice@example.com",
           "controlPooled": false,
+          "codexPooledUsage": true,
+          "claudePooledUsage": false,
           "accountThrottle": { "minSpacingMs": 350, "burst": 24 },
           "fleetThrottle": null,
           "pacing": { "maxInFlightPerAccount": 4, "minSpacingMs": null },
@@ -47,7 +49,7 @@ final class ConfigSettingsTests: XCTestCase {
         XCTAssertEqual(settings.usageRetentionDays, 90)
     }
 
-    /// Every one of the twelve rows, in the words the pane shows.
+    /// Every one of the fourteen rows, in the words the pane shows.
     func testEachRowSaysItsValueInWords() throws {
         let settings = try decoded()
         let shown = Dictionary(
@@ -64,6 +66,8 @@ final class ConfigSettingsTests: XCTestCase {
                 SettingsRowBadge.sessionAffinity: "On",
                 SettingsRowBadge.controlAccount: "alice@example.com",
                 SettingsRowBadge.controlPooled: "Off",
+                SettingsRowBadge.codexPooledUsage: "On",
+                SettingsRowBadge.claudePooledUsage: "Off",
                 SettingsRowBadge.accountThrottle: "1 per 350 ms, bursts of 24",
                 SettingsRowBadge.fleetThrottle: "Off",
                 SettingsRowBadge.pacing: "4 in flight",
@@ -72,7 +76,7 @@ final class ConfigSettingsTests: XCTestCase {
             ])
     }
 
-    /// The twelve keys are exactly the Rotation and Limits rows the badge
+    /// The fourteen keys are exactly the Rotation and Limits rows the badge
     /// table registers, so a row added there without a value fails here.
     func testTheKeysAreTheRotationAndLimitsRows() {
         let registered = Set(
@@ -80,7 +84,7 @@ final class ConfigSettingsTests: XCTestCase {
                 $0.hasPrefix("rotation.") || $0.hasPrefix("limits.")
             })
         XCTAssertEqual(Set(ConfigSettingsFormat.keys), registered)
-        XCTAssertEqual(ConfigSettingsFormat.keys.count, 12)
+        XCTAssertEqual(ConfigSettingsFormat.keys.count, 14)
     }
 
     func testFormattersCoverTheEdges() {
@@ -212,6 +216,21 @@ final class ConfigSettingsTests: XCTestCase {
                 .hasPrefix("No proxy reported"))
     }
 
+    /// A proxy too old to report the two pooled-usage keys is not doing it: turning one on
+    /// waits for a restart, and leaving both off waits for nothing.
+    func testAPooledUsageSwitchWaitsForAProxyThatDoesNotReportIt() throws {
+        XCTAssertFalse(try decode(documentWithRunning).claudePooledUsage)
+        let json = documentWithRunning.replacingOccurrences(
+            of: "\"usageRetentionDays\": 90, \"http1Only\": false,",
+            with: "\"usageRetentionDays\": 90, \"http1Only\": false, \"claudePooledUsage\": true,")
+        XCTAssertEqual(
+            try decode(json).waitingKeys,
+            [
+                SettingsRowBadge.switchThreshold, SettingsRowBadge.claudePooledUsage,
+                SettingsRowBadge.pacing,
+            ])
+    }
+
     /// A Fable override waits on its own once it stops following, even at the
     /// number it used to follow.
     func testAFableOverrideWaitsWhenItStopsFollowing() throws {
@@ -251,7 +270,7 @@ final class ConfigSettingsTests: XCTestCase {
         XCTAssertEqual(
             ConfigSetCommand.fileKey(for: SettingsRowBadge.resetUrgencyTier), "resetUrgencyTierHours")
         XCTAssertEqual(
-            Set(keys.compactMap(\.1)).count, 11, "eleven distinct keys, as `src/base/config_set.rs` has")
+            Set(keys.compactMap(\.1)).count, 13, "thirteen distinct keys, as `src/base/config_set.rs` has")
     }
 
     func testTheSetArgvIsTheVerbTheBinaryDefines() {

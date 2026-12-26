@@ -89,6 +89,7 @@ const KNOWN_KEYS: &[KnownKey] = &[
     key("claudeCodeImport", KeyKind::ReadFromExtra),
     key("autoUseExpiringResets", KeyKind::ReadFromExtra),
     key("codexPooledUsage", KeyKind::ReadFromExtra),
+    key("claudePooledUsage", KeyKind::ReadFromExtra),
     key("routes", KeyKind::KeptUnread),
     key("sx", KeyKind::KeptUnread),
     key("logDir", KeyKind::KeptUnread),

@@ -1694,3 +1694,212 @@ async fn a_pooled_usage_answer_carries_the_body_and_no_serving_account_headers()
     );
     assert_eq!(body_text(response).await, r#"{"plan_type":"pro"}"#);
 }
+
+/// A `codex` origin that answers every read on the pooled bearer with `pooled`, and every
+/// other read with the client's own usage.
+fn usage_origin(pooled: &'static str) -> Router {
+    Router::new().fallback(move |req: Request| async move {
+        let on_the_pool = req
+            .headers()
+            .get("authorization")
+            .is_some_and(|bearer| bearer == "Bearer at-bob");
+        let body = if on_the_pool {
+            pooled
+        } else {
+            r#"{"plan_type":"own"}"#
+        };
+        ([(CONTENT_TYPE, "application/json")], body)
+    })
+}
+
+/// **A pooled usage answer does not name the account it was read on, nor offer its banked
+/// resets.** The limits stay. A reset is spent on the client's own login, so the serving
+/// account's count would have the client spend its own.
+#[tokio::test]
+async fn a_pooled_usage_answer_names_no_login_and_offers_no_banked_reset() {
+    let codex_url = stub::http(usage_origin(
+        r#"{
+            "user_id": "user-bob",
+            "account_id": "22222222-2222-4222-8222-222222222222",
+            "email": "bob@example.com",
+            "plan_type": "pro",
+            "rate_limit": {"allowed": true, "primary_window": {"used_percent": 25}},
+            "credits": {"balance": "0"},
+            "rate_limit_reset_credits": {"available_count": 3}
+        }"#,
+    ))
+    .url();
+    let manager = Manager::with_live_refresher(pooled_usage_fleet(&codex_url, Some(true)), None);
+
+    let response = read_codex_usage(manager, &[]).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_str(&body_text(response).await).expect("a JSON usage answer");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "plan_type": "pro",
+            "rate_limit": {"allowed": true, "primary_window": {"used_percent": 25}},
+            "credits": {"balance": "0"},
+        })
+    );
+}
+
+/// **A pooled answer that is not a JSON object is not forwarded.** Nothing in it can be shown
+/// to name no login, so the client's own login answers instead.
+#[tokio::test]
+async fn an_unreadable_pooled_usage_answer_falls_back_to_the_clients_login() {
+    let codex_url = stub::http(usage_origin("<html>bob@example.com</html>")).url();
+    let manager = Manager::with_live_refresher(pooled_usage_fleet(&codex_url, Some(true)), None);
+
+    let response = read_codex_usage(manager, &[]).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_text(response).await, r#"{"plan_type":"own"}"#);
+}
+
+/// [`codex_fleet`] with alice, the one Claude account, on `claude`, a dead Codex origin, and
+/// `claudePooledUsage` as given: `None` leaves the key out of the config.
+fn claude_pooled_usage_fleet(claude: &str, pooled_usage: Option<bool>) -> Config {
+    let mut config = codex_fleet(claude, "http://127.0.0.1:9");
+    if let Some(on) = pooled_usage {
+        config
+            .extra
+            .insert("claudePooledUsage".to_string(), serde_json::json!(on));
+    }
+    config
+}
+
+/// A usage read as Claude Code sends one for its `/usage` page: its own bearer and its query.
+async fn read_claude_usage(manager: Arc<Manager>) -> Response {
+    drive_full(
+        manager,
+        Method::GET,
+        "/api/oauth/usage?cedar_ember=1",
+        Some(loopback_peer()),
+        &[
+            ("authorization", "Bearer client-own"),
+            ("anthropic-beta", "oauth-2025-04-20"),
+        ],
+        "",
+    )
+    .await
+}
+
+/// **With `claudePooledUsage` on, Claude Code's usage read is answered by an account the pool
+/// can serve from**: the pooled bearer, the client's own query and beta header.
+#[tokio::test]
+async fn a_claude_usage_read_is_answered_by_a_pooled_account_when_claude_pooled_usage_is_on() {
+    let claude = CapturingUpstream::spawn().await;
+    let manager =
+        Manager::with_live_refresher(claude_pooled_usage_fleet(&claude.url, Some(true)), None);
+
+    let response = read_claude_usage(manager).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(claude.request_count(), 1, "one read, one upstream call");
+    let seen = claude.last_request();
+    assert!(
+        seen.path
+            .starts_with(crate::base::provider::CLAUDE_USAGE_PATH),
+        "{}",
+        seen.path
+    );
+    assert_eq!(seen.header("authorization"), Some("Bearer at-alice"));
+    assert_eq!(seen.header_count("authorization"), 1);
+    assert_eq!(seen.header("anthropic-beta"), Some("oauth-2025-04-20"));
+}
+
+/// **Without `claudePooledUsage`, and with only Codex's key on, Claude Code's usage read keeps
+/// the client's own login.** One key per client: turning Codex's on changes nothing here.
+#[tokio::test]
+async fn a_claude_usage_read_keeps_the_clients_login_unless_its_own_key_is_on() {
+    for (pooled_usage, codex_key) in [(None, false), (Some(false), false), (None, true)] {
+        let claude = CapturingUpstream::spawn().await;
+        let mut config = claude_pooled_usage_fleet(&claude.url, pooled_usage);
+        config
+            .extra
+            .insert("codexPooledUsage".to_string(), serde_json::json!(codex_key));
+        let manager = Manager::with_live_refresher(config, None);
+
+        let response = read_claude_usage(manager).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(claude.request_count(), 1);
+        assert_eq!(
+            claude.last_request().header("authorization"),
+            Some("Bearer client-own"),
+            "claude key {pooled_usage:?}, codex key {codex_key}"
+        );
+    }
+}
+
+/// **A pooled Claude usage answer keeps the limits and drops the banked resets**, which Claude
+/// Code offers to spend on the client's own login.
+#[tokio::test]
+async fn a_pooled_claude_usage_answer_offers_no_banked_reset() {
+    let origin = Router::new().fallback(|req: Request| async move {
+        let pooled = req
+            .headers()
+            .get("authorization")
+            .is_some_and(|bearer| bearer == "Bearer at-alice");
+        let body = if pooled {
+            r#"{"seven_day":{"utilization":9.0},"limits":[{"kind":"weekly","percent":9}],"cedar_ember":{"eligible":true,"grants":[{"id":"grant-alice"}]}}"#
+        } else {
+            r#"{"seven_day":{"utilization":100.0}}"#
+        };
+        (
+            [
+                (CONTENT_TYPE, "application/json"),
+                (
+                    HeaderName::from_static("anthropic-organization-id"),
+                    "11111111-1111-4111-8111-111111111111",
+                ),
+            ],
+            body,
+        )
+    });
+    let claude_url = stub::http(origin).url();
+    let manager =
+        Manager::with_live_refresher(claude_pooled_usage_fleet(&claude_url, Some(true)), None);
+
+    let response = read_claude_usage(manager).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get("anthropic-organization-id"),
+        None,
+        "the serving account's organization reached the client"
+    );
+    let body: Value =
+        serde_json::from_str(&body_text(response).await).expect("a JSON usage answer");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "seven_day": {"utilization": 9.0},
+            "limits": [{"kind": "weekly", "percent": 9}],
+        })
+    );
+}
+
+/// **When no pooled Claude account can serve, the read is the client's own again.**
+#[tokio::test]
+async fn a_claude_usage_read_keeps_the_clients_login_when_no_pooled_account_can_serve() {
+    let claude = CapturingUpstream::spawn().await;
+    let mut config = claude_pooled_usage_fleet(&claude.url, Some(true));
+    config
+        .extra
+        .insert("revalidationServe".to_string(), serde_json::json!(false));
+    let manager = Manager::with_live_refresher(config, None);
+    manager.mark_rate_limited(0, 600);
+
+    let response = read_claude_usage(manager).await;
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(claude.request_count(), 1);
+    assert_eq!(
+        claude.last_request().header("authorization"),
+        Some("Bearer client-own")
+    );
+}

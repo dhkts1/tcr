@@ -63,12 +63,15 @@ impl Manager {
             .cache_ttl_rewrite_enabled()
     }
 
-    /// See [`crate::base::config::Config::codex_pooled_usage_enabled`].
-    pub fn codex_pooled_usage_enabled(&self) -> bool {
-        self.config
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .codex_pooled_usage_enabled()
+    /// Is `provider`'s client answered with a pooled account's usage? See
+    /// [`crate::base::config::Config::codex_pooled_usage_enabled`] and
+    /// [`crate::base::config::Config::claude_pooled_usage_enabled`].
+    pub fn pooled_usage_enabled(&self, provider: crate::base::provider::Provider) -> bool {
+        let config = self.config.lock().unwrap_or_else(PoisonError::into_inner);
+        match provider {
+            crate::base::provider::Provider::Anthropic => config.claude_pooled_usage_enabled(),
+            crate::base::provider::Provider::Codex => config.codex_pooled_usage_enabled(),
+        }
     }
 
     /// See [`crate::base::config::Config::divert_budget`].

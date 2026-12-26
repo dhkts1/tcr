@@ -594,7 +594,7 @@ async fn a_codex_turn_is_pooled_pinned_measured_and_relayed_correctly() {
 /// **`codexPooledUsage` in the config file reaches the running server.** With the key set, the
 /// real binary answers a `codex` client's usage read with a pooled account's usage: the read
 /// reaches the Codex origin on alice's bearer and id, the first Codex account that can serve,
-/// the client receives the body the origin sent, and the boot line names the knob. Without the
+/// the client receives the usage the origin sent, and the boot line names the knob. Without the
 /// key the same read is relayed on the client's own bearer, which step 5 of
 /// `a_codex_turn_is_pooled_pinned_measured_and_relayed_correctly` holds.
 ///
@@ -615,7 +615,11 @@ async fn a_codex_usage_read_is_answered_by_the_pool_when_the_config_asks() {
         .unwrap();
 
     assert_eq!(resp.status(), 200);
-    assert_eq!(resp.text().await.unwrap(), WHAM_USAGE);
+    // Parsed, not compared as text: the proxy re-writes the body without the fields that name
+    // the serving login, so key order is not kept.
+    let answer: serde_json::Value = serde_json::from_str(&resp.text().await.unwrap()).unwrap();
+    let sent: serde_json::Value = serde_json::from_str(WHAM_USAGE).unwrap();
+    assert_eq!(answer, sent);
     let read = ledger.last();
     assert_eq!(read.origin, CODEX_ORIGIN);
     assert_eq!(read.path, "/backend-api/wham/usage");

@@ -133,13 +133,18 @@ async fn config_show_reports_running_only_with_a_proxy() {
     assert_eq!(shown.waiting(), Vec::<&str>::new(), "nothing waits at boot");
 
     set_config(&path, "switchThreshold", "0.9").await.unwrap();
+    set_config(&path, "claudePooledUsage", "on").await.unwrap();
     set_config(&path, "http1Only", "on").await.unwrap();
     let shown = config_show_document(&path).await.unwrap();
     assert_eq!(shown.saved.switch_threshold, 0.9);
     let running = shown.running.as_ref().expect("a proxy answered");
     assert_eq!(running.switch_threshold, 0.95, "the boot value");
     assert!(!running.http1_only);
-    assert_eq!(shown.waiting(), ["switchThreshold", "http1Only"]);
+    assert!(!running.claude_pooled_usage, "the boot value");
+    assert_eq!(
+        shown.waiting(),
+        ["switchThreshold", "claudePooledUsage", "http1Only"]
+    );
     fs::remove_file(&offline).ok();
     fs::remove_file(&path).ok();
 }
