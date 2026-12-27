@@ -89,7 +89,7 @@ use serving::codex_traffic::{CodexRefusals, MinuteRing};
 pub use serving::exhaustion_hint::ExhaustionHint;
 pub use serving::in_flight::InFlightGuard;
 use serving::in_flight::WarmInFlightGuard;
-use serving::serving_client::{MAX_SERVES_PER_CONNECTION, RecycleReason};
+use serving::serving_client::MAX_SERVES_PER_CONNECTION;
 use sessions::capped_map::{CappedMap, CappedSet};
 pub(crate) use upstream_client::build_serving_client;
 use upstream_client::build_shared_serving_client;
