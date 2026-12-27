@@ -2,7 +2,7 @@
 //! panic. A leaf below both the account row that holds the client and the serving code that
 //! retires and rebuilds it, so neither names the other for it.
 
-use crate::base::dial_limit::{CONNECT_TIMEOUT, DialLimitLayer, MAX_DIALS};
+use crate::base::dial_limit::{CONNECT_TIMEOUT, DialLimitLayer};
 use crate::manager::*;
 
 // Test-only fault injection for `build_serving_client`: set via
@@ -39,13 +39,13 @@ pub(crate) fn fail_next_client_build() {
 /// send); they are left in place because they are still correct for the
 /// default h2 path.
 ///
-/// Only a few connection attempts are in progress at once ([`DialLimitLayer`]),
+/// Only a few connection attempts start at once ([`DialLimitLayer`]),
 /// however many requests find no open connection. Not with `http1_only`, where
 /// every concurrent request needs a connection to itself.
 pub(crate) fn build_serving_client(http1_only: bool) -> Arc<reqwest::Client> {
     let mut builder = serving_builder(http1_only);
     if !http1_only {
-        builder = builder.connector_layer(DialLimitLayer::new(MAX_DIALS));
+        builder = builder.connector_layer(DialLimitLayer::new(CONNECT_TIMEOUT));
     }
     finish_serving_client(builder)
 }

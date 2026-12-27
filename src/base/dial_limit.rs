@@ -10,8 +10,8 @@
 //! [`DialLimitLayer`] is a reqwest connector layer that lets [`MAX_DIALS`] through at a time. The
 //! rest wait, and the pool serves all of them as soon as one HTTP/2 connection opens. Every
 //! request still makes its own attempt and gets its own error, so nothing depends on what became
-//! of another request's attempt: a hung one takes one place out of three, a cancelled one gives
-//! its place back, and a refused or unresolvable upstream is reported as itself.
+//! of another request's attempt: a cancelled one gives its place back, and a refused or
+//! unresolvable upstream is reported as itself.
 //!
 //! - hyper finishes the connect future of a request the pool has already served in a task of its
 //!   own, "so as to not waste the socket". One still waiting here has no socket to waste, so it is
@@ -19,6 +19,13 @@
 //!   request on one of these clients must be awaited in the task that first polled it.
 //! - An upstream that does not speak HTTP/2 carries one request per connection, so its waiting
 //!   requests need a connection each. The first such connection lifts the limit for good.
+//!
+//! - Attempts that hang must not lock everyone else out until they time out, so one that is still
+//!   going after [`SLOW_DIAL`] carries on without its place. That lets a new batch start every two
+//!   seconds, so the most in progress is a few batches and not one per waiting request.
+//! - Places go to the longest waiting first, which after an outage are the requests about to time
+//!   out. One with less than [`TIME_TO_DIAL`] left passes its place on, or a queue would spend
+//!   every place on attempts too short to finish.
 //!
 //! A request that is still waiting when the connect timeout ends fails as a connect timeout:
 //! reqwest applies that outside every connector layer.
@@ -35,14 +42,21 @@ use std::time::Duration;
 
 use hyper_util::client::legacy::connect::Connection;
 use tokio::sync::Semaphore;
+use tokio::time::Instant;
 use tower::{BoxError, Layer, Service, ServiceExt as _};
 
 /// How long one connection attempt to an upstream may take, TCP and TLS together.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The most connection attempts one client has in progress at once. More than one, so that a
-/// single hung attempt does not hold up the account.
-pub const MAX_DIALS: usize = 3;
+/// How many connection attempts one client starts at once. More than one, so that a single hung
+/// attempt does not hold up the account.
+const MAX_DIALS: usize = 3;
+
+/// How long an attempt may keep its place. A healthy handshake takes 100-300 ms.
+const SLOW_DIAL: Duration = Duration::from_secs(2);
+
+/// The least time a request must have left to be worth an attempt.
+const TIME_TO_DIAL: Duration = Duration::from_secs(1);
 
 /// How long an attempt that opened an HTTP/2 connection keeps its place. The pool gets the
 /// connection just after the connector returns it; giving the place up at once would let a waiting
@@ -54,12 +68,15 @@ const HANDOVER: Duration = Duration::from_millis(250);
 pub struct DialLimitLayer {
     /// Closed once the upstream turns out not to speak HTTP/2: no limit from then on.
     places: Arc<Semaphore>,
+    connect_timeout: Duration,
 }
 
 impl DialLimitLayer {
-    pub fn new(at_once: usize) -> Self {
+    /// `connect_timeout` is the client's own, which this layer does not apply but plans by.
+    pub fn new(connect_timeout: Duration) -> Self {
         Self {
-            places: Arc::new(Semaphore::new(at_once)),
+            places: Arc::new(Semaphore::new(MAX_DIALS)),
+            connect_timeout,
         }
     }
 }
@@ -71,6 +88,7 @@ impl<S> Layer<S> for DialLimitLayer {
         DialLimit {
             inner,
             places: Arc::clone(&self.places),
+            connect_timeout: self.connect_timeout,
         }
     }
 }
@@ -80,6 +98,7 @@ impl<S> Layer<S> for DialLimitLayer {
 pub struct DialLimit<S> {
     inner: S,
     places: Arc<Semaphore>,
+    connect_timeout: Duration,
 }
 
 impl<S, R> Service<R> for DialLimit<S>
@@ -101,14 +120,28 @@ where
     fn call(&mut self, request: R) -> Self::Future {
         let inner = self.inner.clone();
         let places = Arc::clone(&self.places);
+        let too_late = Instant::now() + self.connect_timeout.saturating_sub(TIME_TO_DIAL);
         Box::pin(async move {
             let asked_in = tokio::task::try_id();
             // An error means the limit was lifted.
-            let place = Arc::clone(&places).acquire_owned().await.ok();
+            let mut place = Arc::clone(&places).acquire_owned().await.ok();
             if tokio::task::try_id() != asked_in {
                 return Err("another connection already served this request".into());
             }
-            let connection = inner.oneshot(request).await?;
+            if place.is_some() && Instant::now() >= too_late {
+                drop(place);
+                // Another request's connection may still serve this one; the connect timeout ends
+                // the wait.
+                return std::future::pending().await;
+            }
+            let mut dial = std::pin::pin!(inner.oneshot(request));
+            let connection = match tokio::time::timeout(SLOW_DIAL, &mut dial).await {
+                Ok(dialled) => dialled?,
+                Err(_still_going) => {
+                    drop(place.take());
+                    dial.await?
+                }
+            };
             if !connection.connected().is_negotiated_h2() {
                 places.close();
             } else if let Some(place) = place {
@@ -224,7 +257,7 @@ mod tests {
 
     fn limited(client: reqwest::ClientBuilder) -> reqwest::Client {
         client
-            .connector_layer(DialLimitLayer::new(MAX_DIALS))
+            .connector_layer(DialLimitLayer::new(CONNECT_TIMEOUT))
             .build()
             .unwrap()
     }
@@ -304,6 +337,41 @@ mod tests {
         );
     }
 
+    /// Hung attempts that nobody cancels stop blocking the others long before they time out.
+    #[tokio::test]
+    async fn hung_dials_give_their_places_up_while_still_going() {
+        let (client, url, accepted) = upstream(Upstream::Hangs(MAX_DIALS)).await;
+        let client = limited(client);
+        let answers = tokio::time::timeout(
+            CONNECT_TIMEOUT - TIME_TO_DIAL,
+            burst(&client, &url, MAX_DIALS + 1),
+        )
+        .await
+        .expect("the last request dials without waiting for the hung ones to time out");
+        for answer in answers {
+            assert!(answer.unwrap().status().is_success());
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), MAX_DIALS + 1);
+    }
+
+    /// The first three dials hang and give their places up with less than [`TIME_TO_DIAL`] left on
+    /// every request, so nobody starts a dial it could not finish.
+    #[tokio::test]
+    async fn a_request_almost_out_of_time_does_not_dial() {
+        let (client, url, accepted) = upstream(Upstream::Hangs(usize::MAX)).await;
+        let connect_timeout = SLOW_DIAL + TIME_TO_DIAL / 2;
+        let client = client
+            .connect_timeout(connect_timeout)
+            .connector_layer(DialLimitLayer::new(connect_timeout))
+            .build()
+            .unwrap();
+        for answer in burst(&client, &url, MAX_DIALS * 3).await {
+            let err = answer.expect_err("every dial hangs");
+            assert!(err.is_connect() && err.is_timeout(), "{err:?}");
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), MAX_DIALS);
+    }
+
     /// A failed attempt gives its place to the next request, and each request reports its own
     /// failure, still recognisable as a connect failure.
     #[tokio::test]
@@ -323,9 +391,10 @@ mod tests {
     async fn an_http1_upstream_still_gets_a_connection_per_concurrent_request() {
         let (client, url, accepted) = upstream(Upstream::Http1).await;
         let client = limited(client);
-        for answer in burst(&client, &url, MAX_DIALS * 2).await {
+        for answer in burst(&client, &url, MAX_DIALS * 3).await {
             assert_eq!(answer.unwrap().version(), reqwest::Version::HTTP_11);
         }
-        assert_eq!(accepted.load(Ordering::SeqCst), MAX_DIALS * 2);
+        // Without lifting the limit the last three would be served by reused connections.
+        assert_eq!(accepted.load(Ordering::SeqCst), MAX_DIALS * 3);
     }
 }
