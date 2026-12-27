@@ -250,15 +250,19 @@ fn claude_only_frames_are_unchanged() {
         ("110 columns, nothing eligible", 110, Some(false)),
         ("110 columns, an empty fleet", 110, None),
     ];
+    // A clock with no usage offer running: an offer adds a mark beside the plan.
+    let now = anchor();
     for (label, width, alice_eligible) in frames {
         let snapshot = match alice_eligible {
-            Some(eligible) => claude_only_golden_snapshot(OffsetDateTime::now_utc(), eligible),
+            Some(eligible) => claude_only_golden_snapshot(now, eligible),
             None => empty_snapshot(),
         };
         let mut terminal =
             Terminal::new(TestBackend::new(width, 40)).expect("test backend builds a terminal");
         terminal
-            .draw(|frame| render(frame, &snapshot, 2, None))
+            .draw(|frame| {
+                render_with(frame, &snapshot, 2, None, &DashboardFacts::default(), now);
+            })
             .expect("render succeeds");
         text.push_str(&format!("== {label}\n{:?}\n", terminal.backend().buffer()));
     }

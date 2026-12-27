@@ -102,7 +102,8 @@ extension SummaryLine {
             guard let lines = AccountsSummary.lines(fleet) else { return nil }
             return SummaryLine(
                 lines: lines.map { $0.map { Run($0) } },
-                lineHelp: lines.count == 2 ? [nil, AccountsSummary.usageHelp(fleet)] : [],
+                lineHelp: lines.count == 2
+                    ? [AccountsSummary.promoHelp(fleet), AccountsSummary.usageHelp(fleet)] : [],
                 bottomPadding: V4.accountsSummaryPaddingBottom)
         }
         var second: [Run] = []
@@ -114,7 +115,11 @@ extension SummaryLine {
             second.append(Run(text: "\(QuotaFormat.usd(fleet.todayCost)) today"))
             second.append(
                 Run(text: "cache \(QuotaFormat.percent(fleet.todayCacheHitRatio))"))
-            if let unpriced = fleet.todayUnpricedRequests, unpriced > 0 {
+            let unpriced = fleet.todayUnpricedRequests ?? 0
+            if let promo = AccountsSummary.promoText(fleet, besideUnpriced: unpriced > 0) {
+                second.append(Run(SummaryRun(text: promo, role: .ok)))
+            }
+            if unpriced > 0 {
                 // Kept even though the mockup has no such case: it says the
                 // figure beside it is a FLOOR, and dropping it would make a
                 // partially-priced day read as a measured one.
@@ -122,7 +127,10 @@ extension SummaryLine {
             }
         }
         return second.isEmpty
-            ? nil : SummaryLine(lines: [second], bottomPadding: V4.accountsSummaryPaddingBottom)
+            ? nil
+            : SummaryLine(
+                lines: [second], lineHelp: [AccountsSummary.promoHelp(fleet)],
+                bottomPadding: V4.accountsSummaryPaddingBottom)
     }
 }
 

@@ -212,6 +212,7 @@ fn base(name: &str) -> AccountStatusRow {
         seat_tier: None,
         plan_display_name: None,
         plan: None,
+        usage_promo: None,
         org_uuid: None,
         org_name: None,
         access: None,

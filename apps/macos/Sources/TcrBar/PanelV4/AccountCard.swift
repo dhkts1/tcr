@@ -356,9 +356,14 @@ struct AccountCard<Actions: View>: View {
     /// a row with a handle that does not.
     private var drawnPlanName: String? {
         guard let plan = planName else { return nil }
-        return NameRowFit.drawsPlan(
-            localPart: localPart, domain: domain, plan: plan, available: nameRowWidth,
-            nameSize: V4.nameSize, planSize: V4.muteSize, gap: V4.tabGap) ? plan : nil
+        // A usage offer rides beside the plan, `Ultra · 2x`, and is what gives way
+        // first: a card with no room for both still names its plan.
+        let withPromo = account.usagePromo.map { "\(plan) · \($0.label)" }
+        return [withPromo, plan].compactMap { $0 }.first {
+            NameRowFit.drawsPlan(
+                localPart: localPart, domain: domain, plan: $0, available: nameRowWidth,
+                nameSize: V4.nameSize, planSize: V4.muteSize, gap: V4.tabGap)
+        }
     }
 
     /// What the header leaves the name row, in points.

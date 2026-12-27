@@ -218,6 +218,7 @@ fn claude_only_status_text(claude_verdict: Option<&str>) -> String {
     .into_iter()
     .collect();
     render_status_text(&StatusText {
+        now: outside_any_offer(),
         snapshot: &snapshot,
         source: StatusSource::Live,
         server_build: Some(&server),
@@ -239,6 +240,7 @@ fn an_unread_spend_block_is_said_above_the_header() {
     let (snapshot, _) = status_contract_snapshot();
     let build = BuildInfo::current();
     let text = render_status_text(&StatusText {
+        now: outside_any_offer(),
         snapshot: &snapshot,
         source: StatusSource::Live,
         server_build: Some(&build),
@@ -367,6 +369,7 @@ fn status_text_of(
         built_at: "2026-01-01T00:00:00Z".to_string(),
     };
     render_status_text(&StatusText {
+        now: outside_any_offer(),
         snapshot,
         source: StatusSource::Live,
         server_build: Some(&build),
@@ -745,6 +748,7 @@ fn the_eligible_header_prints_only_in_mixed_fleets() {
         upstream: None,
     };
     let text = render_status_text(&StatusText {
+        now: outside_any_offer(),
         snapshot: &snapshot_of(all),
         source: StatusSource::Live,
         server_build: Some(&build("abc1234")),
