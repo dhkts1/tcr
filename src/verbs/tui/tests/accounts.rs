@@ -321,3 +321,21 @@ fn relogin_hint_keeps_name_and_command() {
     let on_alice = bottom(&draw(&mixed, 110, height, 0));
     assert!(!on_alice.contains("needs re-login"), "{on_alice}");
 }
+
+/// A running usage offer is drawn beside the plan, and the name cell is the plain plan again
+/// once it ends.
+#[test]
+fn a_usage_offer_rides_beside_the_plan_until_it_ends() {
+    let mut account = snap_gate("alice", GateReason::Ok, None);
+    account.organization_type = Some("claude_max".to_string());
+    account.plan_display_name = Some("Ultra".to_string());
+    let ends = OffsetDateTime::from_unix_timestamp(tcr_status_wire::HOLIDAY_2026_ENDS_AT_MS / 1000)
+        .expect("a valid instant");
+    let drawn = |now| format!("{:?}", account_name_cell("", &account, now));
+    assert!(
+        drawn(ends - TimeDuration::seconds(1)).contains("Ultra · 2x"),
+        "{}",
+        drawn(ends - TimeDuration::seconds(1))
+    );
+    assert!(!drawn(ends).contains("2x"), "{}", drawn(ends));
+}

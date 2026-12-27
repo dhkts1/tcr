@@ -2,6 +2,7 @@
 //! panic. A leaf below both the account row that holds the client and the serving code that
 //! retires and rebuilds it, so neither names the other for it.
 
+use crate::base::dial_limit::{CONNECT_TIMEOUT, DialLimitLayer};
 use crate::manager::*;
 
 // Test-only fault injection for `build_serving_client`: set via
@@ -37,7 +38,26 @@ pub(crate) fn fail_next_client_build() {
 /// `http2_keep_alive_*` settings below become inert (h1 has no PING frame to
 /// send); they are left in place because they are still correct for the
 /// default h2 path.
+///
+/// Only a few connection attempts start at once ([`DialLimitLayer`]),
+/// however many requests find no open connection. Not with `http1_only`, where
+/// every concurrent request needs a connection to itself.
 pub(crate) fn build_serving_client(http1_only: bool) -> Arc<reqwest::Client> {
+    let mut builder = serving_builder(http1_only);
+    if !http1_only {
+        builder = builder.connector_layer(DialLimitLayer::new(CONNECT_TIMEOUT));
+    }
+    finish_serving_client(builder)
+}
+
+/// The one client behind `sharedUpstreamPool`. It reaches the Anthropic AND the
+/// Codex origin, and [`DialLimitLayer`] is for one origin, so it goes without.
+pub(in crate::manager) fn build_shared_serving_client(http1_only: bool) -> Arc<reqwest::Client> {
+    finish_serving_client(serving_builder(http1_only))
+}
+
+/// The settings every serving client has, whoever sends through it.
+fn serving_builder(http1_only: bool) -> reqwest::ClientBuilder {
     #[cfg(test)]
     assert!(
         !FAIL_NEXT_CLIENT_BUILD.with(|f| f.replace(false)),
@@ -60,7 +80,7 @@ pub(crate) fn build_serving_client(http1_only: bool) -> Arc<reqwest::Client> {
         // them mid-stream. `connect_timeout` cannot — it applies only before
         // the response headers arrive, so once a stream is flowing it is out
         // of the picture.
-        .connect_timeout(std::time::Duration::from_secs(10))
+        .connect_timeout(CONNECT_TIMEOUT)
         // Keep the single HTTP/2 connection to Anthropic warm across
         // interactive think-time pauses. reqwest reaps idle connections
         // after 90s by default, but a coding session routinely pauses
@@ -82,6 +102,10 @@ pub(crate) fn build_serving_client(http1_only: bool) -> Arc<reqwest::Client> {
     if let Some(socket) = crate::test_support::stub_upstream::client_socket() {
         builder = builder.unix_socket(socket);
     }
+    builder
+}
+
+fn finish_serving_client(builder: reqwest::ClientBuilder) -> Arc<reqwest::Client> {
     // A client that cannot be built (the TLS backend failed to initialise) leaves
     // the process unable to make any upstream request, and this function has no
     // error channel: its callers are the constructor, `from_runtimes` and the

@@ -6,6 +6,7 @@ pub mod config;
 pub mod config_keys;
 pub mod config_set;
 pub mod config_show;
+pub mod dial_limit;
 pub mod http_client;
 pub mod identity;
 pub mod log_err;
