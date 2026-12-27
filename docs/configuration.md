@@ -932,7 +932,14 @@ With it on:
 - **One connection per origin.** All accounts' requests to `api.anthropic.com` multiplex onto
   one h2 connection; Codex requests get their own, because the pool keys on the host.
 - **One serve budget.** The connection is retired after 500 sends by the whole fleet, not 500
-  per account.
+  per account. As with per-account pools, its replacement opens first and takes over only once it
+  has answered; if it cannot open, the connection in use stays and the next attempt comes 50 sends
+  later. With both Claude and Codex accounts, the replacement must open to both hosts, so while one
+  host is unreachable the connection to the other is not retired either.
+- **No limit on connection attempts.** With per-account pools, an account starts at most
+  three attempts at a time, however many requests find no open connection; one still going after two
+  seconds makes room for another. The shared client reaches
+  two hosts, and attempts stuck on one would hold up the other, so it has no such limit.
 - **One recycle per reset storm.** A stream reset retires the shared connection once. Further
   reset reports against the connection already retired do nothing, because their retries already
   land on the new one.

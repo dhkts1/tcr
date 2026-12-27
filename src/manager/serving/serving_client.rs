@@ -34,7 +34,38 @@ use crate::manager::*;
 /// bytes arrived on. Account rotation is the expensive one (measured 5-10x the
 /// quota of a warm serve), and it is exactly what this constant exists to make
 /// rarer.
+///
+/// Cheap only while new connections open. The connection being retired is OLD, not
+/// broken, so it stays in use until its replacement has answered once
+/// ([`Manager::replace_client_when_open`]). It used to be dropped first: on
+/// 2026-12-27, with the host's new connections timing out, that took one account
+/// from serving normally to 723 connect failures in nine minutes, three times
+/// right after a retirement, while accounts still holding their old connection
+/// had none.
 pub(in crate::manager) const MAX_SERVES_PER_CONNECTION: u32 = 500;
+
+/// Upstream sends to wait before trying again when a retired connection's
+/// replacement could not be opened. A tenth of the budget: soon enough that the
+/// connection stays far below the ages where resets concentrate, and rare enough
+/// that an unreachable upstream is not probed on every send.
+pub(in crate::manager) const SERVES_BETWEEN_OPENING_ATTEMPTS: u32 = 50;
+
+/// How long a replacement connection may take to open and answer its first
+/// request. Nobody waits on it, so it is the connect timeout plus room to answer.
+const OPENING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Prove `client` holds an open connection to `origin`, leaving it in the pool.
+///
+/// The request carries no credential and names no account. Any HTTP answer will do,
+/// and both origins answer this one with a 404.
+async fn open_connection(client: &reqwest::Client, origin: &str) -> reqwest::Result<()> {
+    client
+        .head(format!("{}/", origin.trim_end_matches('/')))
+        .timeout(OPENING_TIMEOUT)
+        .send()
+        .await
+        .map(drop)
+}
 
 /// The one upstream client every account sends through when
 /// [`crate::base::config::Config::shared_upstream_pool`] is on, and its age.
@@ -52,7 +83,7 @@ pub(in crate::manager) struct SharedUpstream {
 impl SharedUpstream {
     pub(in crate::manager) fn new(http1_only: bool) -> Self {
         Self {
-            http: build_serving_client(http1_only),
+            http: build_shared_serving_client(http1_only),
             serves_since_build: 0,
         }
     }
@@ -63,7 +94,7 @@ impl SharedUpstream {
 
     /// Count one send on the shared client and claim its recycle when the budget
     /// is spent. Resetting the counter IS the claim, the same exclusivity rule as
-    /// the per-account counter in [`Manager::enter_in_flight_at`].
+    /// the per-account counter in [`Manager::claim_send`].
     pub(in crate::manager) const fn count_serve(&mut self) -> bool {
         self.serves_since_build = self.serves_since_build.saturating_add(1);
         if self.serves_since_build >= MAX_SERVES_PER_CONNECTION {
@@ -80,7 +111,7 @@ impl SharedUpstream {
     }
 }
 
-/// Why [`Manager::recycle_client`] is retiring one account's client, so its
+/// Why [`Manager::install_client`] is replacing one account's client, so its
 /// log line names the cause instead of always claiming a spent serve budget.
 /// A sleep retires every account at once and logs its own line
 /// (`Manager::retire_every_client_after_sleep`), so it is not a variant here.
@@ -99,7 +130,10 @@ impl Manager {
     /// can tell (see [`crate::clients::wake`]). Each account's next send then opens a
     /// new connection instead of failing once on a dead one and retrying.
     ///
-    /// Same rules as [`Self::recycle_client`]: in-flight requests keep their
+    /// At once, unlike [`Self::replace_client_when_open`]: these connections are
+    /// most likely dead, so there is nothing worth keeping until the new ones open.
+    ///
+    /// Same rules as [`Self::install_client`]: in-flight requests keep their
     /// own `Arc` of the old client, and the replacements are built with no lock
     /// held. An account appended between the count and the swap already came
     /// with a fresh client of its own, so it is left alone. Each swapped
@@ -113,7 +147,7 @@ impl Manager {
     /// them would cost TLS setup for nothing.
     pub(in crate::manager) fn retire_every_client_after_sleep(&self, slept: std::time::Duration) {
         if let Some(shared) = &self.shared_upstream {
-            let fresh = build_serving_client(self.http1_only());
+            let fresh = build_shared_serving_client(self.http1_only());
             shared
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -167,24 +201,19 @@ impl Manager {
     /// broken connection, the live incident this exists to fix: 477
     /// stream-reset failures across every account over 11 minutes, cured only
     /// by a full process restart, because nothing in the ladder ever swapped
-    /// the connection out. This is [`Self::recycle_client`] with
-    /// [`RecycleReason::StreamReset`], so its one log line names the reset
-    /// rather than a serve budget that was never spent.
+    /// the connection out. The swap happens at once, because the connection it
+    /// replaces is broken: the retry needs a fresh one, not the old one kept
+    /// alive until a fresh one answers.
     ///
-    /// `failed` is the client the reset stream was sent on. The per-account
-    /// path does not read it and recycles exactly as it always has. The shared
-    /// path does: there, one network fault resets streams from many accounts at
-    /// once, and each of their requests reports it here. Only a report against
-    /// the CURRENT shared client swaps it; a report against a client someone
-    /// already retired is a no-op, because its retry will check out the fresh
-    /// one anyway. So a storm of N resets costs one new connection, not N
-    /// handshakes that each throw away the connection the last one just opened.
+    /// `failed` is the client the reset stream was sent on. Only a report against
+    /// the CURRENT client swaps it. A report against a client already retired is a
+    /// no-op, because its retry will check out the current one anyway: so a storm of
+    /// N resets costs one new connection, not N handshakes that each throw away the
+    /// connection the last one just opened, and a late reset on a connection whose
+    /// replacement has taken over cannot drop that open replacement.
     pub fn recycle_client_after_reset(&self, idx: usize, failed: &Arc<reqwest::Client>) {
-        if self.shared_upstream.is_some() {
-            self.recycle_shared_client(idx, RecycleReason::StreamReset, Some(failed));
-            return;
-        }
-        self.recycle_client(idx, RecycleReason::StreamReset);
+        let fresh = self.fresh_client();
+        self.install_client(idx, fresh, RecycleReason::StreamReset, failed);
     }
 
     /// Whether every account sends through one shared client
@@ -209,92 +238,158 @@ impl Manager {
         self.shared_upstream.is_some()
     }
 
-    /// Swap the shared client for a fresh one, logged against the account
-    /// whose send asked for it. `only_if_current`, when given, makes the swap
-    /// conditional on the shared client still being that one (see
-    /// [`Self::recycle_client_after_reset`]). Built with no lock held, the
-    /// same rule as [`Self::recycle_client`]; the accounts lock is read for
-    /// the name BEFORE the shared lock is taken, so the two are never nested.
-    pub(in crate::manager) fn recycle_shared_client(
-        &self,
-        idx: usize,
-        reason: RecycleReason,
-        only_if_current: Option<&Arc<reqwest::Client>>,
-    ) {
-        let Some(shared) = &self.shared_upstream else {
-            return;
-        };
-        let account = self.account_name(idx);
-        let fresh = build_serving_client(self.http1_only());
-        {
-            let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
-            if only_if_current.is_some_and(|failed| !Arc::ptr_eq(failed, &shared.http)) {
-                return;
-            }
-            shared.replace(fresh);
-        }
-        let account = account.as_deref().unwrap_or("?");
-        match reason {
-            RecycleReason::ServeBudget => tracing::info!(
-                account_index = idx,
-                account,
-                serves = MAX_SERVES_PER_CONNECTION,
-                shared_upstream_pool = true,
-                "retiring the upstream connection after its serve budget — \
-                 a fresh h2 connection costs a handshake, not a prompt-cache miss"
-            ),
-            RecycleReason::StreamReset => tracing::info!(
-                account_index = idx,
-                account,
-                shared_upstream_pool = true,
-                "retiring the upstream connection after an HTTP/2 stream reset, \
-                 the connection survives the reset, so the retry needs a fresh one"
-            ),
+    /// An unopened client of the kind this process sends through.
+    fn fresh_client(&self) -> Arc<reqwest::Client> {
+        if self.shared_upstream_pool() {
+            build_shared_serving_client(self.http1_only())
+        } else {
+            build_serving_client(self.http1_only())
         }
     }
 
-    /// Retire account `idx`'s HTTP client and give it a fresh one, dropping the
-    /// pooled h2 connection that has now carried [`MAX_SERVES_PER_CONNECTION`]
-    /// sends before Anthropic's edge drains it out from under us.
+    /// Every origin account `idx`'s client sends to: its own provider's, or, for the
+    /// shared client, each provider that has an account.
+    fn origins_behind_client(&self, idx: usize) -> Vec<String> {
+        let accounts = self.accounts.read().unwrap_or_else(PoisonError::into_inner);
+        let mut origins: Vec<String> = Vec::new();
+        for (i, account) in accounts.iter().enumerate() {
+            if i != idx && (account.removed || !self.shared_upstream_pool()) {
+                continue;
+            }
+            let origin = self.upstream_for(account.provider);
+            if !origins.iter().any(|seen| seen == origin) {
+                origins.push(origin.to_string());
+            }
+        }
+        origins
+    }
+
+    /// Replace the client behind account `idx`, whose connection has carried
+    /// [`MAX_SERVES_PER_CONNECTION`] sends, before Anthropic's edge drains it out
+    /// from under us. The replacement opens in the background and takes over only
+    /// once it has answered; until then every send stays on the current client.
     ///
     /// Requests already in flight are untouched. Each holds its own
     /// `Arc<reqwest::Client>` clone, taken by [`Self::http_client`] before the
-    /// send, so the OLD client — and the connection carrying their streams —
-    /// stays alive until the last of them finishes and drops the final `Arc`.
-    /// Only sends selected after this point get the new pool. That is the whole
-    /// reason this swaps an `Arc` instead of reaching into the existing client.
+    /// send, so the OLD client, and the connection carrying their streams, stays
+    /// alive until the last of them finishes and drops the final `Arc`.
     ///
-    /// The replacement is built with NEITHER lock held, matching
-    /// [`Self::add_or_update_account`]'s Added path and for the same reason: a
-    /// panic in [`build_serving_client`] (which tests inject) must not poison
-    /// `self.accounts`.
-    ///
-    /// `reason` is the caller's, and picks the one log line this writes: the
-    /// line used to claim a spent serve budget for every recycle, including
-    /// the stream-reset one.
-    pub(in crate::manager) fn recycle_client(&self, idx: usize, reason: RecycleReason) {
-        let fresh = build_serving_client(self.http1_only());
+    /// Called at most once per spent budget: claiming the budget resets its counter.
+    pub(in crate::manager) fn replace_client_when_open(self: &Arc<Self>, idx: usize) {
+        let Some(current) = self.http_client(idx) else {
+            // Stale index: accounts are appended, never removed, so this is not
+            // reachable on the live path, same rationale as `http_client`.
+            return;
+        };
+        let runtime = match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                // Every production send runs on the runtime; a test driving this
+                // from a plain thread keeps its client.
+                tracing::debug!(error = %err, "no runtime to open a replacement upstream connection on");
+                self.postpone_replacement(idx, &current);
+                return;
+            }
+        };
+        let manager = Arc::clone(self);
+        runtime.spawn(async move {
+            let fresh = manager.fresh_client();
+            for origin in manager.origins_behind_client(idx) {
+                if let Err(err) = open_connection(&fresh, &origin).await {
+                    let account = manager.account_name(idx);
+                    tracing::warn!(
+                        account_index = idx,
+                        account = account.as_deref().unwrap_or("?"),
+                        retry_after_serves = SERVES_BETWEEN_OPENING_ATTEMPTS,
+                        error = ?err,
+                        "could not open a replacement upstream connection; \
+                         keeping the one in use"
+                    );
+                    manager.postpone_replacement(idx, &current);
+                    return;
+                }
+            }
+            manager.install_client(idx, fresh, RecycleReason::ServeBudget, &current);
+        });
+    }
+
+    /// Make the client behind account `idx` due for replacement again after
+    /// [`SERVES_BETWEEN_OPENING_ATTEMPTS`] more sends, unless something else has
+    /// already replaced `current`, whose successor has a budget of its own.
+    fn postpone_replacement(&self, idx: usize, current: &Arc<reqwest::Client>) {
+        let serves = MAX_SERVES_PER_CONNECTION - SERVES_BETWEEN_OPENING_ATTEMPTS;
+        if let Some(shared) = &self.shared_upstream {
+            let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if Arc::ptr_eq(current, &shared.http) {
+                shared.serves_since_build = serves;
+            }
+            return;
+        }
         let mut accounts = self
             .accounts
             .write()
             .unwrap_or_else(PoisonError::into_inner);
-        let Some(account) = accounts.get_mut(idx) else {
-            // Stale index: accounts are appended, never removed, so this is not
-            // reachable on the live path — same rationale as `http_client`.
-            return;
-        };
-        account.http = fresh;
+        if let Some(account) = accounts.get_mut(idx)
+            && Arc::ptr_eq(current, &account.http)
+        {
+            account.serves_since_client_build = serves;
+        }
+    }
+
+    /// Put `fresh` behind account `idx` (behind every account, with the shared pool
+    /// on) and start its serve budget at zero, unless something else has already
+    /// replaced `current`: a stream reset can retire the connection while its
+    /// replacement is still opening, and several requests can report one fault.
+    ///
+    /// Takes a BUILT client because [`build_serving_client`] can panic (which tests
+    /// inject), and a panic with either lock held would poison it. The accounts lock
+    /// is read for the name before the shared lock is taken, so the two never nest.
+    ///
+    /// `reason` picks the one log line this writes.
+    fn install_client(
+        &self,
+        idx: usize,
+        fresh: Arc<reqwest::Client>,
+        reason: RecycleReason,
+        current: &Arc<reqwest::Client>,
+    ) {
+        let account = self.account_name(idx);
+        if let Some(shared) = &self.shared_upstream {
+            let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if !Arc::ptr_eq(current, &shared.http) {
+                return;
+            }
+            shared.replace(fresh);
+        } else {
+            let mut accounts = self
+                .accounts
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(row) = accounts.get_mut(idx) else {
+                // Stale index, same rationale as `replace_client_when_open`.
+                return;
+            };
+            if !Arc::ptr_eq(current, &row.http) {
+                return;
+            }
+            row.http = fresh;
+            row.serves_since_client_build = 0;
+        }
+        let account = account.as_deref().unwrap_or("?");
+        let shared_upstream_pool = self.shared_upstream_pool();
         match reason {
             RecycleReason::ServeBudget => tracing::info!(
                 account_index = idx,
-                account = %account.name,
+                account,
                 serves = MAX_SERVES_PER_CONNECTION,
+                shared_upstream_pool,
                 "retiring the upstream connection after its serve budget — \
-                 a fresh h2 connection costs a handshake, not a prompt-cache miss"
+                 its replacement is already open"
             ),
             RecycleReason::StreamReset => tracing::info!(
                 account_index = idx,
-                account = %account.name,
+                account,
+                shared_upstream_pool,
                 "retiring the upstream connection after an HTTP/2 stream reset, \
                  the connection survives the reset, so the retry needs a fresh one"
             ),

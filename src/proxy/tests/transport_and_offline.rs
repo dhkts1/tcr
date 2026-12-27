@@ -401,9 +401,10 @@ fn the_relay_client_is_retired_on_the_first_relay_after_a_sleep() {
 /// its own line AND the serve-budget one, so the log claimed a budget that
 /// was never spent. The serve-budget half is the positive control: the
 /// capture can see that wording when it is due.
-#[test]
-fn each_client_recycle_logs_only_its_own_reason() {
-    let manager = Manager::with_live_refresher(dummy_config(None, "http://127.0.0.1:1"), None);
+#[tokio::test]
+async fn each_client_recycle_logs_only_its_own_reason() {
+    let upstream = crate::test_support::stub_upstream::http(Router::new());
+    let manager = Manager::with_live_refresher(dummy_config(None, &upstream.url()), None);
 
     let reset_log = SharedBuf::default();
     let subscriber = tracing_subscriber::fmt()
@@ -429,14 +430,17 @@ fn each_client_recycle_logs_only_its_own_reason() {
         .with_writer(budget_log.clone())
         .with_ansi(false)
         .finish();
-    tracing::subscriber::with_default(subscriber, || {
-        for _ in 0..10_000 {
-            drop(manager.enter_in_flight(0));
-            if budget_log.contents().contains("serve budget") {
-                break;
-            }
+    // The replacement opens in a task on this test's own thread, so a thread-wide default
+    // captures its line too. The pause lets it run between sends.
+    let capture = tracing::subscriber::set_default(subscriber);
+    for _ in 0..10_000 {
+        drop(manager.enter_in_flight(0));
+        if budget_log.contents().contains("serve budget") {
+            break;
         }
-    });
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    drop(capture);
     let budget_log = budget_log.contents();
     assert_eq!(
         budget_log.matches("after its serve budget").count(),
