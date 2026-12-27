@@ -205,18 +205,15 @@ impl Manager {
     /// replaces is broken: the retry needs a fresh one, not the old one kept
     /// alive until a fresh one answers.
     ///
-    /// `failed` is the client the reset stream was sent on. The per-account
-    /// path does not read it and recycles exactly as it always has. The shared
-    /// path does: there, one network fault resets streams from many accounts at
-    /// once, and each of their requests reports it here. Only a report against
-    /// the CURRENT shared client swaps it; a report against a client someone
-    /// already retired is a no-op, because its retry will check out the fresh
-    /// one anyway. So a storm of N resets costs one new connection, not N
-    /// handshakes that each throw away the connection the last one just opened.
+    /// `failed` is the client the reset stream was sent on. Only a report against
+    /// the CURRENT client swaps it. A report against a client already retired is a
+    /// no-op, because its retry will check out the current one anyway: so a storm of
+    /// N resets costs one new connection, not N handshakes that each throw away the
+    /// connection the last one just opened, and a late reset on a connection whose
+    /// replacement has taken over cannot drop that open replacement.
     pub fn recycle_client_after_reset(&self, idx: usize, failed: &Arc<reqwest::Client>) {
-        let only_if_current = self.shared_upstream_pool().then_some(failed);
         let fresh = self.fresh_client();
-        self.install_client(idx, fresh, RecycleReason::StreamReset, only_if_current);
+        self.install_client(idx, fresh, RecycleReason::StreamReset, failed);
     }
 
     /// Whether every account sends through one shared client
@@ -312,7 +309,7 @@ impl Manager {
                     return;
                 }
             }
-            manager.install_client(idx, fresh, RecycleReason::ServeBudget, Some(&current));
+            manager.install_client(idx, fresh, RecycleReason::ServeBudget, &current);
         });
     }
 
@@ -340,10 +337,9 @@ impl Manager {
     }
 
     /// Put `fresh` behind account `idx` (behind every account, with the shared pool
-    /// on) and start its serve budget at zero. With `only_if_current`, do nothing
-    /// when that client has already been replaced: a stream reset can retire the
-    /// connection while its replacement is still opening, and several requests can
-    /// report one fault on the shared client.
+    /// on) and start its serve budget at zero, unless something else has already
+    /// replaced `current`: a stream reset can retire the connection while its
+    /// replacement is still opening, and several requests can report one fault.
     ///
     /// Takes a BUILT client because [`build_serving_client`] can panic (which tests
     /// inject), and a panic with either lock held would poison it. The accounts lock
@@ -355,15 +351,12 @@ impl Manager {
         idx: usize,
         fresh: Arc<reqwest::Client>,
         reason: RecycleReason,
-        only_if_current: Option<&Arc<reqwest::Client>>,
+        current: &Arc<reqwest::Client>,
     ) {
         let account = self.account_name(idx);
-        let replaced = |now: &Arc<reqwest::Client>| {
-            only_if_current.is_some_and(|expected| !Arc::ptr_eq(expected, now))
-        };
         if let Some(shared) = &self.shared_upstream {
             let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
-            if replaced(&shared.http) {
+            if !Arc::ptr_eq(current, &shared.http) {
                 return;
             }
             shared.replace(fresh);
@@ -376,7 +369,7 @@ impl Manager {
                 // Stale index, same rationale as `replace_client_when_open`.
                 return;
             };
-            if replaced(&row.http) {
+            if !Arc::ptr_eq(current, &row.http) {
                 return;
             }
             row.http = fresh;

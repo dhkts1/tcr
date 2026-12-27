@@ -296,8 +296,8 @@ async fn the_upstream_client_is_replaced_once_its_serve_budget_is_spent() {
 /// The 2026-12-27 failure: new connections stop opening while the one in use still
 /// works. The account must keep serving on it, and move to a new one once it can.
 ///
-/// The upstream accepts one connection and then stops listening, so a second is
-/// refused; later it listens on the same port again.
+/// The upstream serves one connection and hangs up on every later one, until it is
+/// told to serve them again.
 #[tokio::test]
 async fn a_connection_whose_replacement_cannot_open_keeps_serving() {
     async fn serve(stream: tokio::net::TcpStream) {
@@ -318,10 +318,17 @@ async fn a_connection_whose_replacement_cannot_open_keeps_serving() {
         .await
         .expect("bind");
     let addr = listener.local_addr().expect("local addr");
+    let healthy = Arc::new(AtomicBool::new(false));
+    let serves_new_connections = Arc::clone(&healthy);
     tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("accept");
-        drop(listener);
-        serve(stream).await;
+        let (first, _) = listener.accept().await.expect("accept");
+        tokio::spawn(serve(first));
+        loop {
+            let (stream, _) = listener.accept().await.expect("accept");
+            if serves_new_connections.load(Ordering::SeqCst) {
+                tokio::spawn(serve(stream));
+            }
+        }
     });
 
     let mut config = config_with(vec![account("a", 0)]);
@@ -351,13 +358,7 @@ async fn a_connection_whose_replacement_cannot_open_keeps_serving() {
         .await
         .expect("the account still serves on the connection it has");
 
-    let listener = tokio::net::TcpListener::bind(addr).await.expect("rebind");
-    tokio::spawn(async move {
-        loop {
-            let (stream, _) = listener.accept().await.expect("accept");
-            tokio::spawn(serve(stream));
-        }
-    });
+    healthy.store(true, Ordering::SeqCst);
     for _ in 0..SERVES_BETWEEN_OPENING_ATTEMPTS {
         drop(manager.enter_in_flight(0));
     }
@@ -515,15 +516,12 @@ async fn the_shared_pool_hands_every_account_one_client_and_one_fleet_wide_budge
     );
 }
 
-/// One network fault resets streams from many accounts at once, and each of
-/// their requests asks for a recycle. On the shared pool only the first
-/// report against the CURRENT client swaps it; later reports naming the
-/// already-retired client are no-ops, so a reset storm opens one connection.
-///
-/// The control half: the per-account path ignores which client failed and
-/// recycles on every call, exactly as before the switch existed.
+/// One network fault resets many streams at once, and each of their requests asks
+/// for a recycle. Only the first report against the CURRENT client swaps it; later
+/// reports naming the already-retired client are no-ops, so a reset storm opens one
+/// connection, on the shared pool and on an account's own.
 #[test]
-fn a_reset_storm_on_the_shared_pool_retires_its_client_once() {
+fn a_reset_storm_retires_a_client_once() {
     let manager = shared_pool_manager(&["a", "b"]);
     let failed = manager.http_client(0).expect("account 0 exists");
 
@@ -552,12 +550,13 @@ fn a_reset_storm_on_the_shared_pool_retires_its_client_once() {
     per_account.recycle_client_after_reset(0, &stale);
     let once = per_account.http_client(0).expect("account 0 exists");
     per_account.recycle_client_after_reset(0, &stale);
+    assert!(!Arc::ptr_eq(&stale, &once), "the first report retires it");
     assert!(
-        !Arc::ptr_eq(
+        Arc::ptr_eq(
             &once,
             &per_account.http_client(0).expect("account 0 exists")
         ),
-        "control: the per-account path recycles on every call, as it always has"
+        "a late report against the retired client must not drop its replacement"
     );
 }
 

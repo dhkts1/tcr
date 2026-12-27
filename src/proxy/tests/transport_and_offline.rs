@@ -403,7 +403,7 @@ fn the_relay_client_is_retired_on_the_first_relay_after_a_sleep() {
 /// capture can see that wording when it is due.
 #[tokio::test]
 async fn each_client_recycle_logs_only_its_own_reason() {
-    let upstream = crate::test_support::stub_upstream::http(axum::Router::new());
+    let upstream = crate::test_support::stub_upstream::http(Router::new());
     let manager = Manager::with_live_refresher(dummy_config(None, &upstream.url()), None);
 
     let reset_log = SharedBuf::default();
