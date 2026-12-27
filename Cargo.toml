@@ -405,7 +405,7 @@ mdns-sd = "0.22"
 # over mDNS on it, and the route trick read that Mac as having no network.
 # `if-addrs` is already resolved in `Cargo.lock` through `mdns-sd` above, so
 # this adds one dependency EDGE and no new package.
-if-addrs = "0.15"
+if-addrs = "0.16"
 # The peer-mesh wire types, shared by both ends of a peer stream: the same
 # split, and for the same reason, as `tcr-status-wire` above.
 tcr-peer-wire = { path = "crates/tcr-peer-wire" }
