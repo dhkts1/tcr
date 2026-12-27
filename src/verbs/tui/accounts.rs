@@ -113,12 +113,21 @@ pub(super) const fn accounts_layout(width: u16) -> AccountsLayout {
 /// An Anthropic row is drawn exactly as it always was, its name and plan clipped by the column.
 /// A Codex row is fitted to the column by [`codex_name_cell`] instead, because its name says
 /// which seat of a login it is at the END (`/codex`, `/codex-2`), the part a clip would cut.
-fn account_name_cell(marker: &str, account: &AccountSnapshot) -> Cell<'static> {
+pub(super) fn account_name_cell(
+    marker: &str,
+    account: &AccountSnapshot,
+    now: OffsetDateTime,
+) -> Cell<'static> {
     let (name, plan) = match account.provider {
         Provider::Anthropic => (account.name.clone(), account.plan_label()),
         Provider::Codex => codex_name_cell(&account.name, short_plan(account).as_deref()),
     };
     let text = format!("{marker}{name}");
+    // A usage offer running on the plan rides beside it: `Ultra · 2x`.
+    let plan = match (plan, account.usage_promo(now)) {
+        (Some(plan), Some(promo)) => Some(format!("{plan} · {}x", promo.multiplier)),
+        (plan, _) => plan,
+    };
     match plan {
         Some(plan) => Cell::from(Line::from(vec![
             Span::raw(text),
@@ -583,7 +592,7 @@ fn account_row(
     // profiled, matching the plain-text renderer's omitted `plan=`. A
     // Codex row fits its name and short plan to the column: see
     // `codex_name_cell`.
-    let name = account_name_cell(marker, account);
+    let name = account_name_cell(marker, account, now);
     // A Codex plan may not have a window at all (ChatGPT Pro reports only
     // its weekly one), and ChatGPT has no model-scoped weekly window, so
     // a Codex row's Fable cell is blank.

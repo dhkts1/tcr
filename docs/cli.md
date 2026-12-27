@@ -1714,6 +1714,7 @@ has: *which* of these is the company seat?
 | key | shape | what it is |
 |---|---|---|
 | `plan` | string or `null` | the customer-facing label: `Ultra`, `Max 20x`, `Team 5x`, `Team Standard`, `Pro`, … `null` for an account never profiled — never a fabricated default |
+| `usagePromo` | object, absent when none runs | a limited-time offer under which usage counts for less toward the limits: `multiplier` (`2` means a request counts half) and `endsAtMs`. `usage_promo=2x` in the text form, `2x` beside the plan in the TUI and on TcrBar's account card, and `2x until 4 Jan` on TcrBar's Accounts tab. The dates are Anthropic's published terms, written into tcr, because no response names the offer; routing does not read it. An account created after the offer began does not have the offer and is still marked |
 | `planDisplayName` | string or `null` | the plan's own name as the provider shows it, verbatim (`Ultra`). `null` on an org whose profile has none, Team among them |
 | `organizationType` | string or `null` | the provider's own word, verbatim: `claude_max`, `claude_team`, `claude_pro`, `claude_enterprise` |
 | `rateLimitTier` | string or `null` | verbatim, e.g. `default_claude_max_20x` — the rate-limit multiplier, when it names one |

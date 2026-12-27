@@ -24,8 +24,8 @@ use super::live_reads::{
 };
 use super::render::{
     CACHE_SIGNAL_FLOOR_REQUESTS, account_status_rows, account_status_rows_at, claude_resets_token,
-    codex_tail, format_reset_clock, format_reset_countdown, held_suffix, render_accounts_json,
-    status_rows_json,
+    codex_tail, format_reset_clock, format_reset_countdown, held_suffix, render_accounts_at,
+    render_accounts_json, status_rows_json,
 };
 use super::status::{
     StatusText, build_fields, codex_traffic_notes, codex_wire_facts, eligible_token,
@@ -749,7 +749,8 @@ fn status_contract_rendered() -> String {
     // itself emits none.
     format!(
         "{}\n",
-        render_accounts_json(
+        status_rows_json(account_status_rows_at(
+            outside_any_offer(),
             &snapshot,
             &thresholds,
             StatusSource::Live,
@@ -757,8 +758,18 @@ fn status_contract_rendered() -> String {
             false,
             None,
             &group_colors,
-        )
+            None,
+            None,
+        ))
     )
+}
+
+/// The instant the holiday offer ends: a clock with no usage offer running
+/// ([`tcr_status_wire::usage_promo`]) and every reset in the fixtures behind it, for the tests
+/// that pin a line's bytes.
+fn outside_any_offer() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(tcr_status_wire::HOLIDAY_2026_ENDS_AT_MS / 1000)
+        .expect("a valid instant")
 }
 
 /// A canonical Codex row before the facts its state adds: active, probed `ok`, in no

@@ -322,6 +322,57 @@ fn spend_limit_text_line_shows_the_spend_and_is_omitted_without_one() {
     );
 }
 
+/// While a usage offer runs, each account on a covered plan says so in both forms of
+/// `tcr status`, and an account whose plan is unknown says nothing. Once it ends, neither
+/// form carries a trace of it.
+#[test]
+fn a_usage_offer_shows_only_while_it_runs_and_only_on_a_known_plan() {
+    let (snapshot, thresholds) = status_contract_snapshot();
+    let at = |now_ms: i64| {
+        let now = OffsetDateTime::from_unix_timestamp(now_ms / 1000).expect("a valid instant");
+        let text = render_accounts_at(now, &snapshot, StatusSource::Live);
+        let rows = account_status_rows_at(
+            now,
+            &snapshot,
+            &thresholds,
+            StatusSource::Live,
+            None,
+            false,
+            None,
+            &std::collections::BTreeMap::new(),
+            None,
+            None,
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&status_rows_json(rows)).expect("an array");
+        (text, json)
+    };
+
+    let ends = tcr_status_wire::HOLIDAY_2026_ENDS_AT_MS;
+    let (text, json) = at(ends - 1000);
+    let line_for = |name: &str| {
+        text.lines()
+            .find(|l| l.contains(name))
+            .unwrap_or_else(|| panic!("{name} line in {text}"))
+    };
+    assert!(
+        line_for("alice@example.com").contains(" plan=Max 20x usage_promo=2x 5h="),
+        "{text}"
+    );
+    assert!(
+        !line_for("dave@example.com").contains("usage_promo"),
+        "{text}"
+    );
+    assert_eq!(
+        json[0]["usagePromo"],
+        serde_json::json!({ "multiplier": 2, "endsAtMs": ends })
+    );
+
+    let (text, json) = at(ends);
+    assert!(!text.contains("usage_promo"), "{text}");
+    assert!(!json.to_string().contains("usagePromo"), "{json}");
+}
+
 /// `plan=` on the text path: the derived label, greppable, on every account
 /// that has been profiled — and the token omitted ENTIRELY, never
 /// `plan=unknown`, for one that has not. This is the only token that tells
