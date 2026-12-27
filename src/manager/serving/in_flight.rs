@@ -55,11 +55,9 @@ impl Manager {
     ///
     /// Also ages the account's HTTP client: this is the one call taken exactly
     /// once per upstream send, so it is where [`MAX_SERVES_PER_CONNECTION`] is
-    /// counted and where a due recycle is claimed. The accounts write-lock is
-    /// taken here and then AGAIN by [`Self::recycle_client`] — never nested, and
-    /// never held across the client build. It used to be a single uncontested
-    /// section; that is why the claim resets the counter rather than letting
-    /// `recycle_client` re-read it, which would race between the two sections.
+    /// counted and where a spent budget is claimed. The replacement opens in the
+    /// background ([`Self::replace_client_when_open`]), so this send and the ones
+    /// after it stay on the current client until the new one has answered.
     ///
     /// It is also where a sleep is noticed, for the same reason: it runs once
     /// per send and BEFORE the proxy checks the send's client out with
@@ -71,19 +69,29 @@ impl Manager {
         if let Some(slept) = self.wake.observe() {
             self.retire_every_client_after_sleep(slept);
         }
-        self.enter_in_flight_at(idx, OffsetDateTime::now_utc())
+        let (guard, budget_spent) = self.claim_send(idx, OffsetDateTime::now_utc());
+        if budget_spent {
+            self.replace_client_when_open(idx);
+        }
+        guard
     }
 
-    /// Claim a send slot and stamp it on the caller's clock. Sleep observation
-    /// belongs to the production wrapper; RAII and client recycling are shared.
-    /// Replay-only entry; production sends use [`Self::enter_in_flight`] to observe sleep.
+    /// Claim a send slot and stamp it on the caller's clock. Replay-only entry: a
+    /// replay sends nothing upstream, so it neither observes a sleep nor opens a
+    /// connection. Production sends use [`Self::enter_in_flight`].
     #[doc(hidden)]
     pub fn enter_in_flight_at(self: &Arc<Self>, idx: usize, now: OffsetDateTime) -> InFlightGuard {
+        self.claim_send(idx, now).0
+    }
+
+    /// Take the send slot. The flag is `true` when this send spent the serve budget
+    /// of the client behind `idx`, for exactly one of the sends racing across it.
+    fn claim_send(&self, idx: usize, now: OffsetDateTime) -> (InFlightGuard, bool) {
         // With the shared pool on, the serve budget belongs to the shared client
         // and is counted there, after the accounts lock is released (the two
         // locks are never nested); the per-account counter stays at 0.
         let mut sends_on_shared = false;
-        let claimed_recycle = {
+        let mut budget_spent = {
             let mut accounts = self
                 .accounts
                 .write()
@@ -100,10 +108,10 @@ impl Manager {
                     account.last_served_ms = odt_to_ms(now);
                     account.serves_since_client_build =
                         account.serves_since_client_build.saturating_add(1);
-                    // Claim the recycle under the SAME write lock that observes the
+                    // Claim the replacement under the SAME write lock that observes the
                     // threshold, and reset the counter as the act of claiming it:
                     // that is what makes the claim exclusive, so two sends crossing
-                    // the threshold concurrently cannot both rebuild — the loser
+                    // the threshold concurrently cannot both replace — the loser
                     // reads 0 and returns false.
                     if account.serves_since_client_build >= MAX_SERVES_PER_CONNECTION {
                         account.serves_since_client_build = 0;
@@ -115,23 +123,16 @@ impl Manager {
                 None => false,
             }
         };
-        if claimed_recycle {
-            self.recycle_client(idx, RecycleReason::ServeBudget);
-        }
         if sends_on_shared && let Some(shared) = &self.shared_upstream {
-            // A statement of its own so the guard drops here, before
-            // `recycle_shared_client` takes the same lock.
-            let claimed_shared = shared
+            budget_spent = shared
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .count_serve();
-            if claimed_shared {
-                self.recycle_shared_client(idx, RecycleReason::ServeBudget, None);
-            }
         }
-        InFlightGuard {
+        let guard = InFlightGuard {
             accounts: Arc::clone(&self.accounts),
             idx,
-        }
+        };
+        (guard, budget_spent)
     }
 }

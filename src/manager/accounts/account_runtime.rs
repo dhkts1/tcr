@@ -254,7 +254,7 @@ pub struct AccountRuntime {
     /// genuinely distinct instances via `Arc::ptr_eq`.
     ///
     /// REBUILT periodically, though — see [`MAX_SERVES_PER_CONNECTION`] and
-    /// [`Manager::recycle_client`]. "Never on every request" is not
+    /// [`Manager::replace_client_when_open`]. "Never on every request" is not
     /// "never": an h2 connection held open indefinitely ages into the reset
     /// zone this field's own history describes.
     ///

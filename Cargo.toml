@@ -273,7 +273,7 @@ hyper = { version = "1", features = ["server", "http1", "http2"] }
 # "server-auto" pulls in the auto h1/h2-negotiating connection builder
 # (hyper_util::server::conn::auto::Builder) used in src/proxy/mitm/mod.rs so base-URL/MITM
 # clients can negotiate h2 instead of being forced to h1.
-hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "client-legacy"] }
 # `rustls-no-provider`, not `rustls`: the latter compiles aws-lc-rs, a C library, beside the ring
 # provider rustls and tokio-rustls already use here. Every client is built through
 # `tcr::base::http_client::builder`, which installs ring first (a build without it panics).

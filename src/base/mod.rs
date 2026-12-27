@@ -13,4 +13,5 @@ pub mod model;
 pub mod paths;
 pub mod pricing;
 pub mod provider;
+pub mod shared_dial;
 pub mod tls;
