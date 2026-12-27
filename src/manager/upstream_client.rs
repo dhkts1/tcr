@@ -2,7 +2,7 @@
 //! panic. A leaf below both the account row that holds the client and the serving code that
 //! retires and rebuilds it, so neither names the other for it.
 
-use crate::base::shared_dial::{CONNECT_TIMEOUT, SharedDialLayer, Timing};
+use crate::base::dial_limit::{CONNECT_TIMEOUT, DialLimitLayer, MAX_DIALS};
 use crate::manager::*;
 
 // Test-only fault injection for `build_serving_client`: set via
@@ -39,19 +39,19 @@ pub(crate) fn fail_next_client_build() {
 /// send); they are left in place because they are still correct for the
 /// default h2 path.
 ///
-/// Requests that find no open connection share a few connection attempts
-/// ([`SharedDialLayer`]) instead of each making its own. Not with `http1_only`,
-/// where every concurrent request needs a connection to itself.
+/// Only a few connection attempts are in progress at once ([`DialLimitLayer`]),
+/// however many requests find no open connection. Not with `http1_only`, where
+/// every concurrent request needs a connection to itself.
 pub(crate) fn build_serving_client(http1_only: bool) -> Arc<reqwest::Client> {
     let mut builder = serving_builder(http1_only);
     if !http1_only {
-        builder = builder.connector_layer(SharedDialLayer::new(Timing::SERVING));
+        builder = builder.connector_layer(DialLimitLayer::new(MAX_DIALS));
     }
     finish_serving_client(builder)
 }
 
 /// The one client behind `sharedUpstreamPool`. It reaches the Anthropic AND the
-/// Codex origin, which [`SharedDialLayer`] cannot tell apart, so it goes without.
+/// Codex origin, and [`DialLimitLayer`] is for one origin, so it goes without.
 pub(in crate::manager) fn build_shared_serving_client(http1_only: bool) -> Arc<reqwest::Client> {
     finish_serving_client(serving_builder(http1_only))
 }

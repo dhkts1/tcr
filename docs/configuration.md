@@ -936,9 +936,9 @@ With it on:
   has answered; if it cannot open, the connection in use stays and the next attempt comes 50 sends
   later. With both Claude and Codex accounts, the replacement must open to both hosts, so while one
   host is unreachable the connection to the other is not retired either.
-- **No shared connection attempts.** With per-account pools, requests that find no open connection
-  wait together on a few attempts, three at most. The shared client reaches two hosts and cannot
-  tell their attempts apart, so each of its waiting requests makes its own.
+- **No limit on connection attempts.** With per-account pools, at most three attempts per account
+  are in progress at once, however many requests find no open connection. The shared client reaches
+  two hosts, and attempts stuck on one would hold up the other, so it has no such limit.
 - **One recycle per reset storm.** A stream reset retires the shared connection once. Further
   reset reports against the connection already retired do nothing, because their retries already
   land on the new one.
