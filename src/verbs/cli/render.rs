@@ -308,10 +308,19 @@ fn cache_hit_ratio(a: &AccountSnapshot, source: StatusSource) -> Option<f64> {
 /// ChatGPT workspace id. That last one is what tells two rows apart that share
 /// one email in two ChatGPT workspaces.
 pub fn render_accounts(snapshot: &StatsSnapshot, source: StatusSource) -> String {
+    render_accounts_at(OffsetDateTime::now_utc(), snapshot, source)
+}
+
+/// [`render_accounts`] at a given clock, which decides the resets still ahead and whether a
+/// usage offer is running, so a test can pin a line's bytes.
+pub(super) fn render_accounts_at(
+    now: OffsetDateTime,
+    snapshot: &StatsSnapshot,
+    source: StatusSource,
+) -> String {
     if snapshot.accounts.is_empty() {
         return "no accounts configured\n".to_string();
     }
-    let now = OffsetDateTime::now_utc();
     let mut out = String::new();
     for a in &snapshot.accounts {
         let provider = match a.provider {
@@ -421,12 +430,19 @@ pub fn render_accounts(snapshot: &StatsSnapshot, source: StatusSource) -> String
             Some(label) => format!(" plan={label}"),
             None => String::new(),
         };
+        // A usage offer running on the plan, greppable via `usage_promo=2x`. Omitted when
+        // none is, like `groups=` above.
+        let usage_promo = match a.usage_promo(now) {
+            Some(promo) => format!(" usage_promo={}x", promo.multiplier),
+            None => String::new(),
+        };
         out.push_str(&format!(
-            "account {}{} priority={}{} {} {}{}{} state={} status={}{} probe={}{}{}{}{}{}{}{}{}\n",
+            "account {}{} priority={}{}{} {} {}{}{} state={} status={}{} probe={}{}{}{}{}{}{}{}{}\n",
             a.name,
             provider,
             a.priority,
             plan,
+            usage_promo,
             five_hour,
             seven_day,
             fable,
@@ -1111,6 +1127,7 @@ pub(super) fn account_status_rows_at(
                 // profiled: a fabricated label would defeat the entire point of
                 // a field whose job is telling two identically-named rows apart.
                 plan: a.plan_label(),
+                usage_promo: a.usage_promo(now),
                 // The org, so a client can SHOW which one this row belongs to.
                 // It is not how the row is addressed — the name is. Real on
                 // both paths, like `groups`.

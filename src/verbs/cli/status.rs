@@ -7,7 +7,7 @@ use std::sync::Arc;
 use time::OffsetDateTime;
 
 use super::render::{
-    StatusSource, account_status_rows_at, render_accounts, snapshot_offline, status_rows_json,
+    StatusSource, account_status_rows_at, render_accounts_at, snapshot_offline, status_rows_json,
 };
 use super::{
     import_claude_code_login_if_empty, load_config, load_config_with_creation, warn_if_no_accounts,
@@ -235,6 +235,7 @@ pub async fn status(config_path: &Path, json: bool, check: bool) -> anyhow::Resu
         print!(
             "{}",
             render_status_text(&StatusText {
+                now: OffsetDateTime::now_utc(),
                 snapshot: &snapshot,
                 source,
                 server_build: server_build.as_ref(),
@@ -346,6 +347,8 @@ pub(crate) fn codex_traffic_notes(traffic: &tcr_status_wire::CodexTraffic) -> Ve
 /// one to give, the `status source=` header, and one line per account. Pure, so the bytes a
 /// Claude-only fleet sees can be pinned.
 pub(crate) struct StatusText<'a> {
+    /// The clock the account lines are rendered at ([`render_accounts_at`]).
+    pub now: OffsetDateTime,
     pub snapshot: &'a StatsSnapshot,
     pub source: StatusSource,
     pub server_build: Option<&'a BuildInfo>,
@@ -427,7 +430,7 @@ pub(crate) fn render_status_text(text: &StatusText<'_>) -> String {
         group_colors_field,
         eligible_token(text.snapshot),
     ));
-    out.push_str(&render_accounts(text.snapshot, text.source));
+    out.push_str(&render_accounts_at(text.now, text.snapshot, text.source));
     out
 }
 

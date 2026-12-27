@@ -24,8 +24,8 @@ use super::live_reads::{
 };
 use super::render::{
     CACHE_SIGNAL_FLOOR_REQUESTS, account_status_rows, account_status_rows_at, claude_resets_token,
-    codex_tail, format_reset_clock, format_reset_countdown, held_suffix, render_accounts_json,
-    status_rows_json,
+    codex_tail, format_reset_clock, format_reset_countdown, held_suffix, render_accounts_at,
+    render_accounts_json, status_rows_json,
 };
 use super::status::{
     StatusText, build_fields, codex_traffic_notes, codex_wire_facts, eligible_token,
@@ -759,6 +759,12 @@ fn status_contract_rendered() -> String {
             &group_colors,
         )
     )
+}
+
+/// 2026-01-01T00:00:00Z: a clock with no usage offer running
+/// ([`tcr_status_wire::usage_promo`]), for the tests that pin a line's bytes.
+fn outside_any_offer() -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp(1_767_225_600).expect("a valid instant")
 }
 
 /// A canonical Codex row before the facts its state adds: active, probed `ok`, in no

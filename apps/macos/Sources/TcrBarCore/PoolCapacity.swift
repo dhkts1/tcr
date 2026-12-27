@@ -254,7 +254,11 @@ public enum AccountsSummary {
                         text:
                             "cache \(QuotaFormat.percent(fleet.todayCacheHitRatio(of: .anthropic)))",
                         role: .dim))
-                if let unpriced = fleet.todayUnpricedRequests(of: .anthropic), unpriced > 0 {
+                let unpriced = fleet.todayUnpricedRequests(of: .anthropic) ?? 0
+                if let promo = promoText(fleet, besideUnpriced: unpriced > 0) {
+                    claude.append(SummaryRun(text: promo, role: .ok))
+                }
+                if unpriced > 0 {
                     claude.append(SummaryRun(text: "\(unpriced) unpriced today", role: .mute))
                 }
             }
@@ -270,6 +274,20 @@ public enum AccountsSummary {
                     role: .dim))
         }
         return runs.isEmpty ? nil : [runs]
+    }
+
+    /// The usage offer's clause, after the cache: `2x until 4 Jan`. `nil` when no account's
+    /// plan has one running, and beside an unpriced clause: the two together wrap the line,
+    /// which would move the panel under it, and the caveat on the spend is the one to keep.
+    public static func promoText(_ fleet: Fleet, besideUnpriced: Bool) -> String? {
+        besideUnpriced ? nil : fleet.usagePromo?.untilDay()
+    }
+
+    /// What the offer's clause means, for that line's help; `nil` when none is running.
+    public static func promoHelp(_ fleet: Fleet) -> String? {
+        guard let promo = fleet.usagePromo else { return nil }
+        return "\(promo.detail()): Anthropic's offer, by its published dates. Claude usage goes "
+            + "\(promo.label) as far toward the 5-hour and weekly limits."
     }
 
     /// What the Codex clause means, for the money line's help: in a fleet holding both
@@ -294,6 +312,9 @@ public enum AccountsSummary {
 }
 
 extension Fleet {
+    /// The usage offer running on this fleet's plans, from the first account that has one.
+    public var usagePromo: UsagePromo? { accounts.lazy.compactMap(\.usagePromo).first }
+
     /// Whether the fleet holds a Claude account and a Codex account, in any state: the
     /// fleet whose count has two parts and whose Settings offer the cup's pin.
     public var holdsBothProviders: Bool { holdsCodex && holdsAnthropic }

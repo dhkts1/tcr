@@ -452,6 +452,41 @@ public struct AutoReset: Equatable, Sendable, Decodable {
     }
 }
 
+/// A limited-time offer under which usage counts for less toward the limits, as
+/// `usagePromo` carries it. The CLI decides who has it and when it ends
+/// (`tcr_status_wire::usage_promo`), and sends no key once it is over.
+public struct UsagePromo: Equatable, Sendable, Decodable {
+    /// How many times further usage goes: at 2, a request counts half.
+    public let multiplier: Int
+    public let endsAtMs: Int64
+
+    public init(multiplier: Int, endsAtMs: Int64) {
+        self.multiplier = multiplier
+        self.endsAtMs = endsAtMs
+    }
+
+    /// `"2x"`, drawn beside the plan.
+    public var label: String { "\(multiplier)x" }
+
+    /// `"2x until 4 Jan"`, the clause the Accounts tab's money line carries.
+    public func untilDay(timeZone: TimeZone = .current) -> String {
+        "\(label) until \(end("d MMM", timeZone))"
+    }
+
+    /// `"2x usage until 4 Jan at 02:00"`, in the reader's own time zone.
+    public func detail(timeZone: TimeZone = .current) -> String {
+        "\(label) usage until \(end("d MMM 'at' HH:mm", timeZone))"
+    }
+
+    private func end(_ pattern: String, _ timeZone: TimeZone) -> String {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX")
+        format.timeZone = timeZone
+        format.dateFormat = pattern
+        return format.string(from: Date(timeIntervalSince1970: Double(endsAtMs) / 1000))
+    }
+}
+
 /// A Claude account's banked limit resets, as `bankedResets` carries them: no grant ids.
 /// `eligible == false` is Anthropic not saying what the account holds (e.g. reason
 /// `surface`): unknown, never zero. A grant of a kind this build cannot name is dropped, so
@@ -2069,6 +2104,8 @@ public struct Account: Decodable, Equatable, Identifiable, Sendable {
     /// guessed label, because the whole job of this field is telling two rows
     /// with the SAME NAME apart, and a fabricated one defeats it.
     public let plan: String?
+    /// The usage offer running on the plan; `nil` when none is, or from an older CLI.
+    public let usagePromo: UsagePromo?
 
     /// The three raw profile strings the label was derived FROM, kept for a
     /// reader that wants the provider's own vocabulary rather than English.
@@ -2244,7 +2281,8 @@ public struct Account: Decodable, Equatable, Identifiable, Sendable {
         codexHome: String? = nil,
         tokenSyncPending: Bool = false,
         codexRoute: CodexRoute? = nil,
-        codexTraffic: CodexTraffic? = nil
+        codexTraffic: CodexTraffic? = nil,
+        usagePromo: UsagePromo? = nil
     ) {
         self.name = name
         self.priority = priority
@@ -2304,6 +2342,7 @@ public struct Account: Decodable, Equatable, Identifiable, Sendable {
         self.tokenSyncPending = tokenSyncPending
         self.codexRoute = codexRoute
         self.codexTraffic = codexTraffic
+        self.usagePromo = usagePromo
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -2317,7 +2356,7 @@ public struct Account: Decodable, Equatable, Identifiable, Sendable {
         case provider, quotaWindows, fiveHourWindowMinutes, sevenDayWindowMinutes
         case limitReachedType, spendControlReached, credits, loginError, codexHome, tokenSyncPending
         case resetCredits, bankedResets, autoReset
-        case codexRoute, codexTraffic
+        case codexRoute, codexTraffic, usagePromo
     }
 
     /// Hand-written, because three keys need what synthesis cannot express: a
@@ -2371,6 +2410,7 @@ public struct Account: Decodable, Equatable, Identifiable, Sendable {
         controlAllowedGroups = try c.decodeIfPresent([String].self, forKey: .controlAllowedGroups)
         groupColors = try c.decodeIfPresent([String: String].self, forKey: .groupColors)
         plan = try c.decodeIfPresent(String.self, forKey: .plan)
+        usagePromo = try c.decodeIfPresent(UsagePromo.self, forKey: .usagePromo)
         organizationType = try c.decodeIfPresent(String.self, forKey: .organizationType)
         rateLimitTier = try c.decodeIfPresent(String.self, forKey: .rateLimitTier)
         seatTier = try c.decodeIfPresent(String.self, forKey: .seatTier)
@@ -3050,6 +3090,7 @@ public struct Account: Decodable, Equatable, Identifiable, Sendable {
             parts.append("Claude account")
         }
         if let plan, !plan.isEmpty { parts.append(plan) }
+        if let usagePromo { parts.append(usagePromo.detail()) }
         if isControl { parts.append("control account") }
         if let word = rotation?.label { parts.append(word.lowercased()) }
         parts.append(FleetTally.Kind(account: self).phrase(for: provider))

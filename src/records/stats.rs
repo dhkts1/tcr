@@ -456,6 +456,19 @@ impl AccountSnapshot {
         }
     }
 
+    /// The usage offer running on this account's plan at `now`
+    /// ([`tcr_status_wire::usage_promo`]). `None` on a Codex account, whose ChatGPT plan it is
+    /// not about.
+    pub fn usage_promo(&self, now: OffsetDateTime) -> Option<tcr_status_wire::UsagePromo> {
+        match self.provider {
+            Provider::Anthropic => tcr_status_wire::usage_promo(
+                self.organization_type.as_deref(),
+                now.unix_timestamp() * 1000,
+            ),
+            Provider::Codex => None,
+        }
+    }
+
     /// Why this Codex account's login is dead, as one clause for a person: the refresh error
     /// it died with ([`CodexFacts::login_error`]), in words. `None` on an Anthropic account, and
     /// on a Codex account with no recorded error, which leaves the caller to say only that the

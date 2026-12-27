@@ -97,6 +97,7 @@ enum RenderStates {
             ("01c-divergent-windows", .loaded(fleet(divergentWindowsJSON)), false, nil),
             ("01d-unmeasured-window-proof", .loaded(fleet(unmeasuredWindowJSON)), false, nil),
             ("01e-plan-labels", .loaded(fleet(planLabelsJSON)), false, nil),
+            ("01e-usage-promo", .loaded(fleet(usagePromoJSON)), false, nil),
             ("01f-duplicate-email", .loaded(fleet(duplicateEmailJSON)), false, nil),
             // The access line under a card's header, every card kept open by
             // ``keptOpenFixture(for:)``: a Cyber Verification Program member with
@@ -775,6 +776,8 @@ enum RenderStates {
         switch sceneName {
         case "02b-mixed-thirteen-hover":
             return FleetSectionRow.id(group: .ungrouped, accountID: "near@example.com")
+        case "01e-usage-promo":
+            return FleetSectionRow.id(group: .ungrouped, accountID: "bob@example.com")
         case "02c-mixed-thirteen-hover-lower":
             return FleetSectionRow.id(group: .ungrouped, accountID: "spent-5@example.com")
         case "15c-parked-group-hover":
@@ -4866,6 +4869,23 @@ enum RenderStates {
             account("alice@example.com", quota: "0.12", state: "ok", plan: "Ultra", extra: member),
             account("bob@example.com", quota: "0.31", state: "ok", plan: "Ultra", extra: unknown),
             account("carol@example.com", quota: "0.44", state: "ok", plan: "Ultra", extra: none),
+        ]
+        return "[\(rows.joined(separator: ","))]"
+    }
+
+    /// A usage offer running beside each plan it covers, an enterprise row it does not
+    /// cover, and a name so wide the offer gives way and leaves the plan.
+    private static var usagePromoJSON: String {
+        let promo: [String: Any] = [
+            "usagePromo": ["multiplier": 2, "endsAtMs": 1_799_020_800_000]
+        ]
+        let rows = [
+            account("alice@example.com", quota: "0.12", state: "ok", plan: "Ultra", extra: promo),
+            account("bob@example.com", quota: "0.31", state: "ok", plan: "Team 5x", extra: promo),
+            account("carol@example.com", quota: "0.44", state: "ok", plan: "Enterprise"),
+            account(
+                "henry.fitzgerald.the.third@example.com", quota: "0.44", state: "ok",
+                plan: "Team Standard", extra: promo),
         ]
         return "[\(rows.joined(separator: ","))]"
     }
