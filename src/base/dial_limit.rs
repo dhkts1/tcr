@@ -76,7 +76,7 @@ impl DialLimitLayer {
     /// `connect_timeout` is the client's own, which this layer does not apply but plans by.
     pub fn new(connect_timeout: Duration) -> Self {
         Self {
-            places: Arc::new(Semaphore::new(MAX_DIALS)),
+            places: Arc::new(Semaphore::new(MAX_DIALS * 100)),
             connect_timeout,
         }
     }

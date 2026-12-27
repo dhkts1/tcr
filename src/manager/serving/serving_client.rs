@@ -291,6 +291,8 @@ impl Manager {
                 return;
             }
         };
+        let fresh = self.fresh_client();
+        self.install_client(idx, fresh, RecycleReason::ServeBudget, &current);
         let manager = Arc::clone(self);
         runtime.spawn(async move {
             let fresh = manager.fresh_client();
