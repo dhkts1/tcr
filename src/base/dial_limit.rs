@@ -55,8 +55,9 @@ const MAX_DIALS: usize = 3;
 /// How long an attempt may keep its place. A healthy handshake takes 100-300 ms.
 const SLOW_DIAL: Duration = Duration::from_secs(2);
 
-/// The least time a request must have left to be worth an attempt.
-const TIME_TO_DIAL: Duration = Duration::from_secs(1);
+/// The least time a request must have left to be worth an attempt. Long enough for a slow handshake:
+/// if attempts started too late to finish, a queue would keep every place busy with them.
+const TIME_TO_DIAL: Duration = Duration::from_secs(2);
 
 /// How long an attempt that opened an HTTP/2 connection keeps its place. The pool gets the
 /// connection just after the connector returns it; giving the place up at once would let a waiting
@@ -311,7 +312,7 @@ mod tests {
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
     }
 
-    /// Only [`MAX_DIALS`] hung attempts at a time, and cancelling them makes room again.
+    /// Only [`MAX_DIALS`] attempts start together, and cancelling them makes room again.
     #[tokio::test]
     async fn hung_dials_are_capped_and_cancelling_them_frees_their_places() {
         let (client, url, accepted) = upstream(Upstream::Hangs(MAX_DIALS)).await;
@@ -342,12 +343,10 @@ mod tests {
     async fn hung_dials_give_their_places_up_while_still_going() {
         let (client, url, accepted) = upstream(Upstream::Hangs(MAX_DIALS)).await;
         let client = limited(client);
-        let answers = tokio::time::timeout(
-            CONNECT_TIMEOUT - TIME_TO_DIAL,
-            burst(&client, &url, MAX_DIALS + 1),
-        )
-        .await
-        .expect("the last request dials without waiting for the hung ones to time out");
+        let answers =
+            tokio::time::timeout(CONNECT_TIMEOUT / 2, burst(&client, &url, MAX_DIALS + 1))
+                .await
+                .expect("the last request dials without waiting for the hung ones to time out");
         for answer in answers {
             assert!(answer.unwrap().status().is_success());
         }
@@ -390,11 +389,12 @@ mod tests {
     #[tokio::test]
     async fn an_http1_upstream_still_gets_a_connection_per_concurrent_request() {
         let (client, url, accepted) = upstream(Upstream::Http1).await;
-        let client = limited(client);
-        for answer in burst(&client, &url, MAX_DIALS * 3).await {
+        let limit = DialLimitLayer::new(CONNECT_TIMEOUT);
+        let client = client.connector_layer(limit.clone()).build().unwrap();
+        for answer in burst(&client, &url, MAX_DIALS * 2).await {
             assert_eq!(answer.unwrap().version(), reqwest::Version::HTTP_11);
         }
-        // Without lifting the limit the last three would be served by reused connections.
-        assert_eq!(accepted.load(Ordering::SeqCst), MAX_DIALS * 3);
+        assert_eq!(accepted.load(Ordering::SeqCst), MAX_DIALS * 2);
+        assert!(limit.places.is_closed(), "the limit is lifted for good");
     }
 }
