@@ -749,7 +749,8 @@ fn status_contract_rendered() -> String {
     // itself emits none.
     format!(
         "{}\n",
-        render_accounts_json(
+        status_rows_json(account_status_rows_at(
+            outside_any_offer(),
             &snapshot,
             &thresholds,
             StatusSource::Live,
@@ -757,14 +758,18 @@ fn status_contract_rendered() -> String {
             false,
             None,
             &group_colors,
-        )
+            None,
+            None,
+        ))
     )
 }
 
-/// 2026-01-01T00:00:00Z: a clock with no usage offer running
-/// ([`tcr_status_wire::usage_promo`]), for the tests that pin a line's bytes.
+/// The instant the holiday offer ends: a clock with no usage offer running
+/// ([`tcr_status_wire::usage_promo`]) and every reset in the fixtures behind it, for the tests
+/// that pin a line's bytes.
 fn outside_any_offer() -> OffsetDateTime {
-    OffsetDateTime::from_unix_timestamp(1_767_225_600).expect("a valid instant")
+    OffsetDateTime::from_unix_timestamp(tcr_status_wire::HOLIDAY_2026_ENDS_AT_MS / 1000)
+        .expect("a valid instant")
 }
 
 /// A canonical Codex row before the facts its state adds: active, probed `ok`, in no
