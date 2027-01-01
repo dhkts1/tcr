@@ -66,7 +66,8 @@ as an error before disturbing the incumbent; stop it, or use `--replace` if it r
 or newer and handoff is enabled. There is no kill-and-bind fallback. Once the incumbent accepts
 a handoff, a failed handshake shuts it down through the same bounded drain and final ledger
 flush. A restart endpoint bind failure disables handoff with a warning while ordinary serving
-continues. Embedded proxies remain under their host application's control.
+continues. A serving proxy checks its handoff socket every five seconds and binds it again if a
+cleaner deleted the file, logging one line. Embedded proxies remain under their host application's control.
 
 The stand-down carries information in its exit code. `0` means a peer proxy holds the port
 and is serving code you have no reason to doubt. `3` means the incumbent is serving a

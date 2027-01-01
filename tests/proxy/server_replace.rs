@@ -12,6 +12,16 @@ use std::sync::{
 use std::time::{Duration, Instant};
 use tcr::base::log_err::LogErr as _;
 
+/// The handoff directory of every proxy launched over `home`, never the real one.
+fn restart_dir(home: &Path) -> std::path::PathBuf {
+    home.join(crate::tcr_env::RESTART_DIR)
+}
+
+/// The handoff socket of the proxy with this pid, launched over `home`.
+fn restart_socket(home: &Path, pid: u32) -> std::path::PathBuf {
+    tcr::stores::restart::socket_path_in(&restart_dir(home), pid)
+}
+
 struct Proxy {
     child: Child,
     lines: mpsc::Receiver<String>,
@@ -36,6 +46,7 @@ impl Proxy {
         .env("HOME", home)
         .env("PATH", "/usr/bin:/bin")
         .env("TCR_CLAUDE_CODE_CREDENTIALS", home.join("no-login.json"))
+        .env(tcr::stores::restart::DIR_TEST_ENV, restart_dir(home))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
         if replace {
@@ -265,7 +276,7 @@ fn predecessor_retains_its_listener_until_the_receiver_acknowledges_it() {
     let home = scratch_home();
     let mut old = Proxy::spawn(home.path(), 0, false);
     let addr = old.ready();
-    let endpoint = tcr::stores::restart::socket_path(old.child.id());
+    let endpoint = restart_socket(home.path(), old.child.id());
     let mut peer = UnixStream::connect(endpoint).unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     peer.write_all(b"tcr-replace/2\n").unwrap();
@@ -304,7 +315,7 @@ fn incumbent_keeps_serving_after_failed_descriptor_send() {
     let home = scratch_home();
     let mut old = Proxy::spawn(home.path(), 0, false);
     let addr = old.ready();
-    let endpoint = tcr::stores::restart::socket_path(old.child.id());
+    let endpoint = restart_socket(home.path(), old.child.id());
     let mut peer = UnixStream::connect(&endpoint).unwrap();
     peer.set_write_timeout(Some(Duration::from_secs(5)))
         .unwrap();
@@ -474,6 +485,32 @@ fn wait_exit(proxy: &mut Proxy, seconds: u64) {
     }
 }
 
+/// A cleaner that empties `/tmp` deletes the handoff directory of a proxy that is
+/// serving. The proxy must put its socket back, say so once, and hand over.
+#[test]
+fn a_proxy_whose_handoff_directory_was_deleted_still_hands_over() {
+    let home = scratch_home();
+    let mut old = Proxy::spawn(home.path(), 0, false);
+    let addr = old.ready();
+    let socket = restart_socket(home.path(), old.child.id());
+    std::fs::remove_dir_all(restart_dir(home.path())).unwrap();
+    assert!(!socket.exists());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !socket.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the serving proxy never bound its handoff socket again"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut successor = Proxy::spawn(home.path(), addr.port(), true);
+    assert_eq!(successor.ready(), addr);
+    wait_exit(&mut old, 15);
+    let lines: Vec<_> = old.lines.try_iter().collect();
+    let repairs = lines.iter().filter(|line| line.contains("bound it again"));
+    assert_eq!(repairs.count(), 1, "{lines:?}");
+}
+
 /// The predecessor's ceiling is shortened to 3 s here (the real one is minutes,
 /// which a test cannot wait out): it must be gone shortly after it.
 #[test]
@@ -527,7 +564,7 @@ fn a_receiver_that_dies_after_receipt_still_drains_the_predecessor() {
     let mut old = Proxy::spawn(home.path(), 0, false);
     let addr = old.ready();
     let (_client, mut upstream) = held_tunnel(addr);
-    let mut peer = UnixStream::connect(tcr::stores::restart::socket_path(old.child.id())).unwrap();
+    let mut peer = UnixStream::connect(restart_socket(home.path(), old.child.id())).unwrap();
     peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     peer.write_all(b"tcr-replace/2\n").unwrap();
     let listener = tcr_fdpass::recv_listener(&peer).unwrap();
@@ -632,6 +669,7 @@ fn assert_stand_down_flushes_the_actual_log_owner() {
     .env("HOME", home.path())
     .env("PATH", "/usr/bin:/bin")
     .env("TCR_CLAUDE_CODE_CREDENTIALS", home.path().join("no-login"))
+    .env(tcr::stores::restart::DIR_TEST_ENV, restart_dir(home.path()))
     .stdout(Stdio::null())
     .stderr(Stdio::piped());
     let mut child = tcr::test_support::child::KillOnDrop::spawn(&mut cmd).unwrap();
@@ -679,9 +717,14 @@ fn assert_stand_down_flushes_the_actual_log_owner() {
 
 #[test]
 fn a_stand_down_flushes_its_log_and_a_taken_handoff_socket_still_serves() {
-    use std::os::unix::process::CommandExt;
+    use std::os::unix::{fs::DirBuilderExt, process::CommandExt};
     if std::env::var_os("TCR_HANDOFF_SOCKET_TAKEN").is_some() {
+        // The scratch directory this launch was given, made as the proxy makes it.
         let path = tcr::stores::restart::socket_path(std::process::id());
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path.parent().unwrap())
+            .unwrap();
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         let listener: std::os::fd::OwnedFd = listener.into();
         // The holder keeps this process's endpoint live across exec. Its input
@@ -715,6 +758,7 @@ fn a_stand_down_flushes_its_log_and_a_taken_handoff_socket_still_serves() {
         .env("HOME", home.path())
         .env("PATH", "/usr/bin:/bin")
         .env("TCR_CLAUDE_CODE_CREDENTIALS", home.path().join("no-login"))
+        .env(tcr::stores::restart::DIR_TEST_ENV, restart_dir(home.path()))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -761,7 +805,7 @@ fn a_stand_down_flushes_its_log_and_a_taken_handoff_socket_still_serves() {
         stderr.contains("listener handoff disabled"),
         "bind failure must warn: {stderr}"
     );
-    let path = tcr::stores::restart::socket_path(proxy.child.id());
+    let path = restart_socket(home.path(), proxy.child.id());
     let deadline = Instant::now() + Duration::from_secs(5);
     while path.exists() {
         assert!(
@@ -820,6 +864,7 @@ fn replace_against_an_embedded_proxy_prints_the_stand_down_marker() {
             "TCR_CLAUDE_CODE_CREDENTIALS",
             home.path().join("no-login.json"),
         )
+        .env(tcr::stores::restart::DIR_TEST_ENV, restart_dir(home.path()))
         .stdin(Stdio::null())
         .output()
         .unwrap();
