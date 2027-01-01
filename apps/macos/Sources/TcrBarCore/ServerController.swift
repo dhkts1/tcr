@@ -159,16 +159,18 @@ public final class ServerController: ObservableObject {
     ///
     /// Not the same as `!state.isOurChild`: a takeover is `.supervising` from the
     /// spawn until `tcr` refuses, so the row would leave and come back, moving the
-    /// panel twice. It therefore leaves only once the child has outlived
-    /// ``startGrace``, and never while the panel is open.
+    /// panel twice. It therefore leaves only once the child has started
+    /// (``pollAnswered()``, or ``startGrace`` at the latest), and never while the
+    /// panel is open.
     @Published public private(set) var drawsServerRow = true
 
-    /// How long a child runs before it counts as started. A refused start exits
-    /// well inside this.
-    static let startGrace: Duration = .seconds(5)
+    /// How long a child runs before it counts as started when no poll says so
+    /// first. Longer than the waits a refused start can sit in: 5 s for a liveness
+    /// probe, 15 s for a handoff that gets no answer.
+    static let startGrace: Duration = .seconds(20)
 
     private var panelIsOpen = false
-    /// The pid of a child still inside ``startGrace``.
+    /// The pid of a child that has not started yet.
     private var startingPid: Int32?
 
     /// The shell says so from the popover's own notifications.
@@ -183,10 +185,21 @@ public final class ServerController: ObservableObject {
         if draws != drawsServerRow { drawsServerRow = draws }
     }
 
-    /// The child with this pid has started, unless another took its place.
-    func startGraceEnded(pid: Int32) {
+    /// The proxy answered a poll. That alone does not say WHICH proxy: the one
+    /// being replaced answers too, until it hands over. So the child counts as
+    /// started only if it is the one listening.
+    public func pollAnswered() {
+        guard let pid = startingPid, isListening(pid) else { return }
+        childStarted(pid: pid)
+    }
+
+    /// The child with this pid has started, unless another took its place. Only now
+    /// is it written down as TcrBar's: a start that is refused must not replace the
+    /// record of the proxy that refused it.
+    func childStarted(pid: Int32) {
         guard startingPid == pid else { return }
         startingPid = nil
+        OrphanedProxy(running: pid)?.record(in: defaults)
         updateServerRow()
     }
 
@@ -194,10 +207,16 @@ public final class ServerController: ObservableObject {
     /// found on it is an orphan of an earlier TcrBar.
     private var reclaimsOrphan = false
 
-    /// ``OrphanedProxy/isOurs(pid:executable:)``, replaced in tests.
-    var isOrphanOfTcrBar: (_ pid: Int32, _ executable: String) -> Bool = OrphanedProxy.isOurs
+    /// ``OrphanedProxy/isListening(pid:)``, replaced in tests.
+    var isListening: (Int32) -> Bool = OrphanedProxy.isListening
 
-    public init() {}
+    /// Where the started server is written down.
+    private let defaults: UserDefaults
+
+    /// - Parameter defaults: injected so a test can use a scratch suite.
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
 
     /// A controller pinned to one state, for `--render-states` and tests.
     ///
@@ -408,11 +427,11 @@ public final class ServerController: ObservableObject {
 
     /// Whether a finished start found a proxy an earlier TcrBar left behind.
     /// One that does not answer is not taken: that stays the operator's call.
-    private func foundOrphan(executable: URL) -> Bool {
+    private func foundOrphan() -> Bool {
         switch state {
         case .incumbentHoldsPort(let message), .incumbentIsStale(let message):
             guard let pid = OrphanedProxy.incumbentPid(inMessage: message) else { return false }
-            return isOrphanOfTcrBar(pid, executable.path)
+            return OrphanedProxy.isOurs(pid: pid, defaults: defaults)
         default:
             return false
         }
@@ -508,7 +527,7 @@ public final class ServerController: ObservableObject {
                     // The panel draws a sentence; this is where the cause is kept.
                     TcrBarLog.app.error("takeover refused: \(text, privacy: .public)")
                 }
-                let reclaims = self.reclaimsOrphan && self.foundOrphan(executable: executable)
+                let reclaims = self.reclaimsOrphan && self.foundOrphan()
                 self.reclaimsOrphan = false
                 if reclaims, !self.probing {
                     TcrBarLog.app.log("taking back the proxy an earlier TcrBar left running")
@@ -525,7 +544,7 @@ public final class ServerController: ObservableObject {
             state = .supervising(pid: pid)
             Task { [weak self] in
                 try? await Task.sleep(for: Self.startGrace)
-                self?.startGraceEnded(pid: pid)
+                self?.childStarted(pid: pid)
             }
         } catch {
             child = nil

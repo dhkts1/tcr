@@ -10,26 +10,82 @@ import XCTest
 final class OrphanedProxyTests: XCTestCase {
     private let bundled = "/Applications/TcrBar.app/Contents/MacOS/tcr"
 
-    private func matches(
-        parent: Int32 = 1, _ arguments: [String], executable: String? = nil
-    ) -> Bool {
-        OrphanedProxy.matches(
-            parentPid: parent, arguments: arguments, executable: executable ?? bundled)
+    private let suite = "tcr.orphaned-proxy-tests.\(UUID().uuidString)"
+    private var defaults: UserDefaults { UserDefaults(suiteName: suite) ?? .standard }
+
+    override func tearDown() {
+        UserDefaults.standard.removePersistentDomain(forName: suite)
+        super.tearDown()
     }
 
-    func testAProxyTcrBarStartedAndLostIsAnOrphan() {
-        XCTAssertTrue(matches([bundled, "server", "--headless", "--no-replace"]))
-        XCTAssertTrue(matches([bundled, "server", "--headless", "--replace"]))
+    /// A process with parent 1 whose argv is exactly what TcrBar starts, as a
+    /// LaunchAgent, or nohup in a closed terminal, runs the bundled `tcr`. It is a
+    /// shell waiting on a pipe that nobody writes.
+    private func launchAgentLikeProxy() throws -> Int32 {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        try "/usr/bin/mkfifo pipe; read -t 30 line <> pipe\n".write(
+            to: directory.appendingPathComponent("server"), atomically: true, encoding: .utf8)
+        let launcher = Process()
+        launcher.executableURL = URL(fileURLWithPath: "/bin/bash")
+        launcher.currentDirectoryURL = directory
+        launcher.arguments = [
+            "-c",
+            #"(exec -a "$0" /bin/bash server --headless --no-replace) >/dev/null 2>&1 & echo $!"#,
+            bundled,
+        ]
+        let output = Pipe()
+        launcher.standardOutput = output
+        try launcher.run()
+        let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        launcher.waitUntilExit()
+        let pid = try XCTUnwrap(
+            Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)))
+        addTeardownBlock { kill(pid, SIGKILL) }
+        let expected = [bundled, "server", "--headless", "--no-replace"]
+        let deadline = Date().addingTimeInterval(10)
+        while ProcessTable.arguments(pid: pid) != expected, Date() < deadline {
+            usleep(10_000)
+        }
+        XCTAssertEqual(ProcessTable.arguments(pid: pid), expected)
+        XCTAssertEqual(ProcessTable.snapshot(pid: pid)?.parentPid, 1)
+        return pid
     }
 
-    func testSomebodyElsesProxyIsNot() {
-        let ours = ["server", "--headless", "--no-replace"]
-        XCTAssertFalse(matches(parent: 812, [bundled] + ours), "its parent still runs")
-        XCTAssertFalse(matches(["/opt/bin/tcr"] + ours), "another copy of tcr")
-        XCTAssertFalse(matches([bundled, "server", "--port", "4000"]), "not how TcrBar starts it")
+    func testALaunchAgentsProxyIsNotTaken() throws {
+        let pid = try launchAgentLikeProxy()
+        XCTAssertFalse(OrphanedProxy.isOurs(pid: pid, defaults: defaults), "nothing recorded")
+
+        let process = try XCTUnwrap(OrphanedProxy(running: pid))
+        OrphanedProxy(pid: pid, startedAt: process.startedAt - 1).record(in: defaults)
         XCTAssertFalse(
-            matches(["/opt/bin/tcr"] + ours, executable: "/opt/bin/tcr"),
-            "launchd runs a tcr outside the bundle with parent 1 too")
+            OrphanedProxy.isOurs(pid: pid, defaults: defaults), "the pid of an earlier process")
+        OrphanedProxy(pid: pid + 1, startedAt: process.startedAt).record(in: defaults)
+        XCTAssertFalse(OrphanedProxy.isOurs(pid: pid, defaults: defaults), "another process")
+
+        process.record(in: defaults)
+        XCTAssertTrue(
+            OrphanedProxy.isOurs(pid: pid, defaults: defaults), "the process TcrBar wrote down")
+    }
+
+    func testARecordedServerWhoseTcrBarStillRunsIsNotAnOrphan() throws {
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        child.arguments = ["30"]
+        try child.run()
+        defer { child.terminate() }
+        try XCTUnwrap(OrphanedProxy(running: child.processIdentifier)).record(in: defaults)
+        XCTAssertFalse(OrphanedProxy.isOurs(pid: child.processIdentifier, defaults: defaults))
+    }
+
+    func testOnlyAListeningProcessIsListening() {
+        XCTAssertFalse(OrphanedProxy.isListening(pid: getpid()), "before")
+        let socket = socket(AF_INET, SOCK_STREAM, 0)
+        defer { close(socket) }
+        XCTAssertEqual(listen(socket, 1), 0)
+        XCTAssertTrue(OrphanedProxy.isListening(pid: getpid()))
     }
 
     func testReadsThePidOutOfTheStandDownLine() {
@@ -40,16 +96,16 @@ final class OrphanedProxyTests: XCTestCase {
         XCTAssertNil(OrphanedProxy.incumbentPid(inMessage: "failed to bind 127.0.0.1:3456"))
     }
 
-    /// A stand-in `tcr`: `--no-replace` finds pid 4242 on the port, `--replace`
+    /// A stand-in `tcr`: `--no-replace` finds `incumbent` on the port, `--replace`
     /// cannot get the handoff.
-    private func fakeTcr(in directory: URL) throws -> URL {
+    private func fakeTcr(in directory: URL, incumbent: Int32) throws -> URL {
         let script = directory.appendingPathComponent("tcr")
         try """
         #!/bin/sh
         echo "$*" >> "\(directory.path)/calls"
         case "$*" in
           *--help*) echo "--replace --no-replace" ;;
-          *--no-replace*) echo "another proxy holds :3456 (pid 4242)" >&2 ;;
+          *--no-replace*) echo "another proxy holds :3456 (pid \(incumbent))" >&2 ;;
           *) echo "tcr-handoff-unavailable: No such file or directory" >&2; exit 1 ;;
         esac
         """.write(to: script, atomically: true, encoding: .utf8)
@@ -59,15 +115,16 @@ final class OrphanedProxyTests: XCTestCase {
     }
 
     private func callsAfterLaunch(
-        orphan: Bool, until done: (ServerController.State) -> Bool
+        recorded: Bool, until done: (ServerController.State) -> Bool
     ) async throws -> [String] {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let controller = ServerController()
-        controller.isOrphanOfTcrBar = { pid, _ in pid == 4242 && orphan }
-        controller.startAtLaunch(executable: try fakeTcr(in: directory))
+        let incumbent = try launchAgentLikeProxy()
+        if recorded { OrphanedProxy(running: incumbent)?.record(in: defaults) }
+        let controller = ServerController(defaults: defaults)
+        controller.startAtLaunch(executable: try fakeTcr(in: directory, incumbent: incumbent))
         let deadline = Date().addingTimeInterval(20)
         while !done(controller.state), Date() < deadline {
             try await Task.sleep(for: .milliseconds(20))
@@ -80,7 +137,7 @@ final class OrphanedProxyTests: XCTestCase {
     }
 
     func testAnOrphanIsTakenBackAtLaunchOnce() async throws {
-        let calls = try await callsAfterLaunch(orphan: true) {
+        let calls = try await callsAfterLaunch(recorded: true) {
             if case .takeoverRefused = $0 { return true }
             return false
         }
@@ -90,7 +147,7 @@ final class OrphanedProxyTests: XCTestCase {
     }
 
     func testAStrangersProxyKeepsThePort() async throws {
-        let calls = try await callsAfterLaunch(orphan: false) {
+        let calls = try await callsAfterLaunch(recorded: false) {
             if case .incumbentHoldsPort = $0 { return true }
             return false
         }
@@ -113,8 +170,10 @@ final class OrphanedProxyTests: XCTestCase {
                 [.posixPermissions: 0o700], ofItemAtPath: script.path)
         } catch { return XCTFail("fixture: \(error)") }
 
-        let controller = ServerController()
+        let controller = ServerController(defaults: defaults)
         defer { controller.stop() }
+        var childListens = false
+        controller.isListening = { _ in childListens }
         controller.startAtLaunch(executable: script)
         guard case .supervising(let pid) = controller.state else {
             return XCTFail("not started: \(controller.state)")
@@ -122,7 +181,15 @@ final class OrphanedProxyTests: XCTestCase {
         XCTAssertTrue(controller.drawsServerRow, "the child may still be refused")
         XCTAssertEqual(controller.panelSentence(serving: false), "Starting tcr…")
         controller.setPanelOpen(true)
-        controller.startGraceEnded(pid: pid)
+        controller.pollAnswered()
+        XCTAssertEqual(
+            controller.panelSentence(serving: true), "Starting tcr…",
+            "the proxy being replaced answered, not the child")
+        XCTAssertNil(OrphanedProxy(recordedIn: defaults), "a start may still be refused")
+        childListens = true
+        controller.pollAnswered()
+        XCTAssertNotEqual(controller.panelSentence(serving: true), "Starting tcr…")
+        XCTAssertEqual(OrphanedProxy(recordedIn: defaults), OrphanedProxy(running: pid))
         XCTAssertTrue(controller.drawsServerRow, "the panel is open")
         controller.setPanelOpen(false)
         XCTAssertFalse(controller.drawsServerRow)

@@ -218,7 +218,7 @@ final class PanelV4ControlsTests: XCTestCase {
         let squashed = source.components(separatedBy: .whitespacesAndNewlines).joined()
         XCTAssertTrue(
             squashed.contains(
-                "if!server.state.isOurChild,tab!=.accounts{serverSummaryText}v4FooterAwakeQuit"),
+                "ifserver.drawsServerRow,tab!=.accounts{serverSentenceText}v4FooterAwakeQuit"),
             "v4FooterAwakeQuit is no longer the last, unconditional row in v4Footer")
         XCTAssertTrue(
             source.contains(".accessibilityLabel(\"Keep this Mac awake\")"),
