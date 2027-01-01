@@ -166,8 +166,8 @@ enum PanelSizeProbe {
     /// prediction short on exactly the ticks a login has just failed — a known
     /// gap, and one a reader of the log can identify because it does not move
     /// with anything else on the line.
-    static func footerLines(server: ServerController.State) -> [PanelSize.Line] {
-        [PanelSize.Line(server.summary, fontSize: Tok.secondaryFontSize)]
+    static func footerLines(server: ServerController.State, serving: Bool) -> [PanelSize.Line] {
+        [PanelSize.Line(server.panelSentence(serving: serving), fontSize: Tok.secondaryFontSize)]
     }
 
     /// The prediction for this tick, beside what the popover actually is.
@@ -179,7 +179,7 @@ enum PanelSizeProbe {
         isPanelShown: Bool
     ) -> PanelSizeDelta {
         let header = headerLines(state: state, update: update)
-        let footer = footerLines(server: server)
+        let footer = footerLines(server: server, serving: state.loadedFleet != nil)
         // Accounts, not rows-in-general: an undecodable row is reported in the
         // header's own words and draws no card, so it is chrome and not a row.
         let rowCount: Int = {

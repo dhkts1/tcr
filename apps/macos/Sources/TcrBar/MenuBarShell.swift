@@ -373,6 +373,7 @@ final class MenuBarShell {
     private func panelIsShown(_ shown: Bool) {
         poller.setViewer(.panel, isLooking: shown)
         knocks.setPanelOpen(shown)
+        server.setPanelOpen(shown)
         NotificationCenter.default.post(name: .tcrPanelShown, object: shown)
     }
 

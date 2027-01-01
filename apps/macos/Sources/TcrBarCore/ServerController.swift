@@ -70,7 +70,7 @@ public final class ServerController: ObservableObject {
             case .incumbentHoldsPort(let message):
                 return "Already running — not ours, left alone. \(message)"
             case .takeoverRefused(let message):
-                if message.contains("tcr-handoff-unavailable") {
+                if message.contains(Self.handoffUnavailableMarker) {
                     return """
                         Listener handoff is unavailable. Stop the existing proxy from its own \
                         terminal or supervisor, then start the server here. Use --replace only \
@@ -122,10 +122,18 @@ public final class ServerController: ObservableObject {
         }
     }
 
-    @Published public private(set) var state: State = .idle
+    @Published public private(set) var state: State = .idle {
+        didSet { updateServerRow() }
+    }
     @Published public private(set) var executablePath: String?
 
     public var summary: String { state.summary(executablePath: executablePath) }
+
+    /// See ``State/panelSentence(serving:executablePath:)``.
+    public func panelSentence(serving: Bool) -> String {
+        if startingPid != nil { return "Starting tcr…" }
+        return state.panelSentence(serving: serving, executablePath: executablePath)
+    }
 
     /// The pid of the child this controller currently supervises, or `0`
     /// when there is none. Read from `AbnormalTerminationGuard`'s signal
@@ -145,6 +153,49 @@ public final class ServerController: ObservableObject {
     /// between the click and the spawn, where `child` is still nil and a second
     /// click would otherwise start a second server.
     private var probing = false
+
+    /// Whether the panel draws the row with the server sentence and "Take over
+    /// port…". A server this app supervises needs no such row.
+    ///
+    /// Not the same as `!state.isOurChild`: a takeover is `.supervising` from the
+    /// spawn until `tcr` refuses, so the row would leave and come back, moving the
+    /// panel twice. It therefore leaves only once the child has outlived
+    /// ``startGrace``, and never while the panel is open.
+    @Published public private(set) var drawsServerRow = true
+
+    /// How long a child runs before it counts as started. A refused start exits
+    /// well inside this.
+    static let startGrace: Duration = .seconds(5)
+
+    private var panelIsOpen = false
+    /// The pid of a child still inside ``startGrace``.
+    private var startingPid: Int32?
+
+    /// The shell says so from the popover's own notifications.
+    public func setPanelOpen(_ open: Bool) {
+        panelIsOpen = open
+        updateServerRow()
+    }
+
+    private func updateServerRow() {
+        let needed = !state.isOurChild || startingPid != nil
+        let draws = needed || (panelIsOpen && drawsServerRow)
+        if draws != drawsServerRow { drawsServerRow = draws }
+    }
+
+    /// The child with this pid has started, unless another took its place.
+    func startGraceEnded(pid: Int32) {
+        guard startingPid == pid else { return }
+        startingPid = nil
+        updateServerRow()
+    }
+
+    /// Set by ``startAtLaunch()`` for its one start: take the port if the proxy
+    /// found on it is an orphan of an earlier TcrBar.
+    private var reclaimsOrphan = false
+
+    /// ``OrphanedProxy/isOurs(pid:executable:)``, replaced in tests.
+    var isOrphanOfTcrBar: (_ pid: Int32, _ executable: String) -> Bool = OrphanedProxy.isOurs
 
     public init() {}
 
@@ -176,9 +227,10 @@ public final class ServerController: ObservableObject {
     ///
     /// `takeoverArguments` adds `--replace`, which is precisely what asks `tcr`'s
     /// singleton to replace the incumbent. That kill happens inside `tcr`, never
-    /// here. It is reachable only from `startTakingOverPort()`, behind an
-    /// explicit confirmation, because it wipes the session→account pin map and
-    /// costs every live session a cold prompt-cache prefix.
+    /// here. It is reachable from `startTakingOverPort()`, which the panel puts
+    /// behind an explicit confirmation because a takeover can cost live sessions
+    /// a cold prompt-cache prefix, and from `startAtLaunch()` when the proxy on
+    /// the port is this app's own, left by an earlier run.
     /// `--headless` is not optional here, it is what makes the child survive.
     ///
     /// Without it `tcr server` runs its ratatui TUI (`src/main.rs:615`, "the TUI
@@ -333,6 +385,39 @@ public final class ServerController: ObservableObject {
         launch(intent: .safeStart, arguments: Self.safeArguments)
     }
 
+    /// ``start()``, and take the port back if an earlier TcrBar left its proxy
+    /// on it.
+    ///
+    /// The takeover asks the running proxy to hand its listener over; one that
+    /// cannot is left serving. Any other incumbent keeps the port, as with
+    /// ``start()``.
+    public func startAtLaunch() {
+        switch TcrTool.resolve() {
+        case .failure(let notFound):
+            state = .toolMissing(searched: notFound.searched)
+        case .success(let executable):
+            startAtLaunch(executable: executable)
+        }
+    }
+
+    func startAtLaunch(executable: URL) {
+        guard child == nil else { return }
+        reclaimsOrphan = true
+        spawn(executable: executable, intent: .safeStart, arguments: Self.safeArguments)
+    }
+
+    /// Whether a finished start found a proxy an earlier TcrBar left behind.
+    /// One that does not answer is not taken: that stays the operator's call.
+    private func foundOrphan(executable: URL) -> Bool {
+        switch state {
+        case .incumbentHoldsPort(let message), .incumbentIsStale(let message):
+            guard let pid = OrphanedProxy.incumbentPid(inMessage: message) else { return false }
+            return isOrphanOfTcrBar(pid, executable.path)
+        default:
+            return false
+        }
+    }
+
     /// Start a server that *replaces* whatever holds the port.
     ///
     /// The replacement is performed by `tcr` itself, as a consequence of the
@@ -351,20 +436,24 @@ public final class ServerController: ObservableObject {
         case .failure(let notFound):
             state = .toolMissing(searched: notFound.searched)
         case .success(let executable):
-            probing = true
-            Task { [weak self] in
-                let support = await Self.support(within: Self.probeTimeout) {
-                    Self.probeReplaceFlagSupport(executable: executable)
-                }
-                guard let self else { return }
-                self.probing = false
-                guard self.child == nil else { return }
-                self.spawn(
-                    executable: executable,
-                    intent: .takeover,
-                    arguments: Self.takeoverArgumentSet(support)
-                )
+            takeOverPort(executable: executable)
+        }
+    }
+
+    private func takeOverPort(executable: URL) {
+        probing = true
+        Task { [weak self] in
+            let support = await Self.support(within: Self.probeTimeout) {
+                Self.probeReplaceFlagSupport(executable: executable)
             }
+            guard let self else { return }
+            self.probing = false
+            guard self.child == nil else { return }
+            self.spawn(
+                executable: executable,
+                intent: .takeover,
+                arguments: Self.takeoverArgumentSet(support)
+            )
         }
     }
 
@@ -412,15 +501,32 @@ public final class ServerController: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.child = nil
+                self.startingPid = nil
                 Self.supervisedChildPID = 0
                 self.state = Self.classifyExit(intent: intent, exitCode: code, stderr: text)
+                if text.contains(State.handoffUnavailableMarker) {
+                    // The panel draws a sentence; this is where the cause is kept.
+                    TcrBarLog.app.error("takeover refused: \(text, privacy: .public)")
+                }
+                let reclaims = self.reclaimsOrphan && self.foundOrphan(executable: executable)
+                self.reclaimsOrphan = false
+                if reclaims, !self.probing {
+                    TcrBarLog.app.log("taking back the proxy an earlier TcrBar left running")
+                    self.takeOverPort(executable: executable)
+                }
             }
         }
         do {
             try process.run()
             child = process
-            Self.supervisedChildPID = sig_atomic_t(process.processIdentifier)
-            state = .supervising(pid: process.processIdentifier)
+            let pid = process.processIdentifier
+            Self.supervisedChildPID = sig_atomic_t(pid)
+            startingPid = pid
+            state = .supervising(pid: pid)
+            Task { [weak self] in
+                try? await Task.sleep(for: Self.startGrace)
+                self?.startGraceEnded(pid: pid)
+            }
         } catch {
             child = nil
             state = .exited(exitCode: -1, message: error.localizedDescription)
@@ -567,7 +673,7 @@ public final class ServerController: ObservableObject {
         {
             return .toolTooOld(message: trimmed)
         }
-        if trimmed.contains("tcr-handoff-unavailable") {
+        if trimmed.contains(State.handoffUnavailableMarker) {
             return .takeoverRefused(message: trimmed)
         }
         // Both intents, deliberately. On the takeover path these are still the

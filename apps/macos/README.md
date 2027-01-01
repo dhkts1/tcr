@@ -40,7 +40,9 @@ exit without binding.
 
 TcrBar therefore always spawns `tcr server --headless --no-replace` on the routine
 path (`ServerController.swift:153`), and reaches for `--replace` only from "Take
-over port…", behind a confirmation. Of the two, `--headless` is the load-bearing
+over port…", behind a confirmation; on the first launch after an update; and at
+launch when the proxy on the port is one an earlier TcrBar started and lost
+(`OrphanedProxy.swift`). Of the two, `--headless` is the load-bearing
 one: without it `tcr server` runs its ratatui TUI, which calls `enable_raw_mode()`
 on a stdout that is a pipe here, so the child exits immediately and presents as a
 proxy crash — a shipped bug on every spawn path
