@@ -724,9 +724,7 @@ pub(super) async fn login_at(
     // file surfaces as an error so login never clobbers it with defaults).
     let config = load_or_default(config_path)?;
     if let Some(query) = account {
-        if let Err(why) = assert_requested_identity(&config, query, &profile) {
-            tracing::debug!(error = %why, "another account");
-        }
+        assert_requested_identity(&config, query, &profile)?;
     }
     let held = if cloud {
         held_longer(server, &config, &profile, &tokens).await
@@ -736,7 +734,7 @@ pub(super) async fn login_at(
     if let Some(row) = held {
         let notice = keep_for_messages(config_path, row, tokens, profile, &terms).await?;
         // Handed back as it is, so that a running proxy that gave the account up takes it again.
-        let saved = row.name.clone();
+        let saved = finish_login_account(config_path, route, &config, row.clone()).await?;
         ui.say(&notice);
         emit(LoginEvent::Notice { text: &notice });
         emit(LoginEvent::Saved { account: &saved });

@@ -89,7 +89,7 @@ async fn is_refused(server: SignInServer<'_>, row: &Account) -> bool {
     match asked {
         Err(ProfileFetchError::Status(401)) => true,
         // A setup token, which has no refresh token, may not read profiles. Any other login may.
-        Err(ProfileFetchError::Status(403)) => row.access_token.is_empty(),
+        Err(ProfileFetchError::Status(403)) => row.refresh_token.is_some(),
         // No answer says nothing about it.
         Ok(_) | Err(ProfileFetchError::Status(_) | ProfileFetchError::Transport) => false,
     }
@@ -110,7 +110,7 @@ pub(super) async fn keep_for_machines(
         return Ok(None);
     };
     let has_ended = login.expires_at <= crate::now_ms();
-    if !has_ended || login.long_lived || is_refused(server, row).await {
+    if (login.long_lived && has_ended) || is_refused(server, row).await {
         return Ok(None);
     }
     login.pool_row = None;

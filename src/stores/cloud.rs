@@ -88,7 +88,7 @@ impl CloudLogin {
             refresh_token: row.refresh_token.unwrap_or_default(),
             expires_at,
             // A token that was renewed before the end is one of 8 hours.
-            long_lived: terms.ends_at.is_some_and(|ends_at| ends_at > 0),
+            long_lived: terms.ends_at.is_some_and(|ends_at| expires_at >= ends_at),
             refused: false,
             pool_row: Some(row.name),
         })

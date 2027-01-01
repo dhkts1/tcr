@@ -510,10 +510,10 @@ impl Account {
             .login_terms
             .clone()
             .filter(|terms| match terms.ends_at {
-                Some(ends_at) => ends_at > 0,
+                Some(ends_at) => expires_at <= ends_at,
                 None => found.ends_at.is_none(),
             });
-        known.or_else(|| (found.ends_at == Some(0)).then_some(found))
+        known.or_else(|| found.ends_at.is_some().then_some(found))
     }
 
     /// Put [`Self::settled_login_terms`] in place, and say whether that changed the row.

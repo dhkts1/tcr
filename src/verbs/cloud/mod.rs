@@ -711,7 +711,7 @@ impl Cloud {
         let login = file.login(login)?;
         let now = crate::now_ms();
         // Renewing a login of the pool is the proxy's work, and its refresh token is spent once.
-        let renewable = login.pool_row.is_none();
+        let renewable = login.pool_row.is_none() && !login.long_lived;
         if renewable {
             // One that was refused may have a refresh token that still works.
             let fresh = !login.refused && !is_expiring_soon(Some(login.expires_at), now);
@@ -731,21 +731,24 @@ impl Cloud {
                 && !is_expiring_soon(Some(saved.expires_at), now)
         });
         let next = saved.map(|saved| self.client_of(saved, None));
-        Ok(Some(self.client_of(login, next.filter(|_| false))))
+        Ok(Some(self.client_of(login, next)))
     }
 
     /// The API as `login`, as it stands. When Anthropic refuses it that is kept, for
     /// `tcr cloud login --all` to find, and `next` goes on, the API as another login of the account.
     fn client_of(&self, login: &CloudLogin, next: Option<CloudClient>) -> CloudClient {
         let mend = match &login.pool_row {
-            Some(row) => format!("{row} was refused"),
-            None => format!("{} was refused", login.name),
+            Some(row) => format!("sign in again with `tcr login --account {row}`"),
+            None => format!(
+                "sign in to '{}' again with `tcr cloud login --all`",
+                login.name
+            ),
         };
         let (store, refused) = (self.store.clone(), login.clone());
         let note = move || {
             let (store, refused) = (store.clone(), refused.clone());
             let noted = async move {
-                let noted = store.update(|_| refused.name.clone()).await;
+                let noted = store.update(|file| file.note_refused(&refused)).await;
                 if let Err(why) = noted {
                     eprintln!("[tcr] warning: the refused cloud login was not recorded: {why:#}");
                 }
