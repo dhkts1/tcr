@@ -1284,7 +1284,7 @@ async fn each_kind_of_failure_has_its_own_exit_code() {
 #[test]
 fn a_time_limit_reads_whole_or_not_at_all() {
     assert_eq!(parse_length("90s"), Ok(Duration::from_secs(90)));
-    assert_eq!(parse_length("1h30m"), Ok(Duration::from_secs(5400)));
+    assert_eq!(parse_length("1h30m"), Ok(Duration::from_mins(90)));
     for bad in ["", "30", "5m30", "m", "1 h", "0s", "-5m"] {
         assert!(parse_length(bad).is_err(), "{bad}");
     }
