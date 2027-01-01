@@ -96,9 +96,8 @@ pub fn parse(json: &str) -> anyhow::Result<Option<ClaudeCodeLogin>> {
     // Only the position: serde's own message quotes a value of the wrong type.
     let document: CredentialsDocument = serde_json::from_str(json).map_err(|err| {
         anyhow::anyhow!(
-            "not a Claude Code credentials document (line {}, column {})",
-            err.line(),
-            err.column()
+            "not a Claude Code credentials document ({err}, {})",
+            err.line()
         )
     })?;
     let Some(oauth) = document.claude_ai_oauth else {

@@ -158,7 +158,17 @@ impl CloudClient {
         };
         let (answer, why) = match mac.token(Some(&self.token)).await {
             Ok(token) => (
-                self.send(method, path, body, &token).await,
+                self.send(
+                    method,
+                    path,
+                    body,
+                    if token.is_empty() {
+                        &token
+                    } else {
+                        &self.token
+                    },
+                )
+                .await,
                 MacLoginError::Stale,
             ),
             Err(why) => (first, why),
