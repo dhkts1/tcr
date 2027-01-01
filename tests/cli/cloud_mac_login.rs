@@ -38,16 +38,22 @@ fn login(scopes: &str, expires_at: i64) -> String {
 }
 
 #[test]
-fn a_login_of_the_mac_that_cannot_be_used_says_what_to_do() {
+fn with_no_login_at_all_both_ways_to_one_are_named() {
     let (code, stderr) = accounts(None);
     assert_eq!(code, Some(13), "{stderr}");
     assert!(stderr.contains("sign in to Claude Code"), "{stderr}");
     assert!(stderr.contains("tcr cloud login"), "{stderr}");
+}
 
+#[test]
+fn a_login_of_the_mac_without_the_scope_says_so() {
     let (code, stderr) = accounts(Some(&login(r#""user:inference""#, 4_102_444_800_000)));
     assert_eq!(code, Some(13), "{stderr}");
     assert!(stderr.contains("lacks the scope"), "{stderr}");
+}
 
+#[test]
+fn an_expired_login_of_the_mac_says_to_open_claude_code() {
     let (code, stderr) = accounts(Some(&login(r#""user:sessions:claude_code""#, 1)));
     assert_eq!(code, Some(13), "{stderr}");
     assert!(stderr.contains("open Claude Code once"), "{stderr}");
