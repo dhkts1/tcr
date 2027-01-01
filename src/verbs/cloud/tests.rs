@@ -1031,9 +1031,7 @@ async fn the_table_shows_the_task_of_a_machine_at_work_and_reads_its_log_for_it_
 async fn the_last_activity_of_a_machine_is_its_helpers_too() {
     let bench = Bench::new(&[("alice", "a")]).await;
     bench.give("alice", vec![idle("cse_one00001", "working")]);
-    let now = OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap();
+    let now = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
     let mut report = helper("task_progress", "t1");
     report["created_at"] = json!(now);
     bench.world().events = vec![report];
@@ -1855,9 +1853,7 @@ fn a_time_limit_reads_whole_or_not_at_all() {
 #[tokio::test]
 async fn a_machine_started_elsewhere_counts_in_the_table_and_in_the_choice() {
     let bench = Bench::new(&[("alice", "a"), ("bob", "b")]).await;
-    let now = OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap();
+    let now = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
     let mut recent = session("cse_web00001", "anthropic_cloud", "running", &now);
     recent["created_at"] = json!(now);
     bench.give("alice", vec![recent]);
@@ -1972,9 +1968,7 @@ async fn a_start_goes_where_fewer_machines_are_at_work() {
             idle("cse_help0003", "working"),
         ],
     );
-    let now = OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap();
+    let now = OffsetDateTime::now_utc().format(&Rfc3339).unwrap();
     let mut done = idle("cse_done0001", "review_ready");
     done["created_at"] = json!(now);
     bench.give("bob", vec![done]);
