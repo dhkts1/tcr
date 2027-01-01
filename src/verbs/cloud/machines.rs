@@ -788,7 +788,8 @@ impl Cloud {
     }
 
     /// What can hold `ids`. A whole id is asked for by itself, of the login known to have started
-    /// it or else of every login. Only the start of an id needs the lists.
+    /// it or else of every login. Only the start of an id needs the lists, and since a list can lack
+    /// a machine, each one tcr recorded that it fits and that no list has is asked for as well.
     pub(super) async fn fleet_for(
         &self,
         ids: &[MachineId],
@@ -797,7 +798,7 @@ impl Cloud {
         let file = self.store.read()?;
         let mut logins = Vec::new();
         let mut asked = Vec::new();
-        let mut needs_lists = false;
+        let mut short = Vec::new();
         for id in ids {
             let full = id.as_api_id();
             let started = file.machines.get(&full);
@@ -806,7 +807,7 @@ impl Cloud {
                 None => None,
             };
             if started.is_none() && !id.is_whole() {
-                needs_lists = true;
+                short.push(id);
                 continue;
             }
             if owner.is_none() && logins.is_empty() {
@@ -818,11 +819,22 @@ impl Cloud {
                 None => asked.extend(logins.iter().map(|login| (login.clone(), full.clone()))),
             }
         }
-        let mut fleet = if needs_lists {
-            self.fleet(account, Reach::Sure).await?
-        } else {
+        let mut fleet = if short.is_empty() {
             Fleet::default()
+        } else {
+            self.fleet(account, Reach::Sure).await?
         };
+        for (full, started) in &file.machines {
+            let listed = fleet.machines.iter().any(|m| m.id.as_str() == full);
+            if listed || !short.iter().any(|id| id.begins(full)) {
+                continue;
+            }
+            let owner = self.owner(&file, started).await;
+            if let Some(owner) = owner.filter(|one| account.is_none_or(|name| name == one)) {
+                let full: CloudId = full.parse().map_err(|why: String| anyhow!(why))?;
+                asked.push((owner, full));
+            }
+        }
         self.look_up(&asked, &mut fleet).await;
         for id in ids {
             if fleet.machines.iter().any(|m| id.begins(m.id.as_str())) {
