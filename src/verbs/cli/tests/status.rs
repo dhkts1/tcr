@@ -449,6 +449,19 @@ fn the_claude_verdict_is_skipped_in_a_codex_only_fleet() {
     assert!(!text.contains("codex is not pooled"), "{text}");
 }
 
+/// Built from JSON, as an older `tcr` beside this one would read it.
+#[test]
+fn the_cloud_line_marks_a_count_that_is_partial() {
+    let cloud = serde_json::from_value(serde_json::json!({
+        "working": 3, "open": 5, "accounts": 2, "partial": true,
+    }))
+    .unwrap();
+    assert_eq!(
+        cloud_line(&cloud),
+        "cloud  3 working, 5+ open on 2 accounts"
+    );
+}
+
 /// The cloud line says what was counted and, apart from it, what was not.
 #[test]
 fn the_cloud_line_never_passes_a_failure_off_as_zero() {
