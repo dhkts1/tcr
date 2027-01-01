@@ -46,6 +46,8 @@ struct World {
     slow: HashSet<String>,
     /// Tokens whose starts answer 429 with this message.
     limited: HashMap<String, &'static str>,
+    /// Tokens of accounts with no GitHub connection: no launcher with a repository is saved there.
+    no_github: HashSet<String>,
     /// Whether a stop is answered with a `control_response`.
     confirms_stops: bool,
     /// Whether clearing a launcher's connectors does nothing.
@@ -174,6 +176,14 @@ impl World {
             ("GET", ["code", "triggers"]) => {
                 let data = self.launchers.get(token).cloned().unwrap_or_default();
                 (200, json!({ "data": data, "has_more": false }))
+            }
+            ("POST", ["code", "triggers"])
+                if self.no_github.contains(token)
+                    && body["session_request"]["config"]["sources"] != json!([]) =>
+            {
+                let message = "Connect your GitHub account before saving a scheduled task that \
+                     uses a GitHub repository.";
+                (401, json!({ "error": { "message": message } }))
             }
             ("POST", ["code", "triggers"]) => {
                 let mine = self.launchers.entry(token.to_string()).or_default();
@@ -1597,6 +1607,41 @@ async fn a_start_every_account_refuses_names_each_and_counts_none() {
         assert_eq!(bench.world().called(&run), 1, "{login}");
     }
     assert_eq!(bench.cloud().store.read().unwrap().starts.len(), 0);
+}
+
+/// Anthropic says it with a 401, and the sign-in is fine.
+#[tokio::test]
+async fn an_account_without_github_is_told_apart_from_a_refused_login_and_passed_over() {
+    let bench = Bench::new(&[("alice", "a"), ("bob", "b")]).await;
+    bench.world().no_github.insert("at-alice".to_string());
+    let cloud = bench.cloud();
+    let repos = [repo("owner/repo")];
+    let alone = cloud
+        .start("x", &repos, None, Some("alice"), None, false)
+        .await;
+    let err = alone.unwrap_err();
+    assert_eq!(exit_code(&err), 14, "{err:#}");
+    let why = format!("{err:#}");
+    assert!(why.contains("https://claude.ai/code"), "{why}");
+    assert!(!why.contains("tcr cloud login"), "{why}");
+
+    let reply = cloud
+        .start("x", &repos, None, None, None, false)
+        .await
+        .unwrap();
+    assert!(reply.out.contains("Account: bob"), "{}", reply.out);
+    let notes = reply.notes.join("\n");
+    assert!(
+        notes.contains("alice was passed over") && notes.contains("connect GitHub"),
+        "{notes}"
+    );
+
+    // The login is kept, and good for a start that needs no repository.
+    let reply = cloud
+        .start("x", &[], None, Some("alice"), None, false)
+        .await
+        .unwrap();
+    assert!(reply.out.contains("Account: alice"), "{}", reply.out);
 }
 
 /// An unknown number of starts is not zero starts.
