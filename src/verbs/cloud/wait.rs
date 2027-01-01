@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::look::THOROUGH;
-use super::machines::{Fleet, Machine, MachineId, State, TOO_MANY_HELP};
+use super::machines::{Fleet, Machine, MachineId, Only, State, TOO_MANY_HELP};
 use super::{AT_LIMIT, BUSY, Cloud, GONE, LOGIN, Reply, coded, exit_code, printable, shared_code};
 use crate::clients::cloud::CloudId;
 
@@ -21,6 +21,7 @@ impl Cloud {
     pub async fn wait(
         &self,
         ids: &[MachineId],
+        _only: Option<&Only>,
         account: Option<&str>,
         any: bool,
         timeout: Duration,

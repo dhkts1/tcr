@@ -7,6 +7,7 @@
 //! machine: the table leaves the others out, and `send`, `stop` and `close` refuse them.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::str::FromStr;
 
 use anyhow::{anyhow, bail};
@@ -14,6 +15,7 @@ use futures::future::{join, join_all, try_join};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
+use super::launchers::Repo;
 use super::log::not_run;
 use super::look::{AT_ONCE, GLANCE, Look, THOROUGH, Turn, next_page};
 use super::{
@@ -106,6 +108,24 @@ fn bare(id: &str) -> &str {
 /// The page a person opens to watch `id`.
 pub(super) fn link(id: &CloudId) -> String {
     format!("https://claude.ai/code/session_{}", bare(id.as_str()))
+}
+
+/// The machines `--launcher` or `--repo` limits a verb to.
+#[derive(Clone, Debug)]
+pub enum Only {
+    /// Those this launcher started.
+    Launcher(CloudId),
+    /// Those that have this repository, alone or beside others.
+    Repo(Repo),
+}
+
+impl fmt::Display for Only {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Launcher(id) => write!(f, "launcher {id}"),
+            Self::Repo(repo) => write!(f, "{repo}"),
+        }
+    }
 }
 
 /// What a machine is doing.
@@ -722,6 +742,7 @@ impl Cloud {
     pub async fn machines(
         &self,
         account: Option<&str>,
+        _only: Option<&Only>,
         all: bool,
         json: bool,
     ) -> anyhow::Result<Reply> {
@@ -1107,6 +1128,7 @@ impl Cloud {
     pub async fn close_idle(
         &self,
         account: Option<&str>,
+        _only: Option<&Only>,
         confirm: impl FnOnce(&str) -> anyhow::Result<bool>,
     ) -> anyhow::Result<Reply> {
         let mut fleet = self.fleet(account, Reach::Sure).await?;

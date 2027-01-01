@@ -47,7 +47,7 @@ mod tests;
 mod wait;
 
 pub use launchers::{NewLauncher, Repo};
-pub use machines::MachineId;
+pub use machines::{MachineId, Only};
 
 /// The longest between a start and the time its machine was created, clocks apart included.
 const START_TAKES_MS: i64 = 2 * 60 * 1000;

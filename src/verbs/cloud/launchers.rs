@@ -6,6 +6,7 @@
 //! before every start. A launcher is created disabled: it runs when fired and never by itself.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::str::FromStr;
 
 use anyhow::{Context as _, anyhow, bail};
@@ -37,6 +38,12 @@ impl FromStr for Repo {
             Some((owner, name)) if part(owner) && part(name) => Ok(Self(text.to_lowercase())),
             _ => Err("give a repository as OWNER/REPO".to_string()),
         }
+    }
+}
+
+impl fmt::Display for Repo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
 }
 

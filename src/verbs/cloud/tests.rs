@@ -461,6 +461,23 @@ impl Bench {
         world.sessions.insert(token, sessions);
     }
 
+    /// Give `login` the launcher `launcher`, and `machines` as what it started.
+    fn launch(&self, login: &str, launcher: Value, machines: Vec<Value>) {
+        let token = format!("at-{login}");
+        let mut world = self.world();
+        let started = machines.into_iter().map(|mut row| {
+            row["trigger_id"] = launcher["id"].clone();
+            row
+        });
+        let started: Vec<Value> = started.collect();
+        world
+            .sessions
+            .entry(token.clone())
+            .or_default()
+            .extend(started);
+        world.launchers.entry(token).or_default().push(launcher);
+    }
+
     /// The action record as `account action outcome`.
     fn record(&self) -> Vec<String> {
         let text = std::fs::read_to_string(self.dir.path().join("tcr-cloud-actions.jsonl"))
@@ -513,6 +530,16 @@ fn session(id: &str, kind: &str, worker: &str, last: &str) -> Value {
     };
     row["status_bucket"] = json!(bucket);
     row
+}
+
+/// A launcher as Anthropic gives it, for the repository at `url`.
+fn launcher_for(id: &str, url: &str) -> Value {
+    json!({
+        "id": id, "name": format!("name of {id}"), "enabled": false, "mcp_connections": [],
+        "session_request": { "config": {
+            "sources": [{ "type": "git_repository", "url": url }],
+        }},
+    })
 }
 
 /// An idle machine whose bucket says `bucket`.
@@ -599,14 +626,22 @@ async fn one_table_over_the_accounts_newest_first_and_without_what_is_not_a_mach
         ],
     );
 
-    let reply = bench.cloud().machines(None, false, false).await.unwrap();
+    let reply = bench
+        .cloud()
+        .machines(None, None, false, false)
+        .await
+        .unwrap();
     let lines: Vec<&str> = reply.out.lines().collect();
     assert_eq!(lines.len(), 3, "{}", reply.out);
     assert!(lines[1].starts_with("bob") && lines[1].contains("working"));
     assert!(lines[2].starts_with("alice") && lines[2].contains("finished"));
     assert_eq!(reply.code, 0);
 
-    let all = bench.cloud().machines(None, true, false).await.unwrap();
+    let all = bench
+        .cloud()
+        .machines(None, None, true, false)
+        .await
+        .unwrap();
     assert!(all.out.contains("closed01"), "{}", all.out);
     assert!(!all.out.contains("laptop01"), "{}", all.out);
 }
@@ -620,7 +655,11 @@ async fn one_account_failing_leaves_the_others_on_the_table_and_shows_no_token()
     );
     bench.world().broken.insert("at-bob".to_string());
 
-    let reply = bench.cloud().machines(None, false, false).await.unwrap();
+    let reply = bench
+        .cloud()
+        .machines(None, None, false, false)
+        .await
+        .unwrap();
     assert!(reply.out.contains("one00001"), "{}", reply.out);
     assert_eq!(reply.code, 1);
     let notes = reply.notes.join("\n");
@@ -740,7 +779,7 @@ async fn a_remote_control_session_is_refused_by_send_stop_and_close() {
         assert!(err.to_string().contains("not a cloud machine"), "{err}");
     }
     let asked = cloud
-        .close_idle(None, |_| panic!("there is nothing to ask about"))
+        .close_idle(None, None, |_| panic!("there is nothing to ask about"))
         .await
         .unwrap();
     assert_eq!(asked.out, "No finished cloud machines.");
@@ -832,13 +871,17 @@ async fn close_idle_closes_only_ended_turns_and_only_after_a_yes() {
         world.events_of.insert("cse_help0001".to_string(), helped);
         world.events_of.insert("cse_sent0001".to_string(), sent);
     }
-    let reply = bench.cloud().close_idle(None, |_| Ok(false)).await.unwrap();
+    let reply = bench
+        .cloud()
+        .close_idle(None, None, |_| Ok(false))
+        .await
+        .unwrap();
     assert_eq!(reply.out, "Closed nothing.");
     assert_eq!(bench.world().posts(), Vec::<&str>::new());
 
     bench
         .cloud()
-        .close_idle(None, |list| {
+        .close_idle(None, None, |list| {
             assert!(!list.contains("cse_odd00001"), "{list}");
             assert!(list.contains("cse_done0001"), "{list}");
             assert!(!list.contains("cse_busy0001"), "{list}");
@@ -866,7 +909,11 @@ async fn a_machine_is_finished_only_when_no_helper_runs() {
             world.events = events;
             world.endless = endless;
         }
-        let reply = bench.cloud().machines(None, false, true).await.unwrap();
+        let reply = bench
+            .cloud()
+            .machines(None, None, false, true)
+            .await
+            .unwrap();
         let rows: Value = serde_json::from_str(&reply.out).unwrap();
         (rows[0]["state"].clone(), rows[0]["helpers_running"].clone())
     };
@@ -945,7 +992,11 @@ async fn a_set_of_running_tasks_is_read_whole_or_says_nothing() {
         let mut events = vec![json!({ "event_type": "system", "payload": payload })];
         events.extend(ended("x"));
         bench.world().events = events;
-        let reply = bench.cloud().machines(None, false, true).await.unwrap();
+        let reply = bench
+            .cloud()
+            .machines(None, None, false, true)
+            .await
+            .unwrap();
         let rows: Value = serde_json::from_str(&reply.out).unwrap();
         assert_eq!(rows[0]["state"], state, "{set}");
         assert_eq!(rows[0]["helpers_running"], helpers, "{set}");
@@ -966,7 +1017,7 @@ async fn close_idle_looks_again_after_the_yes() {
     bench.world().events = ended("done");
     let reply = bench
         .cloud()
-        .close_idle(None, |list| {
+        .close_idle(None, None, |list| {
             assert!(list.contains("cse_woke0001"), "{list}");
             bench.give(
                 "alice",
@@ -1001,14 +1052,14 @@ async fn events_that_cannot_be_read_are_never_a_success() {
     bench.world().hides_events = true;
     let cloud = bench.cloud();
     let closed = cloud
-        .close_idle(None, |_| panic!("nothing is known to be finished"))
+        .close_idle(None, None, |_| panic!("nothing is known to be finished"))
         .await
         .unwrap();
     assert_eq!(closed.code, 1);
     assert!(closed.notes.join("\n").contains("no events today"));
     let soon = Duration::from_millis(50);
     let err = cloud
-        .wait(&[id("one")], None, false, soon, false)
+        .wait(&[id("one")], None, None, false, soon, false)
         .await
         .unwrap_err();
     assert_eq!(exit_code(&err), BUSY);
@@ -1033,7 +1084,7 @@ async fn a_plain_list_ends_at_old_sessions_says_so_and_hides_no_launchers_machin
         bench.world().calls.clear();
         listed
     };
-    let reply = cloud.machines(None, false, false).await.unwrap();
+    let reply = cloud.machines(None, None, false, false).await.unwrap();
     assert!(reply.out.contains("one00001"), "{}", reply.out);
     let notes = reply.notes.join("\n");
     assert!(
@@ -1042,7 +1093,7 @@ async fn a_plain_list_ends_at_old_sessions_says_so_and_hides_no_launchers_machin
     );
     assert_eq!(lists(), 2, "one page of each list");
 
-    cloud.machines(None, true, false).await.unwrap();
+    cloud.machines(None, None, true, false).await.unwrap();
     assert_eq!(lists(), 21, "twenty plain pages and the launcher's");
 
     // `Machine` holds no `Debug`, so the one that must not be there is mapped away.
@@ -1089,7 +1140,11 @@ async fn nine_launchers_with_28_machines_at_work_cost_39_requests_and_then_19() 
     }
     let requests = async || {
         bench.world().calls.clear();
-        let reply = bench.cloud().machines(None, false, false).await.unwrap();
+        let reply = bench
+            .cloud()
+            .machines(None, None, false, false)
+            .await
+            .unwrap();
         assert_eq!(reply.out.lines().count(), 29, "{}", reply.out);
         assert_eq!(reply.out.matches("the task").count(), 27, "{}", reply.out);
         assert_eq!(reply.notes, Vec::<String>::new());
@@ -1114,7 +1169,11 @@ async fn the_task_and_the_helpers_of_a_machine_come_from_one_read() {
     let mut events = vec![message("fix the flaky test"), writing("on it")];
     events.extend((0..300).map(|number| helper("task_progress", &format!("t{number}"))));
     bench.world().events = events;
-    let table = bench.cloud().machines(None, false, false).await.unwrap();
+    let table = bench
+        .cloud()
+        .machines(None, None, false, false)
+        .await
+        .unwrap();
     assert!(table.out.contains("fix the flaky test"), "{}", table.out);
     let log = "at-alice GET /v1/code/sessions/cse_one00001/events";
     assert_eq!(bench.world().called(log), 1);
@@ -1131,7 +1190,11 @@ async fn a_machine_with_a_long_log_keeps_its_title_and_is_read_for_its_task_once
     bench.world().events = vec![message("a later message"), writing("on it")];
     bench.world().endless = true;
     for _ in 0..2 {
-        let table = bench.cloud().machines(None, false, false).await.unwrap();
+        let table = bench
+            .cloud()
+            .machines(None, None, false, false)
+            .await
+            .unwrap();
         assert!(table.out.contains("task of cse_one00001"), "{}", table.out);
     }
     let log = "at-alice GET /v1/code/sessions/cse_one00001/events";
@@ -1152,13 +1215,13 @@ async fn reads_that_come_too_fast_are_made_again_more_slowly() {
     bench.world().events = vec![message("the task"), writing("so far")];
     bench.world().too_fast = 4;
     let cloud = bench.cloud();
-    let table = cloud.machines(None, false, false).await.unwrap();
+    let table = cloud.machines(None, None, false, false).await.unwrap();
     assert_eq!(table.out.matches("the task").count(), 3, "{}", table.out);
     assert_eq!((table.notes.len(), table.code), (0, 0));
 
     // It does not go on for ever.
     bench.world().too_fast = usize::MAX;
-    let table = cloud.machines(None, false, false).await.unwrap();
+    let table = cloud.machines(None, None, false, false).await.unwrap();
     assert!(table.out.contains("help0001"), "{}", table.out);
     assert_eq!((table.notes.len(), table.code), (1, 1));
 }
@@ -1219,7 +1282,7 @@ async fn words_that_look_like_keys_are_blanked_in_a_task() {
         .start(task, &[], None, None, None, false)
         .await
         .unwrap();
-    let reply = cloud.machines(None, false, true).await.unwrap();
+    let reply = cloud.machines(None, None, false, true).await.unwrap();
     let rows: Value = serde_json::from_str(&reply.out).unwrap();
     for row in rows.as_array().unwrap() {
         assert_eq!(row["task"], blanked);
@@ -1261,7 +1324,7 @@ async fn the_table_shows_the_task_of_a_machine_at_work_and_reads_its_log_for_it_
         message("a later message"),
     ];
     let cloud = bench.cloud();
-    let table = cloud.machines(None, false, false).await.unwrap();
+    let table = cloud.machines(None, None, false, false).await.unwrap();
     assert!(
         table.out.contains("fix the flaky test and then stop"),
         "{}",
@@ -1275,7 +1338,7 @@ async fn the_table_shows_the_task_of_a_machine_at_work_and_reads_its_log_for_it_
 
     // Once known, the task stays when the machine is done.
     bench.give("alice", vec![idle("cse_busy0001", "review_ready")]);
-    let table = cloud.machines(None, false, false).await.unwrap();
+    let table = cloud.machines(None, None, false, false).await.unwrap();
     assert!(table.out.contains("fix the flaky test"), "{}", table.out);
     assert_eq!(log("cse_busy0001"), 1);
 }
@@ -1290,10 +1353,10 @@ async fn the_last_activity_of_a_machine_is_its_helpers_too() {
     report["created_at"] = json!(now);
     bench.world().events = vec![report];
     let cloud = bench.cloud();
-    let table = cloud.machines(None, false, false).await.unwrap();
+    let table = cloud.machines(None, None, false, false).await.unwrap();
     let line = table.out.lines().nth(1).unwrap();
     assert!(line.ends_with("s ago"), "{line}");
-    let reply = cloud.machines(None, false, true).await.unwrap();
+    let reply = cloud.machines(None, None, false, true).await.unwrap();
     let rows: Value = serde_json::from_str(&reply.out).unwrap();
     assert_eq!(rows[0]["last_event"], json!(now));
 }
@@ -1308,7 +1371,9 @@ async fn a_machine_that_is_still_writing_is_not_finished() {
     bench.world().events = events;
     let cloud = bench.cloud();
     let soon = Duration::from_millis(50);
-    let wait = cloud.wait(&[id("one")], None, false, soon, false).await;
+    let wait = cloud
+        .wait(&[id("one")], None, None, false, soon, false)
+        .await;
     assert_eq!(exit_code(&wait.unwrap_err()), BUSY);
 }
 
@@ -1321,7 +1386,7 @@ async fn close_idle_leaves_out_a_machine_that_is_still_writing() {
     bench.world().events = events;
     let closed = bench
         .cloud()
-        .close_idle(None, |list| panic!("it still works: {list}"))
+        .close_idle(None, None, |list| panic!("it still works: {list}"))
         .await
         .unwrap();
     assert_eq!(closed.out, "No finished cloud machines.");
@@ -1335,7 +1400,7 @@ async fn wait_takes_a_failure_only_from_two_looks_in_a_row() {
     let long = Duration::from_secs(20);
     let wait = bench
         .cloud()
-        .wait(&[id("one")], None, false, long, false)
+        .wait(&[id("one")], None, None, false, long, false)
         .await
         .unwrap();
     assert_eq!(wait.code, 1);
@@ -1350,11 +1415,13 @@ async fn a_failed_machine_whose_helpers_run_is_not_done() {
     bench.give("alice", vec![idle("cse_one00001", "failed")]);
     bench.world().events = vec![helper("task_started", "t1")];
     let cloud = bench.cloud();
-    let reply = cloud.machines(None, false, true).await.unwrap();
+    let reply = cloud.machines(None, None, false, true).await.unwrap();
     let rows: Value = serde_json::from_str(&reply.out).unwrap();
     assert_eq!(rows[0]["state"], "helpers running");
     let soon = Duration::from_millis(50);
-    let wait = cloud.wait(&[id("one")], None, false, soon, false).await;
+    let wait = cloud
+        .wait(&[id("one")], None, None, false, soon, false)
+        .await;
     assert_eq!(exit_code(&wait.unwrap_err()), BUSY);
 }
 
@@ -1365,7 +1432,11 @@ async fn a_dropped_message_is_known_by_its_fields_and_not_by_its_words() {
     bench.give("alice", vec![idle("cse_one00001", "review_ready")]);
     let state = async |event: Value| {
         bench.world().events = vec![message("go"), event];
-        let reply = bench.cloud().machines(None, false, true).await.unwrap();
+        let reply = bench
+            .cloud()
+            .machines(None, None, false, true)
+            .await
+            .unwrap();
         let rows: Value = serde_json::from_str(&reply.out).unwrap();
         rows[0]["state"].clone()
     };
@@ -1386,7 +1457,11 @@ async fn no_escape_code_from_anthropic_reaches_the_terminal() {
         world.broken.insert("at-alice".to_string());
         world.complaint = Some("gone\u{1b}[2J\nall of it");
     }
-    let reply = bench.cloud().machines(None, false, false).await.unwrap();
+    let reply = bench
+        .cloud()
+        .machines(None, None, false, false)
+        .await
+        .unwrap();
     let notes = reply.notes.join("");
     assert!(notes.contains("all of it"), "{notes:?}");
     assert!(!notes.contains(char::is_control), "{notes:?}");
@@ -1441,15 +1516,17 @@ async fn a_machine_the_service_says_has_helpers_is_not_finished_by_its_log() {
     bench.give("alice", vec![idle("cse_one00001", "working")]);
     bench.world().events = ended("the helpers go on");
     let cloud = bench.cloud();
-    let reply = cloud.machines(None, false, true).await.unwrap();
+    let reply = cloud.machines(None, None, false, true).await.unwrap();
     let rows: Value = serde_json::from_str(&reply.out).unwrap();
     assert_eq!(rows[0]["state"], "helpers running");
     assert_eq!(rows[0]["helpers_running"], Value::Null);
     let soon = Duration::from_millis(50);
-    let wait = cloud.wait(&[id("one")], None, false, soon, false).await;
+    let wait = cloud
+        .wait(&[id("one")], None, None, false, soon, false)
+        .await;
     assert_eq!(exit_code(&wait.unwrap_err()), BUSY);
     let closed = cloud
-        .close_idle(None, |_| panic!("it is not finished"))
+        .close_idle(None, None, |_| panic!("it is not finished"))
         .await
         .unwrap();
     assert_eq!(closed.out, "No finished cloud machines.");
@@ -1479,7 +1556,7 @@ async fn a_message_dropped_for_want_of_a_place_is_reported_by_send_wait_and_log(
 
     let long = Duration::from_secs(20);
     let wait = cloud
-        .wait(std::slice::from_ref(&one), None, false, long, false)
+        .wait(std::slice::from_ref(&one), None, None, false, long, false)
         .await
         .unwrap();
     assert_eq!(wait.code, AT_LIMIT);
@@ -1491,7 +1568,7 @@ async fn a_message_dropped_for_want_of_a_place_is_reported_by_send_wait_and_log(
     let log = cloud.log(&one, None, None, true, false, |_| {}).await;
     assert_eq!(exit_code(&log.unwrap_err()), AT_LIMIT);
     let closed = cloud
-        .close_idle(None, |_| panic!("it still has work to do"))
+        .close_idle(None, None, |_| panic!("it still has work to do"))
         .await
         .unwrap();
     assert_eq!(closed.out, "No finished cloud machines.");
@@ -1503,7 +1580,10 @@ async fn a_message_dropped_for_want_of_a_place_is_reported_by_send_wait_and_log(
         world.events.push(message("more"));
         world.events.extend(ended("the new answer"));
     }
-    let wait = cloud.wait(&[one], None, false, long, false).await.unwrap();
+    let wait = cloud
+        .wait(&[one], None, None, false, long, false)
+        .await
+        .unwrap();
     assert_eq!(wait.code, 0);
     assert!(wait.out.contains("the new answer"), "{}", wait.out);
 }
@@ -1516,7 +1596,11 @@ async fn machines_as_json_is_one_object_a_machine() {
         vec![session("cse_one00001", "anthropic_cloud", "idle", LATE)],
     );
     bench.world().events = ended(&"long ".repeat(100));
-    let reply = bench.cloud().machines(None, false, true).await.unwrap();
+    let reply = bench
+        .cloud()
+        .machines(None, None, false, true)
+        .await
+        .unwrap();
     let rows: Value = serde_json::from_str(&reply.out).unwrap();
     let said = rows[0]["last_said"].as_str().unwrap();
     assert_eq!(said.chars().count(), 200);
@@ -1592,12 +1676,15 @@ async fn wait_any_returns_on_the_first_finished_and_wait_waits_for_helpers() {
     let cloud = bench.cloud();
     let soon = Duration::from_millis(200);
     let all = [id("busy"), id("done"), id("help")];
-    let reply = cloud.wait(&all, None, true, soon, false).await.unwrap();
+    let reply = cloud
+        .wait(&all, None, None, true, soon, false)
+        .await
+        .unwrap();
     assert_eq!(reply.out, "cse_done0001 finished\nthe answer");
     assert_eq!(reply.code, 0);
 
     let err = cloud
-        .wait(&all[1..], None, false, soon, false)
+        .wait(&all[1..], None, None, false, soon, false)
         .await
         .unwrap_err();
     assert!(err.to_string().ends_with(": cse_help0001"), "{err}");
@@ -1615,10 +1702,224 @@ async fn wait_any_returns_on_the_first_finished_and_wait_waits_for_helpers() {
             .events_of
             .insert("cse_help0001".to_string(), helped);
     };
-    let wait = cloud.wait(&all[2..], None, false, Duration::from_secs(20), true);
+    let wait = cloud.wait(&all[2..], None, None, false, Duration::from_secs(20), true);
     let (reply, ()) = tokio::join!(wait, report);
     let rows: Value = serde_json::from_str(&reply.unwrap().out).unwrap();
     assert_eq!(rows[0]["text"], "all of it");
+}
+
+// --- one launcher or repository ----------------------------------------------------------
+
+fn only_launcher(id: &str) -> Only {
+    Only::Launcher(id.parse().unwrap())
+}
+
+/// Two launchers of one account with two finished machines and one.
+async fn two_launchers() -> Bench {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    let done = |id: &str| idle(id, "review_ready");
+    bench.launch(
+        "alice",
+        launcher_for("trig_one", "https://github.com/owner/one"),
+        vec![done("cse_one00001"), done("cse_one00002")],
+    );
+    bench.launch(
+        "alice",
+        launcher_for("trig_two", "https://github.com/owner/two"),
+        vec![done("cse_two00001")],
+    );
+    bench.world().events = ended("done");
+    bench
+}
+
+#[tokio::test]
+async fn machines_can_be_limited_to_a_launcher_and_to_a_repository() {
+    let bench = two_launchers().await;
+    // The older form of a launcher.
+    let three = json!({
+        "id": "trig_three", "name": "three",
+        "job_config": { "ccr": { "session_context": { "sources": [
+            { "git_repository": { "url": "https://github.com/owner/three" } },
+        ]}}},
+    });
+    bench.launch("alice", three, vec![idle("cse_three001", "review_ready")]);
+    // Two from the website, where no launcher says what they have.
+    let web = |id: &str| {
+        let mut row = idle(id, "review_ready");
+        row.as_object_mut().unwrap().remove("trigger_id");
+        row
+    };
+    let mut says = web("cse_web00001");
+    says["config"] = json!({ "sources": [
+        { "type": "git_repository", "url": "https://github.com/Owner/One.git" },
+    ]});
+    {
+        let mut world = bench.world();
+        let sessions = world.sessions.get_mut("at-alice").unwrap();
+        sessions.extend([says, web("cse_mute0001")]);
+    }
+    let cloud = bench.cloud();
+    let shown = async |only: Only| {
+        let reply = cloud
+            .machines(None, Some(&only), false, true)
+            .await
+            .unwrap();
+        let rows: Vec<Value> = serde_json::from_str(&reply.out).unwrap();
+        let mut ids: Vec<String> = rows
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_string())
+            .collect();
+        ids.sort();
+        (ids.join(" "), reply.notes.join("\n"))
+    };
+    let (ids, notes) = shown(only_launcher("trig_one")).await;
+    assert_eq!(ids, "cse_one00001 cse_one00002");
+    assert_eq!(notes, "");
+    let (ids, notes) = shown(Only::Repo(repo("owner/ONE"))).await;
+    assert_eq!(ids, "cse_one00001 cse_one00002 cse_web00001");
+    assert!(notes.contains("1 open machine "), "{notes}");
+    let (ids, _) = shown(Only::Repo(repo("owner/three"))).await;
+    assert_eq!(ids, "cse_three001");
+    let (ids, _) = shown(Only::Repo(repo("owner/none"))).await;
+    assert_eq!(ids, "");
+
+    // A mistyped id must not read as a launcher with nothing open.
+    let typo = only_launcher("trig_onee");
+    let err = cloud
+        .machines(None, Some(&typo), false, false)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("trig_onee"), "{err}");
+}
+
+/// What a yes would close must be plain before it is given.
+#[tokio::test]
+async fn close_idle_shows_its_list_by_launcher_with_a_count_each() {
+    let bench = two_launchers().await;
+    let mut shown = String::new();
+    bench
+        .cloud()
+        .close_idle(None, None, |list| {
+            shown = list.to_string();
+            Ok(false)
+        })
+        .await
+        .unwrap();
+    let heads: Vec<&str> = shown
+        .lines()
+        .filter(|line| line.contains("name of"))
+        .collect();
+    assert_eq!(
+        heads,
+        [
+            "  name of trig_one (trig_one) on alice: 2",
+            "  name of trig_two (trig_two) on alice: 1",
+        ],
+        "{shown}"
+    );
+    assert!(shown.contains("--launcher"), "{shown}");
+}
+
+#[tokio::test]
+async fn close_idle_of_one_launcher_or_repository_leaves_the_others_open() {
+    for only in [only_launcher("trig_two"), Only::Repo(repo("owner/two"))] {
+        let bench = two_launchers().await;
+        bench
+            .cloud()
+            .close_idle(None, Some(&only), |list| {
+                assert!(list.contains("cse_two00001"), "{list}");
+                assert!(!list.contains("cse_one"), "{list}");
+                Ok(true)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            bench.world().posts(),
+            ["at-alice POST /v1/code/sessions/cse_two00001/archive"]
+        );
+    }
+}
+
+/// A launcher has many machines that finished long ago, and a wait is for those at work.
+#[tokio::test]
+async fn a_wait_for_a_launcher_is_for_its_machines_at_work() {
+    let bench = two_launchers().await;
+    let only = only_launcher("trig_one");
+    let cloud = bench.cloud();
+    let long = Duration::from_secs(20);
+    let err = cloud
+        .wait(&[], Some(&only), None, true, long, false)
+        .await
+        .unwrap_err();
+    assert_eq!(exit_code(&err), GONE, "{err}");
+
+    let at_work = |worker: &str| {
+        let mut world = bench.world();
+        let rows = world.sessions.get_mut("at-alice").unwrap();
+        rows.retain(|row| row["id"] != "cse_busy0001");
+        let mut row = session("cse_busy0001", "anthropic_cloud", worker, LATE);
+        row["trigger_id"] = json!("trig_one");
+        rows.push(row);
+    };
+    at_work("running");
+    let wait = cloud.wait(&[], Some(&only), None, true, long, false);
+    let (waited, ()) = tokio::join!(wait, async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        at_work("idle");
+    });
+    assert_eq!(waited.unwrap().out, "cse_busy0001 finished\ndone");
+}
+
+/// A script starts the task of a machine that is gone again.
+#[tokio::test]
+async fn the_start_of_a_recorded_id_is_asked_for_by_itself_when_no_list_has_it() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    let cloud = bench.cloud();
+    let started = cloud.start("x", &[], None, None, None, false).await;
+    started.unwrap();
+    let short = id("from_at");
+    let gone = cloud.send(&short, "x", None, false).await.unwrap_err();
+    assert_eq!(exit_code(&gone), GONE, "{gone}");
+    let asked = "at-alice GET /v1/code/sessions/cse_from_at-alice";
+    assert_eq!(bench.world().called(asked), 1);
+
+    let mut unlisted = idle("cse_from_at-alice", "review_ready");
+    unlisted["trigger_id"] = json!("trig_on_no_list");
+    bench.give("alice", vec![unlisted.clone()]);
+    let sent = cloud.send(&short, "x", None, false).await.unwrap();
+    assert!(sent.out.contains("cse_from_at-alice"), "{}", sent.out);
+
+    // Another on a list does not make the short id that one's.
+    let listed = idle("cse_from_at-noon", "review_ready");
+    bench.give("alice", vec![unlisted, listed]);
+    let err = cloud.close(&[short], None).await.unwrap_err();
+    assert!(err.to_string().contains("matches 2 machines"), "{err}");
+}
+
+#[tokio::test]
+async fn machines_names_an_account_that_is_signed_out_and_has_new_machines_of_tcrs() {
+    let (bench, _) = started_on_the_mac().await;
+    let notes = async |account: Option<&str>| {
+        let reply = bench.cloud().machines(account, None, false, false).await;
+        reply.unwrap().notes.join("\n")
+    };
+    assert_eq!(notes(None).await, "", "carol is signed in");
+    std::fs::remove_file(bench.mac_file()).unwrap();
+    let said = notes(None).await;
+    assert!(
+        said.contains("started 1 machine on carol") && said.contains("may still run"),
+        "{said}"
+    );
+    assert_eq!(notes(Some("alice")).await, "", "only alice was asked for");
+
+    let store = bench.cloud().store;
+    let age = |file: &mut CloudFile| {
+        for machine in file.machines.values_mut() {
+            machine.at_ms -= 4 * 24 * 3_600_000;
+        }
+    };
+    store.update(age).await.unwrap();
+    assert_eq!(notes(None).await, "");
 }
 
 // --- log ---------------------------------------------------------------------------------
@@ -2102,12 +2403,19 @@ async fn a_waiting_start_goes_ahead_when_the_limit_ends() {
 #[tokio::test]
 async fn each_kind_of_failure_has_its_own_exit_code() {
     let none = Bench::new(&[]).await;
-    let err = none.cloud().machines(None, false, false).await.unwrap_err();
+    let err = none
+        .cloud()
+        .machines(None, None, false, false)
+        .await
+        .unwrap_err();
     assert_eq!(exit_code(&err), 13, "no login: {err}");
 
     let bench = Bench::new(&[("alice", "a")]).await;
     let cloud = bench.cloud();
-    let err = cloud.machines(Some("bob"), false, false).await.unwrap_err();
+    let err = cloud
+        .machines(Some("bob"), None, false, false)
+        .await
+        .unwrap_err();
     assert_eq!(exit_code(&err), 13, "no such login: {err}");
 
     let err = cloud.send(&id("gone"), "x", None, false).await.unwrap_err();
@@ -2136,7 +2444,7 @@ async fn each_kind_of_failure_has_its_own_exit_code() {
         .insert("rt-alice".to_string());
     let err = cloud.send(&id("one"), "x", None, false).await.unwrap_err();
     assert_eq!(exit_code(&err), 13, "refused: {err}");
-    let table = cloud.machines(None, false, false).await.unwrap();
+    let table = cloud.machines(None, None, false, false).await.unwrap();
     assert_eq!(table.code, 13);
     assert_eq!(exit_code(&anyhow!("anything else")), 1);
 }
@@ -2186,7 +2494,11 @@ async fn a_machine_started_elsewhere_counts_in_the_table_and_in_the_choice() {
         "bob",
         vec![session("cse_from_at-bob", "anthropic_cloud", "idle", EARLY)],
     );
-    let table = bench.cloud().machines(None, false, false).await.unwrap();
+    let table = bench
+        .cloud()
+        .machines(None, None, false, false)
+        .await
+        .unwrap();
     let line = |login: &str| {
         table
             .out
@@ -2610,7 +2922,7 @@ async fn a_login_of_the_mac_that_cannot_be_read_leaves_the_others_working() {
     let cloud = bench.cloud();
     for reply in [
         cloud.accounts().await.unwrap(),
-        cloud.machines(None, false, false).await.unwrap(),
+        cloud.machines(None, None, false, false).await.unwrap(),
     ] {
         assert_eq!(reply.code, 1, "{}", reply.out);
         let notes = reply.notes.join("\n");
@@ -2691,7 +3003,7 @@ async fn a_machine_asked_of_the_wrong_account_by_name_is_not_called_gone() {
     let wait = async |account: &str| {
         let cloud = bench.cloud();
         let ids = std::slice::from_ref(&machine);
-        let waited = cloud.wait(ids, Some(account), false, Duration::ZERO, false);
+        let waited = cloud.wait(ids, None, Some(account), false, Duration::ZERO, false);
         waited.await.unwrap_err()
     };
     let err = wait("carol").await;
@@ -2739,7 +3051,11 @@ async fn a_list_without_the_machines_of_an_expired_login_says_so_and_is_not_a_su
         vec![session("cse_one00001", "anthropic_cloud", "running", LATE)],
     );
     bench.write_mac("at-mac", CLOUD_SCOPES, 1);
-    let reply = bench.cloud().machines(None, false, false).await.unwrap();
+    let reply = bench
+        .cloud()
+        .machines(None, None, false, false)
+        .await
+        .unwrap();
     assert!(reply.out.contains("one00001"), "{}", reply.out);
     assert_eq!(reply.code, 13);
     let notes = reply.notes.join("\n");
@@ -2757,7 +3073,7 @@ async fn a_wait_reads_the_login_again_until_claude_code_has_renewed_it() {
     let cloud = bench.cloud();
     let ids = [id("cse_one00001")];
     let pause = || tokio::time::sleep(Duration::from_millis(150));
-    let wait = cloud.wait(&ids, None, false, Duration::from_secs(20), false);
+    let wait = cloud.wait(&ids, None, None, false, Duration::from_secs(20), false);
     let (waited, ()) = tokio::join!(wait, async {
         pause().await;
         bench.world().refused.insert("at-mac".to_string());
@@ -2781,7 +3097,7 @@ async fn a_wait_goes_on_with_the_others_when_the_login_of_the_mac_runs_out() {
     let cloud = bench.cloud();
     let ids = [id("cse_one00001"), id("cse_two00001")];
     let pause = || tokio::time::sleep(Duration::from_millis(150));
-    let wait = cloud.wait(&ids, None, true, Duration::from_secs(20), false);
+    let wait = cloud.wait(&ids, None, None, true, Duration::from_secs(20), false);
     let (waited, ()) = tokio::join!(wait, async {
         pause().await;
         bench.world().refused.insert("at-mac".to_string());
@@ -2839,7 +3155,10 @@ async fn the_login_of_the_mac_stands_in_for_a_dead_saved_one_of_the_same_account
         rows[0].starts_with("alice") && rows[0].ends_with("this Mac"),
         "{rows:?}"
     );
-    let machines = cloud.machines(Some("alice"), false, false).await.unwrap();
+    let machines = cloud
+        .machines(Some("alice"), None, false, false)
+        .await
+        .unwrap();
     assert!(machines.out.contains("one00001"), "{}", machines.out);
     assert_eq!(bench.world().called(" POST /token"), 1);
     assert_eq!(files_with(bench.dir.path(), "at-mac"), Vec::<String>::new());

@@ -262,7 +262,7 @@ async fn act(args: CloudArgs) -> anyhow::Result<()> {
     let reply = match args.action {
         CloudAction::Machines(a) => {
             cloud(&a.read.config)?
-                .machines(a.read.account.as_deref(), a.all, a.read.json)
+                .machines(a.read.account.as_deref(), None, a.all, a.read.json)
                 .await?
         }
         CloudAction::Start(a) => {
@@ -305,6 +305,7 @@ async fn act(args: CloudArgs) -> anyhow::Result<()> {
             cloud(&a.read.config)?
                 .wait(
                     &a.ids,
+                    None,
                     a.read.account.as_deref(),
                     a.any,
                     a.timeout.unwrap_or(DEFAULT_WAIT),
@@ -315,7 +316,9 @@ async fn act(args: CloudArgs) -> anyhow::Result<()> {
         CloudAction::Stop(a) => cloud(&a.config)?.stop(&a.id, a.account.as_deref()).await?,
         CloudAction::Close(a) if a.idle => {
             cloud(&a.config)?
-                .close_idle(a.account.as_deref(), |list| confirm_close(list, a.yes))
+                .close_idle(a.account.as_deref(), None, |list| {
+                    confirm_close(list, a.yes)
+                })
                 .await?
         }
         CloudAction::Close(a) => {
