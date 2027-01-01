@@ -1162,6 +1162,39 @@ async fn reads_that_come_too_fast_are_made_again_more_slowly() {
     assert_eq!((table.notes.len(), table.code), (1, 1));
 }
 
+#[test]
+fn a_key_is_found_after_bearer_in_every_spelling_and_in_the_middle_of_a_word() {
+    for spelled in [
+        "Bearer : x1",
+        "Bearer:x1",
+        "bearer=x1",
+        r#""Bearer":"x1""#,
+        r#""Bearer" : "x1""#,
+    ] {
+        let blanked = blank_keys(&format!("a {spelled} b"));
+        assert!(!blanked.contains("x1"), "{spelled}: {blanked}");
+        assert!(
+            blanked.starts_with("a ") && blanked.ends_with(" b"),
+            "{blanked}"
+        );
+    }
+    let long = "a1".repeat(10);
+    for start in [
+        "ghs_", "ghu_", "glpat-", "AIza", "ASIA", "eyJ", "sk-", "AKIA",
+    ] {
+        for before in ["", "key=", "%3D", "\\n", "token"] {
+            let word = format!("{before}{start}{long}");
+            assert_eq!(blank_keys(&word), "[key]", "{word}");
+        }
+    }
+    for short in ["%3Dsk-madeup", r"line\nsk-madeup"] {
+        assert_eq!(blank_keys(short), "[key]", "{short}");
+    }
+    let prose = "the ASIA-Pacific task-list of disk-cleanup-2027-01-01-for-release, risk-free and \
+                 desk-internationalization; a bearer-token";
+    assert_eq!(blank_keys(prose), prose);
+}
+
 /// What a person pastes into a task can hold a key, and the task is kept in a file and shown.
 #[tokio::test]
 async fn words_that_look_like_keys_are_blanked_in_a_task() {
@@ -2624,7 +2657,11 @@ async fn a_machine_of_an_account_not_signed_in_now_is_not_called_gone() {
 async fn a_missing_github_connection_is_not_taken_for_a_refused_login_of_the_mac() {
     let bench = Bench::new(&[]).await;
     bench.sign_in_mac("at-mac", "c", "org-c");
-    bench.world().no_github.insert("at-mac".to_string());
+    let reworded = (401, "GitHub is not connected for this organization.");
+    bench
+        .world()
+        .no_github
+        .insert("at-mac".to_string(), reworded);
     let cloud = bench.cloud();
     let repos = [repo("owner/repo")];
     let start = cloud.start("x", &repos, None, None, None, false).await;
