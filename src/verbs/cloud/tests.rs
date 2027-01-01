@@ -60,8 +60,13 @@ struct World {
     spent_refresh_tokens: HashSet<String>,
     /// What the profile route says of a token.
     profiles: HashMap<String, Value>,
+    /// Whether the profile route answers 500.
+    hides_profiles: bool,
     /// Tokens whose every call answers 401.
     refused: HashSet<String>,
+    /// Where the profile route and the first list of the launchers of `at-alice` wait for each
+    /// other.
+    meeting: Option<Arc<tokio::sync::Barrier>>,
     refreshes: usize,
     /// `token METHOD path`, in order, and the body of each.
     calls: Vec<(String, Value)>,
@@ -114,6 +119,9 @@ impl World {
             return (401, json!({ "error": { "message": "token refused" } }));
         }
         if path == "/api/oauth/profile" {
+            if self.hides_profiles {
+                return (500, json!({ "error": { "message": "no profiles today" } }));
+            }
             return match self.profiles.get(token) {
                 Some(profile) => (200, profile.clone()),
                 None => (401, json!({ "error": { "message": "unknown token" } })),
@@ -294,6 +302,12 @@ async fn serve(State(world): State<Arc<Mutex<World>>>, request: Request) -> Resp
         .await
         .unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    let meets = path == "/api/oauth/profile"
+        || (token == "at-alice" && method == "GET" && path == "/v1/code/triggers");
+    let meeting = world.lock().unwrap().meeting.clone();
+    if let Some(meeting) = meeting.filter(|_| meets) {
+        meeting.wait().await;
+    }
     let slow = world.lock().unwrap().slow.contains(&token);
     if slow {
         tokio::time::sleep(Duration::from_secs(30)).await;
@@ -2560,10 +2574,16 @@ async fn a_login_of_the_mac_that_cannot_be_read_leaves_the_others_working() {
     let bench = Bench::new(&[("alice", "a")]).await;
     std::fs::write(bench.mac_file(), r#"{"claudeAiOauth": "hidden-value"}"#).unwrap();
     let cloud = bench.cloud();
+    for reply in [
+        cloud.accounts().await.unwrap(),
+        cloud.machines(None, false, false).await.unwrap(),
+    ] {
+        assert_eq!(reply.code, 1, "{}", reply.out);
+        let notes = reply.notes.join("\n");
+        assert!(notes.contains("could not be read"), "{notes}");
+    }
     let accounts = cloud.accounts().await.unwrap();
-    assert_eq!(accounts.code, 0);
     assert!(accounts.out.contains("alice"), "{}", accounts.out);
-    assert!(cloud.mac_told.load(Ordering::Relaxed), "the reason is said");
     let why = cloud.mac.account().await.unwrap_err();
     assert!(matches!(why, MacLoginError::Unread(_)), "{why}");
     assert!(!why.to_string().contains("hidden-value"), "{why}");
@@ -2613,4 +2633,176 @@ async fn a_missing_github_connection_is_not_taken_for_a_refused_login_of_the_mac
     assert!(!format!("{err:#}").contains("open Claude Code"), "{err:#}");
     assert_eq!(bench.mac_reads(), 1);
     cloud.environments(None, false).await.unwrap();
+}
+
+/// Start a machine as carol, the account of this Mac, beside alice, who is saved.
+async fn started_on_the_mac() -> (Bench, MachineId) {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.sign_in_mac("at-mac", "c", "org-c");
+    let cloud = bench.cloud();
+    let started = cloud.start("x", &[], None, Some("carol"), None, false);
+    started.await.unwrap();
+    (bench, id("from_mac"))
+}
+
+/// The name is the same, so only the record tells that the machine is not this organization's.
+#[tokio::test]
+async fn a_machine_asked_of_the_wrong_account_by_name_is_not_called_gone() {
+    let (bench, machine) = started_on_the_mac().await;
+    bench.sign_in_mac("at-mac-2", "c", "org-other");
+    let wait = async |account: &str| {
+        let cloud = bench.cloud();
+        let ids = std::slice::from_ref(&machine);
+        let waited = cloud.wait(ids, Some(account), false, Duration::ZERO, false);
+        waited.await.unwrap_err()
+    };
+    let err = wait("carol").await;
+    assert_eq!(exit_code(&err), 13, "{err}");
+    assert!(err.to_string().contains("another organization"), "{err}");
+
+    let err = wait("alice").await;
+    assert_eq!(exit_code(&err), 13, "{err}");
+    assert!(err.to_string().contains("started on carol"), "{err}");
+}
+
+#[tokio::test]
+async fn the_start_of_an_id_finds_the_record_too() {
+    let (bench, _) = started_on_the_mac().await;
+    std::fs::remove_file(bench.mac_file()).unwrap();
+    let cloud = bench.cloud();
+    let sent = cloud.send(&id("from_m"), "x", None, false).await;
+    let err = sent.unwrap_err();
+    assert_eq!(exit_code(&err), 13, "{err}");
+    assert!(err.to_string().contains("started on carol"), "{err}");
+
+    let none = cloud.send(&id("nowhere"), "x", None, false).await;
+    assert_eq!(exit_code(&none.unwrap_err()), 10);
+}
+
+/// It passes by itself, so it does not ask for a sign-in or say that there is no such account.
+#[tokio::test]
+async fn one_failed_answer_on_whose_the_login_is_reads_as_just_that() {
+    let (bench, machine) = started_on_the_mac().await;
+    bench.world().hides_profiles = true;
+    let cloud = bench.cloud();
+    let sent = cloud.send(&machine, "x", None, false).await;
+    let started = cloud.start("x", &[], None, Some("carol"), None, false);
+    for err in [sent.unwrap_err(), started.await.unwrap_err()] {
+        assert_eq!(exit_code(&err), 1, "{err}");
+        assert!(err.to_string().contains("did not say whose"), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn a_list_without_the_machines_of_an_expired_login_says_so_and_is_not_a_success() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.give(
+        "alice",
+        vec![session("cse_one00001", "anthropic_cloud", "running", LATE)],
+    );
+    bench.write_mac("at-mac", CLOUD_SCOPES, 1);
+    let reply = bench.cloud().machines(None, false, false).await.unwrap();
+    assert!(reply.out.contains("one00001"), "{}", reply.out);
+    assert_eq!(reply.code, 13);
+    let notes = reply.notes.join("\n");
+    assert!(notes.contains("its machines are not shown"), "{notes}");
+}
+
+/// A wait takes longer than a token lives, and opening Claude Code is enough to go on.
+#[tokio::test]
+async fn a_wait_reads_the_login_again_until_claude_code_has_renewed_it() {
+    let bench = Bench::new(&[]).await;
+    bench.sign_in_mac("at-mac", "c", "org-c");
+    let machine = |worker: &str| vec![session("cse_one00001", "anthropic_cloud", worker, LATE)];
+    bench.give("mac", machine("running"));
+    bench.world().events = ended("done");
+    let cloud = bench.cloud();
+    let ids = [id("cse_one00001")];
+    let pause = || tokio::time::sleep(Duration::from_millis(150));
+    let wait = cloud.wait(&ids, None, false, Duration::from_secs(20), false);
+    let (waited, ()) = tokio::join!(wait, async {
+        pause().await;
+        bench.world().refused.insert("at-mac".to_string());
+        pause().await;
+        bench.give("mac-2", machine("idle"));
+        bench.sign_in_mac("at-mac-2", "c", "org-c");
+    });
+    let reply = waited.unwrap();
+    assert!(reply.out.contains("cse_one00001"), "{}", reply.out);
+    assert_eq!(reply.code, 0);
+}
+
+#[tokio::test]
+async fn a_wait_goes_on_with_the_others_when_the_login_of_the_mac_runs_out() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.sign_in_mac("at-mac", "c", "org-c");
+    let machine = |id: &str, worker: &str| vec![session(id, "anthropic_cloud", worker, LATE)];
+    bench.give("mac", machine("cse_one00001", "running"));
+    bench.give("alice", machine("cse_two00001", "running"));
+    bench.world().events = ended("done");
+    let cloud = bench.cloud();
+    let ids = [id("cse_one00001"), id("cse_two00001")];
+    let pause = || tokio::time::sleep(Duration::from_millis(150));
+    let wait = cloud.wait(&ids, None, true, Duration::from_secs(20), false);
+    let (waited, ()) = tokio::join!(wait, async {
+        pause().await;
+        bench.world().refused.insert("at-mac".to_string());
+        pause().await;
+        bench.give("alice", machine("cse_two00001", "idle"));
+    });
+    let reply = waited.unwrap();
+    assert!(reply.out.contains("cse_two00001"), "{}", reply.out);
+}
+
+#[test]
+fn only_a_login_that_needs_the_person_has_the_exit_code_of_one() {
+    let code = |why: MacLoginError| exit_code(&why.into());
+    assert_eq!(code(MacLoginError::Stale), 13);
+    assert_eq!(code(MacLoginError::NoScope), 13);
+    assert_eq!(code(MacLoginError::Switched), 1);
+    assert_eq!(code(MacLoginError::Unread("x".to_string())), 1);
+}
+
+/// Each of the two requests is answered only when the other has come.
+#[tokio::test]
+async fn the_login_of_the_mac_is_identified_while_the_saved_accounts_are_listed() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.sign_in_mac("at-mac", "c", "org-c");
+    bench.world().meeting = Some(Arc::new(tokio::sync::Barrier::new(2)));
+    let cloud = bench.cloud();
+    let listed = tokio::time::timeout(Duration::from_secs(10), cloud.accounts()).await;
+    let reply = listed.expect("one waits for the other").unwrap();
+    assert!(reply.out.contains("carol"), "{}", reply.out);
+}
+
+#[tokio::test]
+async fn the_login_of_the_mac_stands_in_for_a_dead_saved_one_of_the_same_account() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.sign_in_mac("at-mac", "a", "org-of-alice");
+    let store = bench.cloud().store;
+    store
+        .update(|file| file.logins[0].expires_at = 1)
+        .await
+        .unwrap();
+    bench
+        .world()
+        .spent_refresh_tokens
+        .insert("rt-alice".to_string());
+    bench.give(
+        "mac",
+        vec![session("cse_one00001", "anthropic_cloud", "running", LATE)],
+    );
+    let cloud = bench.cloud();
+    let accounts = cloud.accounts().await.unwrap();
+    assert_eq!(accounts.code, 0, "{:?}", accounts.notes);
+    let rows: Vec<&str> = accounts.out.lines().skip(1).collect();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert!(
+        rows[0].starts_with("alice") && rows[0].ends_with("this Mac"),
+        "{rows:?}"
+    );
+    let machines = cloud.machines(Some("alice"), false, false).await.unwrap();
+    assert!(machines.out.contains("one00001"), "{}", machines.out);
+    assert_eq!(bench.world().called(" POST /token"), 1);
+    assert_eq!(files_with(bench.dir.path(), "at-mac"), Vec::<String>::new());
 }
