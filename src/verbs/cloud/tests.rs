@@ -2015,6 +2015,7 @@ async fn a_wait_with_nothing_at_work_is_done_unless_a_machine_may_still_be() {
 
     let add = |id: &str, worker: &str, config: Value| {
         let mut row = session(id, "anthropic_cloud", worker, LATE);
+        row["trigger_id"] = json!("trig_one");
         row["config"] = config;
         let mut world = bench.world();
         let rows = world.sessions.get_mut("at-alice").unwrap();
