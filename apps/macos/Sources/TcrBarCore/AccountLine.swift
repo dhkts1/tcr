@@ -106,31 +106,31 @@ public struct KeptOpenCards: Equatable, Sendable {
 }
 
 /// One stretch of an account box: a run of one-line rows that share a box, or
-/// one kept-open card that sits between two such runs at the box's width.
+/// one card that sits between two such runs at the box's width.
 public enum AccountLineRun: Identifiable, Equatable, Sendable {
     case lines([FleetSectionRow])
-    case keptOpen(FleetSectionRow)
+    case card(FleetSectionRow)
 
     public var id: String {
         switch self {
         case .lines(let rows): return "lines:" + (rows.first?.id ?? "")
-        case .keptOpen(let row): return "card:" + row.id
+        case .card(let row): return "card:" + row.id
         }
     }
 }
 
 extension Array where Element == FleetSectionRow {
-    /// These rows, in order, cut into runs at every kept-open one, so each
-    /// kept-open card is drawn in its own place in the list. Rows with no
-    /// kept-open card among them come back as ONE run, the box as before.
-    public func lineRuns(isKeptOpen: (FleetSectionRow) -> Bool) -> [AccountLineRun] {
+    /// These rows, in order, cut into runs at every one drawn as a card, so each
+    /// card is drawn in its own place in the list. Rows with no card among them
+    /// come back as ONE run, the box as before.
+    public func lineRuns(isCard: (FleetSectionRow) -> Bool) -> [AccountLineRun] {
         var runs: [AccountLineRun] = []
         var pending: [FleetSectionRow] = []
         for row in self {
-            if isKeptOpen(row) {
+            if isCard(row) {
                 if !pending.isEmpty { runs.append(.lines(pending)) }
                 pending = []
-                runs.append(.keptOpen(row))
+                runs.append(.card(row))
             } else {
                 pending.append(row)
             }
@@ -314,6 +314,18 @@ extension Account {
         case .parked:
             return AccountLineText("parked", .quiet)
         }
+    }
+}
+
+extension FleetSectionRow {
+    /// The right of this row's waiting line: the account's own
+    /// (``Account/waitingLineSignal(in:now:)``), or `out of tokens` for a spent
+    /// account in a group with no countdown to show. Outside a group the band
+    /// heading over the line says so; a group's box has no such heading.
+    public func waitingSignal(now: Date) -> AccountLineText? {
+        if let signal = account.waitingLineSignal(in: band, now: now) { return signal }
+        guard band == .outOfTokens, group != .ungrouped else { return nil }
+        return AccountLineText("out of tokens", .bad)
     }
 }
 

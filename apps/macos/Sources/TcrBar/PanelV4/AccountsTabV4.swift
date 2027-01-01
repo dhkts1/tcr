@@ -204,7 +204,7 @@ struct AccountsTabV4<Menu: View, Actions: View>: View {
             }
             if !lines.isEmpty {
                 lineRuns(
-                    lines, band: section.band, grouped: false,
+                    lines, waiting: section.band != .live, grouped: false,
                     marginBottom: V4.lineBoxMarginBottom)
             }
             ForEach(cards) { row in
@@ -220,29 +220,42 @@ struct AccountsTabV4<Menu: View, Actions: View>: View {
         .padding(.top, top)
     }
 
-    /// The one-line rows of a section, with each kept-open account's card in
-    /// its own place among them (``Swift/Array/lineRuns(isKeptOpen:)``): the
-    /// lines before it close their box, the card follows at the box's width,
-    /// and the lines after it open a new box. The stretches stand apart by the
-    /// gap the boxes and cards already keep where they sit, and the last one
-    /// takes `marginBottom`. With nothing kept open this is the one box, as
-    /// before.
+    /// The rows of a section, with each account drawn as a card in its own
+    /// place among the lines (``Swift/Array/lineRuns(isCard:)``): the lines
+    /// before it close their box, the card follows at the box's width, and the
+    /// lines after it open a new box. The stretches stand apart by the gap the
+    /// boxes and cards already keep where they sit, and the last one takes
+    /// `marginBottom`. With no card this is the one box.
     private func lineRuns(
-        _ rows: [FleetSectionRow], band: FleetBand, grouped: Bool, marginBottom: CGFloat
+        _ rows: [FleetSectionRow], waiting: Bool, grouped: Bool, marginBottom: CGFloat
     ) -> some View {
-        let runs = rows.lineRuns { form($0) == .keptOpenCard }
+        let runs = rows.lineRuns { [.card, .keptOpenCard].contains(form($0)) }
         let gap = grouped ? V4.groupCardGap : V4.lineBoxMarginBottom
         return VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(runs.enumerated()), id: \.element.id) { index, run in
                 let bottom = index == runs.count - 1 ? marginBottom : gap
                 switch run {
                 case .lines(let lines):
-                    lineBox(lines, band: band, grouped: grouped, marginBottom: bottom)
-                case .keptOpen(let row):
-                    keptOpenCard(row, grouped: grouped)
+                    lineBox(lines, waiting: waiting, grouped: grouped, marginBottom: bottom)
+                case .card(let row):
+                    cardInPlace(row, grouped: grouped)
                         .padding(.bottom, bottom)
                 }
             }
+        }
+    }
+
+    /// An account drawn as a card: the tall one it keeps for a lease line or an
+    /// exit row, or the one the operator keeps open.
+    @ViewBuilder
+    private func cardInPlace(_ row: FleetSectionRow, grouped: Bool) -> some View {
+        if form(row) == .card {
+            VStack(alignment: .leading, spacing: 0) {
+                card(row, shape: grouped ? .compact : .full)
+                RowNotices(notices: notices(row.account))
+            }
+        } else {
+            keptOpenCard(row, grouped: grouped)
         }
     }
 
@@ -279,14 +292,19 @@ struct AccountsTabV4<Menu: View, Actions: View>: View {
     /// A live line's name column is the panel's one column
     /// (``liveLineFit``), less the group's padding inside a group box, so
     /// its bars start at the same x as the lines above and below it.
+    ///
+    /// `waiting` is a box that can hold only waiting lines: a band of loose
+    /// ones, or a wholly parked group. In any other group box a waiting line
+    /// takes the live line's height, inset and name column, so an account
+    /// running out of tokens or being parked moves no line but its own.
     private func lineBox(
-        _ rows: [FleetSectionRow], band: FleetBand, grouped: Bool, marginBottom: CGFloat
+        _ rows: [FleetSectionRow], waiting: Bool, grouped: Bool, marginBottom: CGFloat
     ) -> some View {
         let fit = liveLineFit
         let nameWidth = fit.nameColumn - (grouped ? V4.lineRoom.groupInset : 0)
         return LineBox(
             items: rows,
-            paddingH: band == .live ? V4.liveBoxPaddingH : V4.waitBoxPaddingH,
+            paddingH: waiting ? V4.waitBoxPaddingH : V4.liveBoxPaddingH,
             marginBottom: marginBottom
         ) { row in
             switch form(row) {
@@ -308,18 +326,18 @@ struct AccountsTabV4<Menu: View, Actions: View>: View {
             case .waitingLine:
                 VStack(alignment: .leading, spacing: 0) {
                     WaitingLineRow(
-                        account: row.account, band: row.band, now: now,
-                        isControl: row.isControl, snapshotMode: snapshotMode,
-                        namesProvider: fleet.holdsCodex
+                        row: row, now: now, snapshotMode: snapshotMode,
+                        namesProvider: fleet.holdsCodex,
+                        liveNameWidth: waiting ? nil : nameWidth
                     ) { menu(row.account) }
                     RowNotices(notices: notices(row.account))
                 }
                 .hoverableLine(
-                    row, hovered: lit(row), bleed: V4.waitBoxPaddingH
+                    row, hovered: lit(row), bleed: waiting ? V4.waitBoxPaddingH : .zero
                 ) { onHoverLine(row.id, $0) }
             case .card, .keptOpenCard:
-                // Never reached: the callers pass only rows whose form is a
-                // line, and draw the cards themselves (``lineRuns``).
+                // Never reached: ``lineRuns`` hands this box only the rows
+                // whose form is a line, and draws the cards itself.
                 EmptyView()
             }
         }
@@ -447,14 +465,14 @@ struct AccountsTabV4<Menu: View, Actions: View>: View {
             collapsed: summarised
         ) {
             if summarised {
-                // The whole of a collapsed live group: one line and its tally.
+                // The whole of a collapsed group: one line and its tally.
                 // Every string here is a ``FleetSection`` property, so what is
                 // drawn cannot drift from what the group holds.
                 V4Row {
                     DimText(text: section.collapsedSummaryLine)
                 } trailing: {
                     HStack(spacing: V4.pillGap) {
-                        ForEach(section.breakdown, id: \.kind.token) { tally in
+                        ForEach(section.collapsedTallies, id: \.kind.token) { tally in
                             V4Pill(text: section.tallyLabel(tally), role: pillRole(tally.kind))
                         }
                         // The control account can be a member of a group
@@ -478,8 +496,8 @@ struct AccountsTabV4<Menu: View, Actions: View>: View {
                 //
                 // One line per account, in the box the tab's own lines use
                 // (option H, lead ruling on H1b 2026-10-14); an account with a
-                // lease line or an exit row keeps its card, after the lines,
-                // as on the tab.
+                // lease line or an exit row keeps its card, after the lines of
+                // its own state (``Swift/Array/inDrawOrder(isCard:)``).
                 //
                 // `.grp .card{margin:6px 0}` — EVERY item, the first included,
                 // and the line box counts as one. Its top margin does not
@@ -490,25 +508,12 @@ struct AccountsTabV4<Menu: View, Actions: View>: View {
                 // own bottom padding (4 pt) plus this 6 pt closes the box at
                 // the mockup's 10, and a disclosure row right below gets the
                 // 6 pt instead, so the two never stack into 12.
-                let lines = visible.filter { form($0) != .card }
-                let cards = visible.filter { form($0) == .card }
-                let closes = !isCollapsible(section)
-                if !lines.isEmpty {
-                    lineRuns(
-                        lines, band: section.band, grouped: true,
-                        marginBottom: cards.isEmpty && closes ? V4.groupCardGap : 0
-                    )
-                    .padding(.top, V4.groupCardGap)
-                }
-                ForEach(Array(cards.enumerated()), id: \.element.id) { index, row in
-                    VStack(alignment: .leading, spacing: 0) {
-                        card(row, shape: .compact)
-                        RowNotices(notices: notices(row.account))
-                    }
-                    .padding(.top, V4.groupCardGap)
-                    .padding(
-                        .bottom, index == cards.count - 1 && closes ? V4.groupCardGap : 0)
-                }
+                lineRuns(
+                    visible.inDrawOrder { form($0) == .card },
+                    waiting: section.isWhollyParked, grouped: true,
+                    marginBottom: isCollapsible(section) ? 0 : V4.groupCardGap
+                )
+                .padding(.top, V4.groupCardGap)
             }
             if isCollapsible(section) {
                 V4Disclosure(
