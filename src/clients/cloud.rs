@@ -9,12 +9,12 @@
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use reqwest::Method;
 use serde_json::Value;
+use tokio::sync::OnceCell;
 
 use super::mac_login::{MacLogin, MacLoginError};
 
@@ -175,8 +175,9 @@ struct OnRefused {
     note: Box<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
     /// The API as another login of the same account.
     next: Option<Box<CloudClient>>,
-    /// Whether it was refused already, and noted.
-    happened: AtomicBool,
+    /// Set once it was refused and that is kept. Calls refused at the same time all wait for it: the
+    /// first to answer can have the others given up, and with them the note.
+    noted: OnceCell<()>,
 }
 
 /// One account's view of the API. No `Debug`: it holds the access token.
@@ -225,7 +226,7 @@ impl CloudClient {
                 mend,
                 note: Box::new(note),
                 next: next.map(Box::new),
-                happened: AtomicBool::new(false),
+                noted: OnceCell::new(),
             }),
             ..self
         }
@@ -303,7 +304,7 @@ impl CloudClient {
     ) -> Result<Value, CloudError> {
         let next = on_refused.next.as_deref();
         if let Some(next) = next
-            && on_refused.happened.load(Ordering::Relaxed)
+            && on_refused.noted.initialized()
         {
             return Box::pin(next.call(method, path, body)).await;
         }
@@ -311,9 +312,7 @@ impl CloudClient {
         if !first.as_ref().is_err_and(CloudError::is_login_refused) {
             return first;
         }
-        if !on_refused.happened.swap(true, Ordering::Relaxed) {
-            (on_refused.note)().await;
-        }
+        on_refused.noted.get_or_init(|| (on_refused.note)()).await;
         match next {
             Some(next) => Box::pin(next.call(method, path, body)).await,
             None => first.map_err(|error| error.of_login(&on_refused.mend)),
@@ -372,6 +371,8 @@ impl CloudClient {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
     use crate::test_support::{loopback, stub_upstream};
 
