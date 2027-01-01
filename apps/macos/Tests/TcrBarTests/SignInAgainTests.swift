@@ -69,15 +69,30 @@ final class SignInAgainTests: XCTestCase {
         }
     }
 
-    /// The click starts the account's own re-login wherever the words are drawn: on both lines, and
-    /// on the card in the list, kept open and floating.
-    func testAClickOnTheWordsStartsTheRelogin() throws {
+    /// The words are drawn over the 7-day meter and the signal, so both are hidden while they are
+    /// there, and keep their room.
+    func testTheWordsHideWhatTheyAreDrawnOver() throws {
+        let line = try source("PanelV4/AccountLineRow.swift")
+        let hidden = "\n                    .opacity(signInAgain == nil ? 1 : 0)\n"
+        let meter = "account.quotaBarTintSource(for: .sevenDay))"
+        XCTAssertEqual(line.components(separatedBy: meter + hidden).count - 1, 1)
+        let signal = ".frame(maxWidth: .infinity, alignment: .trailing)"
+        let after = hidden.replacingOccurrences(of: "                    ", with: "                ")
+        XCTAssertEqual(line.components(separatedBy: signal + after).count - 1, 1)
+    }
+
+    private func source(_ file: String) throws -> String {
         let sources = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/TcrBar")
+        return try String(contentsOf: sources.appendingPathComponent(file), encoding: .utf8)
+    }
+
+    /// The click starts the account's own re-login wherever the words are drawn: on both lines, and
+    /// on the card in the list, kept open and floating.
+    func testAClickOnTheWordsStartsTheRelogin() throws {
         func times(_ needle: String, _ file: String) throws -> Int {
-            try String(contentsOf: sources.appendingPathComponent(file), encoding: .utf8)
-                .components(separatedBy: needle).count - 1
+            try source(file).components(separatedBy: needle).count - 1
         }
         let link = "SignInAgainLink(text: signInAgain, account: account.name, action: onSignIn)"
         XCTAssertEqual(try times(link, "PanelV4/AccountLineRow.swift"), 2)

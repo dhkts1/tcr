@@ -260,7 +260,7 @@ fn merge_account(
                 }
                 // The terms are the credential's: a login that says none takes the old ones away,
                 // or the row would claim a scope or an end its new token does not have.
-                match &account.login_terms {
+                match account.settled_login_terms(crate::now_ms()) {
                     Some(terms) => {
                         entry.insert("loginTerms".to_string(), serde_json::to_value(terms)?);
                     }

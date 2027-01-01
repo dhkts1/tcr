@@ -51,6 +51,21 @@ struct Ran {
     scopes: String,
     exchanges: Vec<Value>,
     dir: tempfile::TempDir,
+    /// The accounts of the running proxy, if there was one.
+    proxy: Option<Arc<crate::manager::Manager>>,
+}
+
+/// What a login finds, and how it is asked for.
+#[derive(Default)]
+struct Setup {
+    accounts: Value,
+    no_cloud: bool,
+    /// What Anthropic answers to the token `at-held`.
+    held: StatusCode,
+    /// `--account`.
+    account: Option<&'static str>,
+    /// A proxy runs, and has given up its first account.
+    gave_up: bool,
 }
 
 impl Ran {
@@ -96,10 +111,34 @@ fn approve(url: &str) {
 /// `tcr login --non-interactive` on a config that holds `accounts`, where Anthropic answers
 /// `held` to the token `at-held`.
 async fn login_over(accounts: Value, cloud: bool, held: StatusCode) -> Ran {
+    login_with(Setup {
+        accounts,
+        no_cloud: !cloud,
+        held,
+        ..Setup::default()
+    })
+    .await
+}
+
+async fn login_with(setup: Setup) -> Ran {
+    let Setup {
+        accounts,
+        no_cloud,
+        held,
+        account,
+        gave_up,
+    } = setup;
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("tcr.json");
-    let seed = json!({ "proxy": { "port": DEAD_PORT }, "accounts": accounts });
-    std::fs::write(&config, seed.to_string()).unwrap();
+    let (listener, live) = loopback::listener().await;
+    let port = if gave_up { live } else { DEAD_PORT };
+    let seed = json!({ "proxy": { "port": port }, "accounts": accounts }).to_string();
+    std::fs::write(&config, &seed).unwrap();
+    let proxy = gave_up.then(|| {
+        let proxy = serve_live_proxy(listener, &seed, Some(config.clone()));
+        proxy.mark_error(0);
+        proxy
+    });
     let fake = Arc::new(Fake {
         exchanges: Mutex::default(),
         held,
@@ -115,7 +154,8 @@ async fn login_over(accounts: Value, cloud: bool, held: StatusCode) -> Ran {
         wait: Duration::from_secs(60),
     };
     let options = LoginOptions {
-        cloud,
+        cloud: !no_cloud,
+        account,
         ..LoginOptions::default()
     };
     let (mut lines, mut scopes) = (Vec::new(), String::new());
@@ -134,6 +174,7 @@ async fn login_over(accounts: Value, cloud: bool, held: StatusCode) -> Ran {
         scopes,
         exchanges,
         dir,
+        proxy,
     }
 }
 
@@ -176,16 +217,20 @@ async fn one_page_signs_an_account_in_for_messages_and_cloud_machines() {
 }
 
 /// Signing in again never shortens what an account has: messages keep the year-long login, and
-/// the new one is saved for cloud machines. So it is for a setup token, which may not read
-/// profiles and is good all the same.
+/// the new one is saved for cloud machines. So it is for a setup token, which has no refresh
+/// token, may not read profiles and is good all the same.
 #[tokio::test]
 async fn a_longer_login_stays_for_messages_and_the_new_one_is_for_machines() {
     for held in [StatusCode::OK, StatusCode::FORBIDDEN] {
-        let ran = login_over(held_for(200), true, held).await;
+        let mut accounts = held_for(200);
+        if held == StatusCode::FORBIDDEN {
+            accounts[0]["refreshToken"] = Value::Null;
+        }
+        let ran = login_over(accounts, true, held).await;
         assert_eq!(ran.result.as_ref().unwrap(), "alice@example.com");
         assert_eq!(ran.events(), ["browser", "waiting", "notice", "saved"]);
         let text = ran.lines[2]["text"].as_str().unwrap();
-        let day = |days: i64| utc_day(crate::now_ms() + days * DAY_MS);
+        let day = |days: i64| day_of(crate::now_ms() + days * DAY_MS);
         assert_eq!(
             text,
             format!(
@@ -197,7 +242,10 @@ async fn a_longer_login_stays_for_messages_and_the_new_one_is_for_machines() {
         );
         let account = ran.account();
         assert_eq!(account["accessToken"], "at-held");
-        assert!(account.get("loginTerms").is_none());
+        assert_eq!(
+            account["loginTerms"],
+            json!({ "endsAt": account["expiresAt"] })
+        );
         let saved = ran.file("tcr-cloud.json").unwrap();
         assert_eq!(saved["logins"][0]["name"], "alice@example.com");
         assert_eq!(saved["logins"][0]["accessToken"], "at-new");
@@ -206,10 +254,14 @@ async fn a_longer_login_stays_for_messages_and_the_new_one_is_for_machines() {
 }
 
 /// A login that ends sooner is replaced, and so is a longer one that Anthropic refuses: signing
-/// in again is how a dead account is mended.
+/// in again is how a dead account is mended. Only a setup token has a reason to be answered 403.
 #[tokio::test]
 async fn a_shorter_or_a_refused_login_is_replaced() {
-    for (days, held) in [(3, StatusCode::OK), (200, StatusCode::UNAUTHORIZED)] {
+    for (days, held) in [
+        (3, StatusCode::OK),
+        (200, StatusCode::UNAUTHORIZED),
+        (200, StatusCode::FORBIDDEN),
+    ] {
         let ran = login_over(held_for(days), true, held).await;
         assert_eq!(ran.events(), ["browser", "waiting", "saved"]);
         assert_eq!(ran.account()["accessToken"], "at-new");
@@ -230,4 +282,82 @@ async fn no_cloud_is_a_login_for_messages_for_a_year() {
     assert!(ran.file("tcr-cloud.json").is_none());
     let store = CloudStore::beside(&ran.dir.path().join("tcr.json"));
     assert!(store.read().unwrap().usable().is_empty());
+}
+
+/// A running proxy that gave the account up takes it back when its longer login is kept: nobody
+/// would tell it otherwise, and the row would ask for a sign-in for ever.
+#[tokio::test]
+async fn a_kept_login_brings_the_account_back_in_a_running_proxy() {
+    let ran = login_with(Setup {
+        accounts: held_for(200),
+        gave_up: true,
+        ..Setup::default()
+    })
+    .await;
+    assert_eq!(ran.result.as_ref().unwrap(), "alice@example.com");
+    assert_eq!(ran.events(), ["browser", "waiting", "notice", "saved"]);
+    let proxy = ran.proxy.as_ref().unwrap();
+    assert_eq!(
+        proxy.account_status(0),
+        Some(crate::manager::AccountStatus::Active)
+    );
+    let account = ran.account();
+    assert_eq!(account["accessToken"], "at-held");
+    assert_eq!(account["expiresAt"], account["loginTerms"]["endsAt"]);
+    let saved = ran.file("tcr-cloud.json").unwrap();
+    assert_eq!(saved["logins"][0]["accessToken"], "at-new");
+}
+
+/// A page approved as another account than `--account` names saves nothing, in neither file.
+#[tokio::test]
+async fn a_page_approved_as_another_account_saves_nothing() {
+    for days in [3, 200] {
+        let mut accounts = held_for(days);
+        accounts.as_array_mut().unwrap().push(json!({
+            "name": "bob@example.com", "accountUuid": "22222222-2222-2222-2222-222222222222",
+            "orgUuid": ORG, "accessToken": "at-bob", "refreshToken": "rt-bob",
+            "expiresAt": crate::now_ms() + DAY_MS / 2,
+        }));
+        let ran = login_with(Setup {
+            accounts: accounts.clone(),
+            account: Some("bob@example.com"),
+            ..Setup::default()
+        })
+        .await;
+        assert!(ran.result.is_err());
+        assert!(!ran.events().contains(&"saved"));
+        assert_eq!(ran.file("tcr.json").unwrap()["accounts"], accounts);
+        assert!(ran.file("tcr-cloud.json").is_none());
+    }
+}
+
+/// `--no-cloud` takes the place of a login that has cloud machines: that one goes on for them, and
+/// a line says so. One that Anthropic refuses is not worth keeping.
+#[tokio::test]
+async fn no_cloud_keeps_the_login_it_replaces_for_cloud_machines() {
+    let mut accounts = held_for(20);
+    accounts[0]["loginTerms"] = json!({
+        "scopes": "user:inference user:sessions:claude_code",
+        "endsAt": accounts[0]["expiresAt"],
+    });
+    let ends = accounts[0]["expiresAt"].as_i64().unwrap();
+    let ran = login_over(accounts.clone(), false, StatusCode::OK).await;
+    assert_eq!(ran.events(), ["browser", "waiting", "notice", "saved"]);
+    assert_eq!(
+        ran.lines[2]["text"].as_str().unwrap(),
+        format!(
+            "'alice@example.com' keeps its login for cloud machines, until {}. The new one is for \
+             messages.",
+            day_of(ends)
+        )
+    );
+    assert_eq!(ran.account()["accessToken"], "at-new");
+    let saved = ran.file("tcr-cloud.json").unwrap();
+    assert_eq!(saved["logins"][0]["accessToken"], "at-held");
+    assert_eq!(saved["logins"][0]["expiresAt"], ends);
+    assert_eq!(saved["logins"][0]["longLived"], true);
+
+    let ran = login_over(accounts, false, StatusCode::UNAUTHORIZED).await;
+    assert_eq!(ran.events(), ["browser", "waiting", "saved"]);
+    assert!(ran.file("tcr-cloud.json").is_none());
 }

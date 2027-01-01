@@ -6,7 +6,7 @@
 //!
 //! The work is split by what it acts on: [`machines`] lists, sends to, stops and closes machines,
 //! [`log`] reads one, [`start`] starts one on the account with the most room, and [`launchers`]
-//! holds the launchers a start fires.
+//! holds the launchers a start fires, made in one of the [`environments`].
 //!
 //! Every verb returns a [`Reply`] and prints nothing, except `log`, which hands over its text as
 //! it arrives because `--follow` runs for as long as the machine does.
@@ -18,7 +18,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
-use futures::future::join_all;
+use futures::FutureExt as _;
+use futures::future::{join, join_all};
 use serde_json::Value;
 use tcr_status_wire::CloudUse;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -36,8 +37,9 @@ use crate::stores::cloud::{
     Action, ActionLine, CloudFile, CloudLogin, CloudStore, LockedCloud, NoLogin, Outcome, SeenTask,
     StartedMachine, places_key,
 };
-use crate::verbs::login::utc_day;
+use crate::verbs::login::day_of;
 
+mod environments;
 mod launchers;
 mod log;
 mod look;
@@ -48,8 +50,9 @@ mod start;
 mod tests;
 mod wait;
 
+pub use environments::{BaseUrl, NewEnvironment, SecretHeader};
 pub use launchers::{NewLauncher, Repo};
-pub use machines::MachineId;
+pub use machines::{MachineId, Only};
 
 /// The longest between a start and the time its machine was created, clocks apart included.
 const START_TAKES_MS: i64 = 2 * 60 * 1000;
@@ -223,6 +226,11 @@ impl Account {
         }
     }
 
+    /// What is kept for this person in this organization.
+    fn member_key(&self) -> String {
+        format!("{} {}", self.account_uuid, self.places_key)
+    }
+
     /// Whether `started` was made with this login. A name can pass to another organization.
     fn has_started(&self, started: &StartedMachine) -> bool {
         self.name == started.login
@@ -264,11 +272,16 @@ pub struct Cloud {
 )]
 struct DeadLogin(String);
 
-/// A login of the pool that has run out. Nothing renews one that ended; the proxy, while it runs,
-/// renews the others.
+/// A login that has run out and that is not renewed here.
 #[derive(Debug, thiserror::Error)]
-#[error("the login of '{0}' has run out: run `tcr login --account {0}`")]
-struct EndedLogin(String);
+enum EndedLogin {
+    /// One of the pool. Nothing renews one that ended; the proxy, while it runs, renews the others.
+    #[error("the login of '{0}' has run out: run `tcr login --account {0}`")]
+    Pool(String),
+    /// One for 30 days that is saved for cloud machines. Its refresh token is dead by then.
+    #[error("the cloud login '{0}' has run out: run `tcr cloud login --all`")]
+    Saved(String),
+}
 
 impl Cloud {
     /// The live API, and the logins beside `config_file`.
@@ -295,9 +308,11 @@ impl Cloud {
         })
     }
 
-    /// Every login, its machines, its starts in the past hour, and its limit if it is at one.
+    /// Every login, its machines, its starts in the past hour, its limit if it is at one, and how it
+    /// is set up.
     pub async fn accounts(&self) -> anyhow::Result<Reply> {
-        let fleet = self.fleet(None, Reach::Recent).await?;
+        let (fleet, mut setups) = join(self.fleet(None, Reach::Recent), self.setups()).await;
+        let fleet = fleet?;
         let file = self.store.read()?;
         let now = crate::now_ms();
         let accounts = self.accounts_in(&file);
@@ -309,6 +324,8 @@ impl Cloud {
             "OPEN",
             "STARTS (1H)",
             "AT ITS LIMIT UNTIL",
+            "GITHUB",
+            "NEW LAUNCHERS IN",
             "LOGIN",
         ])];
         for login in &accounts {
@@ -331,6 +348,8 @@ impl Cloud {
                 (true, _) => format!("{known}+"),
                 (false, _) => known.to_string(),
             };
+            let setup = setups.remove(&login.name);
+            let [github, environment] = setup.unwrap_or_default().cells();
             rows.push(vec![
                 login.name.clone(),
                 shown(count.working),
@@ -339,6 +358,8 @@ impl Cloud {
                 starts,
                 file.benched(&login.account_uuid, now)
                     .map_or_else(|| "-".to_string(), |until| clock(until, now)),
+                github,
+                environment,
                 login_words(login, &file, now),
             ]);
         }
@@ -377,7 +398,12 @@ impl Cloud {
             .store
             .update(|file| {
                 for (id, task) in tasks {
-                    file.tasks.insert(id, SeenTask { task, at_ms: now });
+                    let seen = SeenTask {
+                        task,
+                        at_ms: now,
+                        without_prompt: true,
+                    };
+                    file.tasks.insert(id, seen);
                 }
                 for (login, until) in full {
                     let Ok(key) = self.account_in(file, &login).map(|one| one.places_key) else {
@@ -460,21 +486,6 @@ impl Cloud {
             .await
             .map_err(|_| anyhow!("no answer within {limit:?}"))?
             .map_err(anyhow::Error::from)
-    }
-
-    /// The environments a machine can start in.
-    pub async fn environments(&self, account: Option<&str>, json: bool) -> anyhow::Result<Reply> {
-        let client = self.client_for(&self.one_login(account).await?).await?;
-        let body = client.get("/v1/environment_providers").await?;
-        if json {
-            return Reply::json(&body);
-        }
-        let mut rows = vec![row(["ID", "NAME", "KIND", "STATE"])];
-        for environment in list(&body, "environments") {
-            rows.push(row(["environment_id", "name", "kind", "state"]
-                .map(|key| environment[key].as_str().unwrap_or("-"))));
-        }
-        Ok(Reply::of(table(&rows)))
     }
 
     /// The login `account` names, or the only one there is.
@@ -698,15 +709,51 @@ impl Cloud {
     /// The API as `login`, unless its token in `file` is about to expire and tcr can renew it here.
     fn fresh_client(&self, file: &CloudFile, login: &str) -> anyhow::Result<Option<CloudClient>> {
         let login = file.login(login)?;
-        if let Some(row) = &login.pool_row
-            && is_expired(Some(login.expires_at), crate::now_ms())
-        {
-            return Err(EndedLogin(row.clone()).into());
-        }
+        let now = crate::now_ms();
         // Renewing a login of the pool is the proxy's work, and its refresh token is spent once.
-        let is_pools = login.pool_row.is_some();
-        let fresh = is_pools || !is_expiring_soon(Some(login.expires_at), crate::now_ms());
-        Ok(fresh.then(|| CloudClient::new(&self.http, &self.api_base, &login.access_token)))
+        let renewable = login.pool_row.is_none();
+        if renewable {
+            // One that was refused may have a refresh token that still works.
+            let fresh = !login.refused && !is_expiring_soon(Some(login.expires_at), now);
+            return Ok(fresh.then(|| self.client_of(login, None)));
+        }
+        if is_expired(Some(login.expires_at), now) {
+            return Err(match &login.pool_row {
+                Some(row) => EndedLogin::Pool(row.clone()),
+                None => EndedLogin::Saved(login.name.clone()),
+            }
+            .into());
+        }
+        let saved = file.logins.iter().find(|saved| {
+            login.pool_row.is_some()
+                && saved.name == login.name
+                && !saved.refused
+                && !is_expiring_soon(Some(saved.expires_at), now)
+        });
+        let next = saved.map(|saved| self.client_of(saved, None));
+        Ok(Some(self.client_of(login, next.filter(|_| false))))
+    }
+
+    /// The API as `login`, as it stands. When Anthropic refuses it that is kept, for
+    /// `tcr cloud login --all` to find, and `next` goes on, the API as another login of the account.
+    fn client_of(&self, login: &CloudLogin, next: Option<CloudClient>) -> CloudClient {
+        let mend = match &login.pool_row {
+            Some(row) => format!("{row} was refused"),
+            None => format!("{} was refused", login.name),
+        };
+        let (store, refused) = (self.store.clone(), login.clone());
+        let note = move || {
+            let (store, refused) = (store.clone(), refused.clone());
+            let noted = async move {
+                let noted = store.update(|_| refused.name.clone()).await;
+                if let Err(why) = noted {
+                    eprintln!("[tcr] warning: the refused cloud login was not recorded: {why:#}");
+                }
+            };
+            noted.boxed()
+        };
+        CloudClient::new(&self.http, &self.api_base, &login.access_token)
+            .when_refused(mend, note, next)
     }
 
     /// The API as `login`, with a token that is good for at least five more minutes.
@@ -719,7 +766,18 @@ impl Cloud {
         if self.is_mac(login) {
             return Ok(self.mac_client().await?);
         }
-        if let Some(client) = self.fresh_client(&self.store.read()?, login)? {
+        let file = self.store.read()?;
+        // Nothing renews a login for 30 days, so the one of this Mac is asked before it fails.
+        let is_dead = |one: &&CloudLogin| {
+            let ended = is_expired(Some(one.expires_at), crate::now_ms());
+            one.pool_row.is_none() && one.long_lived && (one.refused || ended)
+        };
+        if let Some(dead) = file.login(login).ok().filter(is_dead)
+            && let Some(client) = self.stand_in(dead).await
+        {
+            return Ok(client);
+        }
+        if let Some(client) = self.fresh_client(&file, login)? {
             return Ok(client);
         }
         let mut locked = self.store.lock().await?;
@@ -743,13 +801,13 @@ impl Cloud {
                 why.replace(&spent, "[token]")
             ),
         };
-        let client = CloudClient::new(&self.http, &self.api_base, &tokens.access_token);
+        let mut renewed = locked.file.login(login)?.clone();
+        renewed.access_token.clone_from(&tokens.access_token);
+        let client = self.client_of(&renewed, None);
         if let Some(row) = locked.file.logins.iter_mut().find(|row| row.name == login) {
             row.access_token = tokens.access_token;
             row.refresh_token = tokens.refresh_token.unwrap_or(spent);
             row.expires_at = tokens.expires_at_ms;
-            // A renewed token is one of 8 hours, whatever the sign-in was.
-            row.long_lived = false;
             row.refused = false;
         }
         locked.save()?;
@@ -778,7 +836,7 @@ fn login_words(login: &Account, file: &CloudFile, now_ms: i64) -> String {
         .filter(|_| login.source != Source::ThisMac)
         .and_then(|login| login.ends_soon(now_ms));
     match ends {
-        Some(ends) => format!("{words}, sign in again by {}", utc_day(ends)),
+        Some(ends) => format!("{words}, sign in again by {}", day_of(ends)),
         None => words.to_string(),
     }
 }

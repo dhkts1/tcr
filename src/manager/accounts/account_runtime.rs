@@ -336,13 +336,12 @@ impl ResetTarget<'_> {
 impl AccountRuntime {
     /// When this Claude account's login ends for good ([`config::login_ends_at`]). `None` on a
     /// Codex row, whose tokens outlive a day and are renewed all the same.
-    pub(in crate::manager) fn login_ends_at(&self, now_ms: i64) -> Option<i64> {
+    pub(in crate::manager) fn login_ends_at(&self) -> Option<i64> {
         match self.provider {
             crate::base::provider::Provider::Anthropic => config::login_ends_at(
                 self.login_terms.as_ref(),
                 self.refresh_token.is_some(),
                 self.expires_at_ms,
-                now_ms,
             ),
             crate::base::provider::Provider::Codex => None,
         }
@@ -352,7 +351,7 @@ impl AccountRuntime {
     /// token is dead before it is, so at the end there is nothing left to renew.
     pub(in crate::manager) fn holds_unrenewable_login(&self) -> bool {
         let ends_at = self.login_terms.as_ref().and_then(|terms| terms.ends_at);
-        ends_at.is_some() && self.expires_at_ms >= ends_at
+        ends_at.is_some() && self.expires_at_ms == ends_at
     }
 
     pub(in crate::manager) fn from_config(account: &config::Account, http1_only: bool) -> Self {
@@ -378,7 +377,7 @@ impl AccountRuntime {
             refresh_token: account.refresh_token.clone(),
             // Defensive normalize: a stored value in seconds becomes ms.
             expires_at_ms: account.expires_at.map(oauth::normalize_expires_at),
-            login_terms: account.login_terms.clone(),
+            login_terms: account.settled_login_terms(crate::now_ms()),
             status: AccountStatus::Active,
             quota: Quota::default(),
             // Nothing restores the last known windows across a restart, so at boot

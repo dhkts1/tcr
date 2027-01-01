@@ -486,12 +486,12 @@ pub(super) fn eligible_token(snapshot: &StatsSnapshot) -> String {
 }
 
 /// The stderr line `tcr status` prints for each Claude row whose login ends within a week, in row
-/// order: by which day (UTC) to sign it in again, and the command.
+/// order: by which day, where this Mac is, to sign it in again, and the command.
 pub(super) fn sign_in_again_lines(snapshot: &StatsSnapshot, now: OffsetDateTime) -> Vec<String> {
     let now_ms = now.unix_timestamp() * 1000;
     let rows = snapshot.accounts.iter().filter_map(|a| {
         let by = tcr_status_wire::sign_in_again_by(a.codex.login_ends_at, now_ms)?;
-        let day = OffsetDateTime::from_unix_timestamp(by / 1000).ok()?.date();
+        let day = crate::records::usage::local_day(by);
         let name = &a.name;
         Some(format!(
             "[tcr] {name}: sign in again by {day} — tcr login --account {name}"

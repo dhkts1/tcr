@@ -142,8 +142,8 @@ async fn add_account_request_carries_the_codex_home() {
 }
 
 /// A live add that says what its sign-in was granted lands that on the running row and in the
-/// file, as the file route does, and a later add that says nothing takes it away again: the
-/// terms are the credential's.
+/// file, as the file route does. A later add that says nothing takes them away again, for they are
+/// the credential's, and leaves the end, which its token shows.
 #[tokio::test]
 async fn add_account_request_carries_the_login_terms() {
     let (manager, path) = control_manager("login-terms", None);
@@ -175,7 +175,10 @@ async fn add_account_request_carries_the_login_terms() {
     let on_disk = add(format!("{{{credential},{terms}}}")).await;
     assert_eq!(on_disk["loginTerms"]["endsAt"], ends_at);
     let on_disk = add(format!("{{{credential}}}")).await;
-    assert!(on_disk.get("loginTerms").is_none(), "{on_disk}");
+    assert_eq!(
+        on_disk["loginTerms"],
+        serde_json::json!({ "endsAt": ends_at })
+    );
     std::fs::remove_file(&path).ok();
 }
 

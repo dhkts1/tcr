@@ -53,6 +53,10 @@ async fn a_login_of_the_pool_is_used_and_stays_where_it_is() {
         rows[0].starts_with("alice") && rows[0].ends_with("  tcr login"),
         "{rows:?}"
     );
+    assert!(
+        rows[0].contains("  linked  Default  "),
+        "its set-up: {rows:?}"
+    );
     let started = bench.cloud().start("x", &[], None, None, None, false).await;
     assert!(started.unwrap().out.contains("Account: alice"));
     assert!(!bench.calls_of("at-alice").is_empty());
@@ -245,7 +249,7 @@ async fn accounts_says_by_when_to_sign_in_again_in_the_last_week() {
     write_pool(&bench, &json!([pooled("dave", "d", "org-d", 3)]));
     let out = bench.cloud().accounts().await.unwrap().out;
     let rows: Vec<&str> = out.lines().skip(1).collect();
-    let day = utc_day(ends);
+    let day = day_of(ends);
     assert!(
         rows[0].ends_with(&format!("  tcr cloud login, sign in again by {day}")),
         "{out}"
@@ -258,20 +262,172 @@ async fn accounts_says_by_when_to_sign_in_again_in_the_last_week() {
     );
 }
 
-/// A login that could be renewed after all is one of 8 hours from then on.
+/// A login that could be renewed after all is refused no longer.
 #[tokio::test]
-async fn a_renewed_login_is_refused_no_longer_and_has_no_known_end() {
+async fn a_renewed_login_is_refused_no_longer() {
     let bench = Bench::new(&[("alice", "a")]).await;
     let store = bench.cloud().store;
     store
         .update(|file| {
             file.logins[0].expires_at = 1;
             file.logins[0].refused = true;
-            file.logins[0].long_lived = true;
         })
         .await
         .unwrap();
     assert!(bench.cloud().client_for("alice").await.is_ok());
     let login = store.read().unwrap().logins.remove(0);
-    assert!(!login.refused && !login.long_lived);
+    assert!(!login.refused);
+}
+
+/// A login for 30 days that has ended is not renewed: its refresh token is dead. The verbs and
+/// `tcr status` say at once what to run.
+#[tokio::test]
+async fn an_ended_login_for_thirty_days_is_not_renewed() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    let store = bench.cloud().store;
+    store
+        .update(|file| {
+            file.logins[0].expires_at = crate::now_ms() - 1;
+            file.logins[0].long_lived = true;
+        })
+        .await
+        .unwrap();
+    let words = "the cloud login 'alice' has run out: run `tcr cloud login --all`";
+    let why = bench.cloud().client_for("alice").await.err().unwrap();
+    assert_eq!((why.to_string().as_str(), exit_code(&why)), (words, LOGIN));
+    let limit = Duration::from_secs(5);
+    let used = use_of(&store, || Ok(bench.cloud()), limit).await.unwrap();
+    assert_eq!(used.error.unwrap(), format!("alice: {words}"));
+    assert!(bench.world().calls.is_empty(), "nothing is asked");
+
+    // A few minutes before the end it is used as it is.
+    store
+        .update(|file| file.logins[0].expires_at = crate::now_ms() + 60_000)
+        .await
+        .unwrap();
+    assert!(bench.cloud().client_for("alice").await.is_ok());
+    assert_eq!(bench.world().called(" POST /token"), 0);
+}
+
+/// Anthropic can refuse a login long before its end. The error names the command, and `--all`
+/// asks for that account again and for no other.
+#[tokio::test]
+async fn a_saved_login_refused_before_its_end_names_its_command_and_all_finds_it() {
+    let bench = Bench::new(&[("alice", "a"), ("bob", "b")]).await;
+    bench.world().refused.insert("at-alice".to_string());
+    let reply = bench.cloud().accounts().await.unwrap();
+    assert_eq!(reply.code, LOGIN);
+    let notes = reply.notes.join("\n");
+    assert!(
+        notes.contains("sign in to 'alice' again with `tcr cloud login --all`"),
+        "{notes}"
+    );
+    let config = write_pool(
+        &bench,
+        &json!([
+            messages_only("alice@example.com", "a", "org-of-alice"),
+            messages_only("bob@example.com", "b", "org-of-bob"),
+        ]),
+    );
+    let ends = vec![Ok("alice@example.com".to_string())];
+    let (_, _, asked) = all(&bench, &config, ends).await;
+    assert_eq!(asked, ["alice@example.com"]);
+}
+
+/// The same for a login of the pool, with the command of the pool. A login saved for the same
+/// account goes on in its place, at once and from then on.
+#[tokio::test]
+async fn a_refused_login_of_the_pool_gives_way_to_a_saved_one() {
+    let bench = Bench::new(&[]).await;
+    let config = write_pool(&bench, &json!([pooled("alice", "a", "org-a", 20)]));
+    bench.world().refused.insert("at-alice".to_string());
+    let reply = bench.cloud().accounts().await.unwrap();
+    assert_eq!(reply.code, LOGIN);
+    let notes = reply.notes.join("\n");
+    assert!(
+        notes.contains("sign in again with `tcr login --account alice`"),
+        "{notes}"
+    );
+    let ends = vec![Err(LeftOut.into())];
+    let (_, _, asked) = all(&bench, &config, ends).await;
+    assert_eq!(asked, ["alice"]);
+
+    let save = |file: &mut CloudFile| {
+        let mut saved = file_login("alice", "a", "org-a");
+        saved.access_token = "at-fresh".to_string();
+        file.save_login(saved);
+    };
+    bench.cloud().store.update(save).await.unwrap();
+    bench.world().calls.clear();
+    let reply = bench.cloud().accounts().await.unwrap();
+    assert_eq!(reply.code, 0, "{:?}", reply.notes);
+    assert!(
+        bench.calls_of("at-alice").is_empty(),
+        "it is known to be refused"
+    );
+
+    // One that is refused only now: the call is made again with the saved login.
+    write_pool(&bench, &json!([pooled("alice", "a", "org-a", 25)]));
+    let reply = bench.cloud().accounts().await.unwrap();
+    assert_eq!(reply.code, 0, "{:?}", reply.notes);
+    assert!(!bench.calls_of("at-alice").is_empty());
+
+    // A new login of the pool is used again.
+    bench.world().refused.clear();
+    write_pool(&bench, &json!([pooled("alice", "a", "org-a", 30)]));
+    let file = bench.cloud().store.read().unwrap();
+    assert_eq!(file.usable()[0].access_token, "at-alice");
+}
+
+/// A login saved here, good for an hour.
+fn file_login(name: &str, account: &str, org: &str) -> CloudLogin {
+    CloudLogin {
+        name: name.to_string(),
+        account_uuid: account.to_string(),
+        org_uuid: Some(org.to_string()),
+        org_name: None,
+        access_token: format!("at-{name}"),
+        refresh_token: format!("rt-{name}"),
+        expires_at: crate::now_ms() + 3_600_000,
+        long_lived: false,
+        refused: false,
+        pool_row: None,
+    }
+}
+
+/// Anthropic answers 401 to an account without GitHub too. Its login is fine.
+#[tokio::test]
+async fn a_missing_github_connection_is_no_refused_login() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.world().no_github.insert(
+        "at-alice".to_string(),
+        (401, "Connect your GitHub account first"),
+    );
+    let repos = [repo("owner/repo")];
+    let start = bench
+        .cloud()
+        .start("x", &repos, None, None, None, false)
+        .await;
+    assert_eq!(exit_code(&start.unwrap_err()), GITHUB);
+    assert!(!bench.cloud().store.read().unwrap().logins[0].refused);
+}
+
+/// The terms say when a sign-in ends, but not the token the proxy renewed since, and not one that
+/// an older tcr put in their place.
+#[tokio::test]
+async fn the_terms_hold_only_for_the_token_they_came_with() {
+    let bench = Bench::new(&[]).await;
+    let now = crate::now_ms();
+    let mut renewed = pooled("alice", "a", "org-a", 3);
+    renewed["expiresAt"] = json!(now + 6 * 60 * 60 * 1000);
+    let mut replaced = pooled("bob", "b", "org-b", 3);
+    replaced["expiresAt"] = json!(now + 200 * DAY_MS);
+    write_pool(&bench, &json!([renewed, replaced]));
+    let out = bench.cloud().accounts().await.unwrap().out;
+    let rows: Vec<&str> = out.lines().skip(1).collect();
+    assert_eq!(rows.len(), 1, "{out}");
+    assert!(
+        rows[0].starts_with("alice") && rows[0].ends_with("  tcr login"),
+        "{out}"
+    );
 }

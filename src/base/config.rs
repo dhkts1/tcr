@@ -443,7 +443,8 @@ const LONG_LIVED_MS: i64 = 24 * 60 * 60 * 1000;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LoginTerms {
-    /// The scopes, separated by spaces, as they were asked for.
+    /// The scopes, separated by spaces, as they were asked for. Empty when they are not known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub scopes: String,
     /// Epoch milliseconds at which the login ends for good: its refresh token is dead by then.
     /// `None` for one that is renewed every few hours, whose end nobody says.
@@ -467,21 +468,62 @@ impl LoginTerms {
 }
 
 /// When the login of a Claude row ends for good, epoch milliseconds. Its terms say, and without
-/// any the token does, as far as it can: one with no refresh token ends with itself, and one good
-/// for more than a day is no token that is renewed.
+/// any ([`Account::settled_login_terms`]) a token that no refresh token can renew ends it.
 pub fn login_ends_at(
     terms: Option<&LoginTerms>,
     has_refresh_token: bool,
     expires_at: Option<i64>,
-    now_ms: i64,
 ) -> Option<i64> {
     match terms {
         Some(terms) => terms.ends_at,
-        None => expires_at.filter(|at| !has_refresh_token || at - now_ms > LONG_LIVED_MS),
+        None => expires_at.filter(|_| !has_refresh_token),
+    }
+}
+
+/// Normalize an `expires_at` to milliseconds. OAuth backends may report seconds;
+/// Claude Code credentials use milliseconds. Values below ~`1e12` are seconds
+/// (that boundary is year 2001 in ms, far in the future in seconds).
+pub const fn normalize_expires_at(value: i64) -> i64 {
+    if value < 1_000_000_000_000 {
+        value * 1000
+    } else {
+        value
     }
 }
 
 impl Account {
+    /// The terms that are true of the credential this row holds.
+    ///
+    /// Those of a token that outlives them are another login's: an older tcr replaces a credential
+    /// and leaves the key. A row with none gets its end from its token, while that can be told: one
+    /// good for more than a day is no token that is renewed. On its last day it looks like one, so
+    /// the end is kept from the first load that sees it.
+    pub fn settled_login_terms(&self, now_ms: i64) -> Option<LoginTerms> {
+        if !self.provider.is_anthropic() {
+            return None;
+        }
+        let Some(expires_at) = self.expires_at.map(normalize_expires_at) else {
+            return self.login_terms.clone();
+        };
+        let found = LoginTerms::granted("", expires_at, now_ms);
+        let known = self
+            .login_terms
+            .clone()
+            .filter(|terms| match terms.ends_at {
+                Some(ends_at) => ends_at > 0,
+                None => found.ends_at.is_none(),
+            });
+        known.or_else(|| (found.ends_at == Some(0)).then_some(found))
+    }
+
+    /// Put [`Self::settled_login_terms`] in place, and say whether that changed the row.
+    pub fn settle_login_terms(&mut self, now_ms: i64) -> bool {
+        let settled = self.settled_login_terms(now_ms);
+        let changed = settled != self.login_terms;
+        self.login_terms = settled;
+        changed
+    }
+
     /// An OAuth account holding only what it cannot exist without: a name, the
     /// upstream it belongs to and an access token. Every other field is unset,
     /// so a caller names the ones it knows with struct update syntax
@@ -1215,6 +1257,11 @@ pub struct Config {
     /// migrated install self-heals instead of re-warning on every start.
     #[serde(skip)]
     pub migrated_legacy_throttle: bool,
+    /// Set when [`load`] filled in or dropped the [`Account::login_terms`] of a row. The boot path
+    /// writes the file back then, as for [`Self::migrated_legacy_throttle`]: on its last day a
+    /// login no longer shows that it is one that ends.
+    #[serde(skip)]
+    pub settled_login_terms: bool,
     /// The renames [`load`] applied on this load because two `accounts[]`
     /// entries carried the same `name`. Empty on every load of an already-unique
     /// config, which after the first migration is every load.

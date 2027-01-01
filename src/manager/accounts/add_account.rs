@@ -205,6 +205,7 @@ impl Manager {
     /// loop inside the function body for why at most one retry is ever
     /// needed and why it cannot reopen the TOCTOU above.
     pub fn add_or_update_account(&self, mut account: config::Account) -> AddAccountOutcome {
+        account.settle_login_terms(crate::now_ms());
         // The submission's provider rides on the probe, so a Codex submission never
         // resolves to an Anthropic row that shares its name, live or on disk
         // (`identity::same_identity`): it is added beside it, never stamped onto it.

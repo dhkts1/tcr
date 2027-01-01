@@ -166,6 +166,9 @@ pub(crate) async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
     // `migration_persist_target` for what gates the write.
     if let Some(path) = migration_persist_target(&config, &persist_path) {
         match config::save(path, &config) {
+            Ok(()) if !config.migrated_legacy_throttle => {
+                tracing::info!(target: "tcr", "wrote down when the logins in the config end");
+            }
             Ok(()) => {
                 let msg = format!(
                     "migrated the legacy `throttle` config key to `accountThrottle`/\
@@ -178,9 +181,8 @@ pub(crate) async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
             Err(err) => {
                 tracing::warn!(target: "tcr",
                     error = %err,
-                    "auto-migrated the legacy `throttle` key in memory, but failed to \
-                     persist the migration to disk; it will re-run at every future boot \
-                     until this is fixed"
+                    "mended the config in memory, but failed to persist that to disk; it will \
+                     re-run at every future boot until this is fixed"
                 );
                 eprintln!(
                     "[tcr] warning: could not persist the auto-migrated config to {}: {err}",
@@ -546,7 +548,7 @@ fn migration_persist_target<'a>(
     config: &Config,
     persist_path: &'a Option<PathBuf>,
 ) -> Option<&'a Path> {
-    if config.should_save_throttle_migration() {
+    if config.should_save_migration() {
         persist_path.as_deref()
     } else {
         None

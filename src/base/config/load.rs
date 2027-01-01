@@ -446,6 +446,10 @@ impl Config {
         let mut config: Self = serde_json::from_value(doc)?;
         config.quarantined_accounts = quarantined;
         config.migrated_legacy_throttle = migrated_legacy_throttle;
+        let now = crate::now_ms();
+        for account in &mut config.accounts {
+            config.settled_login_terms |= account.settle_login_terms(now);
+        }
         config.migrate_duplicate_names(path, file_index);
         Ok(config)
     }

@@ -61,25 +61,68 @@ pub(super) async fn held_longer<'a>(
     profile: &Profile,
     tokens: &Tokens,
 ) -> Option<&'a Account> {
-    let probe = crate::base::identity::probe(
+    let row = row_of(config, profile)?;
+    let ends_at = row.expires_at.map(normalize_expires_at);
+    if ends_at <= Some(tokens.expires_at_ms) {
+        return None;
+    }
+    (!is_refused(server, row).await).then_some(row)
+}
+
+/// The row of `config` that is this account.
+fn row_of<'a>(config: &'a Config, profile: &Profile) -> Option<&'a Account> {
+    config.identity_row(&crate::base::identity::probe(
         crate::base::provider::Provider::Anthropic,
         profile.email().unwrap_or_default(),
         profile.account_uuid.clone(),
         profile.org_uuid.clone(),
         profile.org_name.clone(),
-    );
-    let row = config.identity_row(&probe)?;
-    let ends_at = row.expires_at.map(normalize_expires_at);
-    if ends_at <= Some(tokens.expires_at_ms) {
-        return None;
-    }
-    let client = crate::clients::oauth::account_read_client()?;
+    ))
+}
+
+/// Whether Anthropic refuses the login `row` holds.
+async fn is_refused(server: SignInServer<'_>, row: &Account) -> bool {
+    let Some(client) = crate::clients::oauth::account_read_client() else {
+        return false;
+    };
     let asked = try_fetch_profile_at(&client, server.profile_url, &row.access_token).await;
     match asked {
-        Err(ProfileFetchError::Status(401)) => None,
-        // A setup token may not read profiles (403), and no answer says nothing about it.
-        Ok(_) | Err(ProfileFetchError::Status(_) | ProfileFetchError::Transport) => Some(row),
+        Err(ProfileFetchError::Status(401)) => true,
+        // A setup token, which has no refresh token, may not read profiles. Any other login may.
+        Err(ProfileFetchError::Status(403)) => row.access_token.is_empty(),
+        // No answer says nothing about it.
+        Ok(_) | Err(ProfileFetchError::Status(_) | ProfileFetchError::Transport) => false,
     }
+}
+
+/// Before a login for messages alone takes the place of the one this account has: save that one in
+/// `tcr-cloud.json` if it has cloud machines. The sentence that says so.
+pub(super) async fn keep_for_machines(
+    server: SignInServer<'_>,
+    config_path: &Path,
+    config: &Config,
+    profile: &Profile,
+) -> anyhow::Result<Option<String>> {
+    let Some(row) = row_of(config, profile) else {
+        return Ok(None);
+    };
+    let Some(mut login) = CloudLogin::of_row(row.clone()) else {
+        return Ok(None);
+    };
+    let has_ended = login.expires_at <= crate::now_ms();
+    if !has_ended || login.long_lived || is_refused(server, row).await {
+        return Ok(None);
+    }
+    login.pool_row = None;
+    let until = login.long_lived.then_some(login.expires_at);
+    CloudStore::beside(config_path)
+        .update(|file| file.save_login(login))
+        .await?;
+    let until = until.map_or_default(|at| format!(", until {}", day_of(at)));
+    Ok(Some(format!(
+        "'{}' keeps its login for cloud machines{until}. The new one is for messages.",
+        row.name
+    )))
 }
 
 /// Save a sign-in for cloud machines alone, beside the longer login `row` holds. The sentence that
@@ -101,13 +144,12 @@ pub(super) async fn keep_for_messages(
         "'{}' keeps its login for messages, which lasts until {}. The new one is for its cloud \
          machines, until {}.",
         row.name,
-        utc_day(kept),
-        utc_day(end)
+        day_of(kept),
+        day_of(end)
     ))
 }
 
-/// The day of `at_ms` in UTC, as `2027-01-31`.
-pub(crate) fn utc_day(at_ms: i64) -> String {
-    time::OffsetDateTime::from_unix_timestamp(at_ms / 1000)
-        .map_or_else(|_| "an unknown day".to_string(), |at| at.date().to_string())
+/// The day of `at_ms` where this Mac is, as `2027-01-31`. TcrBar names the same one.
+pub(crate) fn day_of(at_ms: i64) -> String {
+    crate::records::usage::local_day(at_ms).to_string()
 }

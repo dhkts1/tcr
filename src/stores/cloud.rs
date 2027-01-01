@@ -23,7 +23,7 @@ use anyhow::{Context as _, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::base::config::Account;
+use crate::base::config::{Account, LoginTerms};
 use crate::base::identity::{mint_name, org_key_of};
 use crate::clients::oauth::normalize_expires_at;
 use crate::stores::cache_file::{CacheRead, Layout, read_cache, write_cache};
@@ -64,7 +64,7 @@ pub struct CloudLogin {
     /// then. One of an older tcr is renewed every 8 hours instead, and does not say how long.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub long_lived: bool,
-    /// Whether Anthropic refused its last renewal. It is asked again all the same.
+    /// Whether Anthropic refused it, or its last renewal. It is asked again all the same.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refused: bool,
     /// The name of its account in `tcr.json`, for a login that is kept there.
@@ -73,6 +73,27 @@ pub struct CloudLogin {
 }
 
 impl CloudLogin {
+    /// The login of a row of `tcr.json`, if it may have cloud machines. It goes by the row's name.
+    pub fn of_row(row: Account) -> Option<Self> {
+        let terms = row
+            .settled_login_terms(crate::now_ms())
+            .filter(LoginTerms::covers_cloud)?;
+        let expires_at = row.expires_at.map_or_default(normalize_expires_at);
+        Some(Self {
+            name: row.name.clone(),
+            account_uuid: row.account_uuid?,
+            org_uuid: row.org_uuid,
+            org_name: row.org_name,
+            access_token: row.access_token,
+            refresh_token: row.refresh_token.unwrap_or_default(),
+            expires_at,
+            // A token that was renewed before the end is one of 8 hours.
+            long_lived: terms.ends_at.is_some_and(|ends_at| ends_at > 0),
+            refused: false,
+            pool_row: Some(row.name),
+        })
+    }
+
     /// Whether it is a login of this account in this organization.
     pub fn is_of(
         &self,
@@ -124,6 +145,9 @@ pub struct StartedMachine {
     /// to a second organization of the same person. Not in rows of an older tcr.
     #[serde(default)]
     pub org_uuid: Option<String>,
+    /// Its repositories, each as `owner/repo`. `None` when they are not known.
+    #[serde(default)]
+    pub repos: Option<Vec<String>>,
 }
 
 /// The task of a machine something else started, as its log said.
@@ -132,6 +156,10 @@ pub struct StartedMachine {
 pub struct SeenTask {
     pub task: String,
     pub at_ms: i64,
+    /// Whether `task` was read without the launcher's own prompt. Not in rows of an older tcr, which
+    /// could take that prompt for the task; those are read again once.
+    #[serde(default)]
+    pub without_prompt: bool,
 }
 
 /// What tcr did to a machine.
@@ -179,12 +207,21 @@ pub struct CloudFile {
     /// Those of `tcr.json`. One of an account that is saved here too goes by the name it has here.
     #[serde(skip)]
     pool: Vec<CloudLogin>,
+    /// Those of the pool that Anthropic refused: the name of the row, and when the login ends,
+    /// which tells it from the one that replaces it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    refused_pool: BTreeMap<String, i64>,
     #[serde(default)]
     pub starts: Vec<Start>,
     /// An account UUID, a launcher id or a [`places_key`], and the epoch millisecond
     /// its limit ends.
     #[serde(default)]
     pub benched_until: BTreeMap<String, i64>,
+    /// The environment chosen for new launchers, by id. Not in the login's own row, which a new
+    /// sign-in replaces and the login of this Mac does not have. The key is the person's with the
+    /// organization's, because an environment belongs to one member.
+    #[serde(default)]
+    pub environments: BTreeMap<String, String>,
     /// By full session id.
     #[serde(default)]
     pub machines: BTreeMap<String, StartedMachine>,
@@ -199,8 +236,10 @@ impl Default for CloudFile {
             version: VERSION,
             logins: Vec::new(),
             pool: Vec::new(),
+            refused_pool: BTreeMap::new(),
             starts: Vec::new(),
             benched_until: BTreeMap::new(),
+            environments: BTreeMap::new(),
             machines: BTreeMap::new(),
             tasks: BTreeMap::new(),
         }
@@ -218,13 +257,13 @@ pub fn places_key(account_uuid: &str, org_uuid: Option<&str>, org_name: Option<&
 
 impl CloudFile {
     /// Every login the verbs can use, one for each account and organization: the one of `tcr.json`
-    /// until it ends, and else the one saved here.
+    /// until it ends or is refused, and else the one saved here.
     pub fn usable(&self) -> Vec<&CloudLogin> {
         let now = crate::now_ms();
         let in_pool = |saved: &CloudLogin| {
             self.pool
                 .iter()
-                .find(|pool| pool.name == saved.name && pool.expires_at > now)
+                .find(|pool| pool.name == saved.name && pool.expires_at > now && !pool.refused)
         };
         let saved = self
             .logins
@@ -242,6 +281,18 @@ impl CloudFile {
             .into_iter()
             .find(|login| login.name == name)
             .ok_or_else(|| NoLogin(format!("no cloud login is called '{name}'")).into())
+    }
+
+    /// Keep that Anthropic refused `login`, unless another has taken its place meanwhile.
+    pub fn note_refused(&mut self, login: &CloudLogin) {
+        if let Some(row) = &login.pool_row {
+            self.refused_pool.insert(row.clone(), login.expires_at);
+            return;
+        }
+        let mut saved = self.logins.iter_mut();
+        if let Some(saved) = saved.find(|one| one.access_token == login.access_token) {
+            saved.refused = true;
+        }
     }
 
     /// Starts in the past hour by the person `account_uuid` names, over all their logins.
@@ -296,6 +347,7 @@ impl CloudFile {
         self.starts
             .retain(|start| start.at_ms > now_ms - START_WINDOW_MS);
         self.benched_until.retain(|_, until| *until > now_ms);
+        self.refused_pool.retain(|_, ends_at| *ends_at > now_ms);
         self.machines
             .retain(|_, machine| machine.at_ms > now_ms - SESSION_KEPT_MS);
         self.tasks
@@ -317,11 +369,12 @@ struct SavedUse {
     cloud: tcr_status_wire::CloudUse,
 }
 
-/// The logins of the config at `path` that may have cloud machines. `saved` are those of
-/// `tcr-cloud.json`, whose names they go by where the account is the same.
+/// The logins of the config at `path` that may have cloud machines. Where `file` has one of the same
+/// account, they go by its name.
 ///
 /// Read off the document and not with [`crate::base::config::load`], which mends what it finds.
-fn pool_logins(path: &Path, saved: &[CloudLogin]) -> anyhow::Result<Vec<CloudLogin>> {
+fn pool_logins(path: &Path, file: &CloudFile) -> anyhow::Result<Vec<CloudLogin>> {
+    let saved = &file.logins;
     let shown = path.display();
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
@@ -342,33 +395,20 @@ fn pool_logins(path: &Path, saved: &[CloudLogin]) -> anyhow::Result<Vec<CloudLog
     for row in rows.filter(|row| row.get("loginTerms").is_some()) {
         let row: Account = Account::deserialize(row)
             .map_err(|_| anyhow!("an account in {shown} does not read as one"))?;
-        let (Some(terms), Some(account_uuid)) = (row.login_terms, row.account_uuid) else {
+        let Some(mut login) = CloudLogin::of_row(row) else {
             continue;
         };
-        if !terms.covers_cloud() {
-            continue;
-        }
-        let (org_uuid, org_name) = (row.org_uuid.as_deref(), row.org_name.as_deref());
+        let (org_uuid, org_name) = (login.org_uuid.as_deref(), login.org_name.as_deref());
         let same = saved
             .iter()
-            .find(|one| one.is_of(&account_uuid, org_uuid, org_name));
-        let name = match same {
+            .find(|one| one.is_of(&login.account_uuid, org_uuid, org_name));
+        login.refused = file.refused_pool.get(&login.name) == Some(&login.expires_at);
+        login.name = match same {
             Some(same) => same.name.clone(),
-            None => mint_name(&row.name, org_name, org_uuid, &taken),
+            None => mint_name(&login.name, org_name, org_uuid, &taken),
         };
-        taken.insert(name.clone());
-        logins.push(CloudLogin {
-            name,
-            account_uuid,
-            org_uuid: row.org_uuid,
-            org_name: row.org_name,
-            access_token: row.access_token,
-            refresh_token: row.refresh_token.unwrap_or_default(),
-            expires_at: row.expires_at.map_or_default(normalize_expires_at),
-            long_lived: terms.ends_at.is_some(),
-            refused: false,
-            pool_row: Some(row.name),
-        });
+        taken.insert(login.name.clone());
+        logins.push(login);
     }
     Ok(logins)
 }
@@ -418,7 +458,7 @@ impl CloudStore {
     /// The file now, with the logins of the config beside it.
     pub fn read(&self) -> anyhow::Result<CloudFile> {
         let mut file = self.read_saved()?;
-        file.pool = pool_logins(&self.config_path, &file.logins)?;
+        file.pool = pool_logins(&self.config_path, &file)?;
         Ok(file)
     }
 
@@ -519,6 +559,21 @@ impl CloudStore {
             .open(path)
             .and_then(|mut file| file.write_all(format!("{new}\n").as_bytes()))
             .with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// The lines of the action record from `since_ms` on.
+    pub fn recent_actions(&self, since_ms: i64) -> anyhow::Result<Vec<ActionLine>> {
+        let text = match fs::read_to_string(&self.record_path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(err).with_context(|| format!("reading {}", self.record_path.display()));
+            }
+        };
+        let lines = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<ActionLine>(line).ok());
+        Ok(lines.filter(|line| line.t >= since_ms).collect())
     }
 
     /// Held while a launcher is created, so starts running at once do not each create one: a

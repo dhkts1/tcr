@@ -30,6 +30,35 @@ fn accounts(login: Option<&str>) -> (Option<i32>, String) {
     (output.status.code(), stderr)
 }
 
+/// The header file holds a key. tcr says so before it needs a login, and never shows the key.
+#[test]
+fn a_header_file_others_can_read_is_named() {
+    use std::os::unix::fs::PermissionsExt as _;
+    for (mode, warned) in [(0o644, true), (0o640, true), (0o600, false)] {
+        let home = tempfile::tempdir().expect("a scratch HOME");
+        let header = home.path().join("alice.header");
+        std::fs::write(&header, "X-Relay-Key: made-up-relay-key").expect("writing the header");
+        std::fs::set_permissions(&header, std::fs::Permissions::from_mode(mode))
+            .expect("setting the mode");
+        let output = tcr_env::tcr(home.path())
+            .env(
+                "TCR_CLAUDE_CODE_CREDENTIALS",
+                home.path().join("claude.json"),
+            )
+            .args(["cloud", "environment", "create", "--name", "pool"])
+            .args(["--base-url", "https://relay.example.com", "--header-file"])
+            .arg(&header)
+            .arg("--config")
+            .arg(home.path().join("tcr.json"))
+            .output()
+            .expect("running tcr");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(13), "{stderr}");
+        assert_eq!(stderr.contains("chmod 600"), warned, "{mode:o}: {stderr}");
+        assert!(!stderr.contains("made-up-relay-key"), "{stderr}");
+    }
+}
+
 fn login(scopes: &str, expires_at: i64) -> String {
     format!(
         r#"{{"claudeAiOauth": {{"accessToken": "{ACCESS}", "refreshToken": "{REFRESH}",

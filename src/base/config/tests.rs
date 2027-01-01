@@ -772,3 +772,58 @@ fn renamed_throttle_key_loads_without_migration() {
 
     fs::remove_file(&path).ok();
 }
+
+/// A row without terms gets its end from its token while that shows it, and the end is saved, so
+/// it is still known on the last day, when the token looks like one of 8 hours. Terms that the
+/// token outlives are another login's. A Codex token outlives a day and is renewed all the same.
+#[test]
+fn a_load_settles_when_each_login_ends() {
+    const HOUR_MS: i64 = 60 * 60 * 1000;
+    let now = crate::now_ms();
+    let path = tmp_path("login-terms-settled");
+    let row = |name: &str, hours: i64, extra: &str| {
+        format!(
+            r#"{{ "name": "{name}", "accessToken": "at", "refreshToken": "rt",
+                 "expiresAt": {}{extra} }}"#,
+            now + hours * HOUR_MS
+        )
+    };
+    let write = |rows: &[String]| {
+        fs::write(&path, format!(r#"{{ "accounts": [{}] }}"#, rows.join(","))).unwrap();
+    };
+    let ends = |hours: i64| {
+        format!(
+            r#", "loginTerms": {{ "scopes": "s", "endsAt": {} }}"#,
+            now + hours * HOUR_MS
+        )
+    };
+    write(&[
+        row("year", 200 * 24, ""),
+        row("renewed", 8, ""),
+        row("replaced", 200 * 24, &ends(48)),
+        row("codex", 200 * 24, r#", "provider": "codex""#),
+        row("known", 8, &ends(48)),
+    ]);
+    let config = load(&path).unwrap();
+    let terms = |config: &Config, row: usize| config.accounts[row].login_terms.clone();
+    let inferred = Some(LoginTerms {
+        scopes: String::new(),
+        ends_at: Some(now + 200 * 24 * HOUR_MS),
+    });
+    assert_eq!(terms(&config, 0), inferred);
+    assert_eq!(terms(&config, 1), None);
+    assert_eq!(terms(&config, 2), inferred);
+    assert_eq!(terms(&config, 3), None);
+    assert_eq!(terms(&config, 4).unwrap().scopes, "s");
+    assert!(config.should_save_migration());
+    save(&path, &config).unwrap();
+    let again = load(&path).unwrap();
+    assert_eq!(terms(&again, 0), inferred);
+    assert!(!again.should_save_migration(), "it is saved once");
+
+    // The last day, as the file has it from before.
+    write(&[row("year", 3, &ends(3))]);
+    let last = load(&path).unwrap();
+    assert_eq!(terms(&last, 0).unwrap().ends_at, Some(now + 3 * HOUR_MS));
+    fs::remove_file(&path).ok();
+}

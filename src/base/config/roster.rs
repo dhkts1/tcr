@@ -193,12 +193,13 @@ impl Config {
         !self.quarantined_accounts.is_empty()
     }
 
-    /// Whether the in-memory `throttle` migration [`super::load`] made should be
-    /// written back: only when it migrated something and no account is
+    /// Whether what [`super::load`] mended in memory, the `throttle` key or the terms of a
+    /// login, should be written back: only when it mended something and no account is
     /// quarantined, since a whole-config save would drop the row the loader set
     /// aside ([`Self::refuse_edit_if_quarantined`], the same hazard).
-    pub const fn should_save_throttle_migration(&self) -> bool {
-        self.migrated_legacy_throttle && !self.holds_quarantined_accounts()
+    pub const fn should_save_migration(&self) -> bool {
+        (self.migrated_legacy_throttle || self.settled_login_terms)
+            && !self.holds_quarantined_accounts()
     }
 
     /// Refuse a CLI load-edit-save of the file at `config_path` while any account
