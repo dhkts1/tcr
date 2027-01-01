@@ -233,7 +233,8 @@ pub(super) struct Machine {
     /// The last text it wrote, when its events were read.
     pub(super) said: Option<String>,
     launcher: Option<String>,
-    /// What its own row says; its launcher can say more.
+    /// What it was started with, by its own row: its launcher can have been edited since. `None`
+    /// when the row does not say.
     repos: Option<BTreeSet<Repo>>,
     raw: Value,
 }
@@ -308,19 +309,6 @@ impl Machine {
     /// Whether it is a cloud machine at work.
     pub(super) const fn is_at_work(&self) -> bool {
         self.is_cloud && self.state.is_at_work()
-    }
-
-    /// Its repositories: its own word, and where that names none the word of its launcher.
-    fn repos<'a>(&'a self, launchers: &'a [(String, Launcher)]) -> Option<&'a BTreeSet<Repo>> {
-        let own = self.repos.as_ref();
-        own.filter(|repos| !repos.is_empty())
-            .or_else(|| {
-                let (_, launcher) = launchers.iter().find(|(login, launcher)| {
-                    *login == self.login && self.launcher.as_deref() == Some(launcher.id.as_str())
-                })?;
-                launcher.repos.as_ref()
-            })
-            .or(own)
     }
 
     /// Whether the title says nothing of its task: it is the name of the launcher.
@@ -406,6 +394,8 @@ struct Cut {
     what: String,
     /// Whether machines that a launcher started are among it.
     launchers: bool,
+    /// Whether all of it was quiet for days.
+    quiet: bool,
 }
 
 impl Listing {
@@ -430,6 +420,7 @@ impl Cut {
         Some(Self {
             what,
             launchers: false,
+            quiet: matches!(end, End::Quiet),
         })
     }
 
@@ -446,6 +437,7 @@ impl Cut {
         Some(Self {
             what,
             launchers: true,
+            quiet: matches!(end, End::Quiet),
         })
     }
 }
@@ -575,6 +567,11 @@ impl Fleet {
         }
     }
 
+    /// Whether machines that can be at work are not among these.
+    pub(super) fn lacks_some(&self) -> bool {
+        self.unsaid > 0 || self.cuts.iter().any(|(_, cut)| !cut.quiet)
+    }
+
     /// The machines, without what is left to say of the rest.
     pub(super) fn machines_alone(self) -> Self {
         Self {
@@ -600,12 +597,11 @@ impl Fleet {
                     .retain(|m| m.launcher.as_deref() == Some(id.as_str()));
             }
             Only::Repo(repo) => {
-                let (launchers, unsaid) = (&self.launchers, &mut self.unsaid);
+                let unsaid = &mut self.unsaid;
                 self.machines.retain(|m| {
-                    let repos = m.repos(launchers);
                     let open = m.is_cloud && m.state != State::Closed;
-                    *unsaid += usize::from(repos.is_none() && open);
-                    repos.is_some_and(|repos| repos.contains(repo))
+                    *unsaid += usize::from(m.repos.is_none() && open);
+                    m.repos.as_ref().is_some_and(|repos| repos.contains(repo))
                 });
             }
         }
@@ -1491,6 +1487,7 @@ async fn launched_sessions(
                    are missing"
                 .to_string(),
             launchers: true,
+            quiet: false,
         });
     }
     for some in launchers.chunks(LISTS_AT_ONCE) {

@@ -34,7 +34,18 @@ impl Cloud {
         let mut watched: BTreeMap<CloudId, String> = BTreeMap::new();
         let fleet = match only {
             Some(only) => {
-                let fleet = self.at_work_of(only, account).await?;
+                let (fleet, rest) = self.at_work_of(only, account).await?;
+                if fleet.machines.is_empty() {
+                    let out = if json {
+                        "[]".to_string()
+                    } else {
+                        format!("no machine of {only} is at work")
+                    };
+                    return Ok(Reply { out, ..rest });
+                }
+                for note in rest.notes {
+                    eprintln!("[tcr] warning: {note}");
+                }
                 let machines = fleet.machines.iter();
                 watched.extend(machines.map(|m| (m.id.clone(), m.login.clone())));
                 fleet
@@ -121,28 +132,37 @@ impl Cloud {
         }
     }
 
-    /// The machines of `only` that are at work, at least one. What could not be read of the others
-    /// is said at once: the looks that follow ask for these machines alone.
-    async fn at_work_of(&self, only: &Only, account: Option<&str>) -> anyhow::Result<Fleet> {
+    /// The machines of `only` that are at work, and what there is to say of the others: those that
+    /// were left out, need an answer, or may be at work. Its code is not 0 when there are such, and
+    /// never [`GONE`], on which a script starts a task again.
+    async fn at_work_of(
+        &self,
+        only: &Only,
+        account: Option<&str>,
+    ) -> anyhow::Result<(Fleet, Reply)> {
         let mut fleet = self.fleet(account, Reach::Sure).await?;
         fleet.keep_only(only)?;
-        fleet.machines.retain(Machine::is_at_work);
-        let notes = fleet.notes();
-        if fleet.machines.is_empty() {
-            let code = match fleet.code() {
-                0 => GONE,
-                code => code,
+        self.look_at(&mut fleet, THOROUGH, |m| m.state == State::Idle)
+            .await;
+        let mut notes = fleet.notes();
+        let mut codes = vec![fleet.code(), i32::from(fleet.lacks_some())];
+        for machine in &fleet.machines {
+            let code = match machine.state {
+                State::NeedsAnswer => BUSY,
+                State::NotRun => AT_LIMIT,
+                State::Idle | State::Unknown(_) => 1,
+                _ => continue,
             };
-            let notes: String = notes.iter().map(|note| format!("\n  {note}")).collect();
-            return Err(coded(
-                code,
-                format!("no cloud machine of {only} is at work{notes}"),
-            ));
+            codes.push(code);
+            notes.push(format!("{}: {}", machine.named(), machine.state.words()));
         }
-        for note in notes {
-            eprintln!("[tcr] warning: {note}");
-        }
-        Ok(fleet.machines_alone())
+        fleet.machines.retain(Machine::is_at_work);
+        let rest = Reply {
+            notes,
+            code: shared_code(codes),
+            ..Reply::default()
+        };
+        Ok((fleet.machines_alone(), rest))
     }
 }
 
