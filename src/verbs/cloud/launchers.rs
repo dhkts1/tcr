@@ -65,7 +65,7 @@ pub(super) struct Launcher {
     pub(super) name: String,
     enabled: bool,
     /// `None` when the answer does not say.
-    repos: Option<BTreeSet<Repo>>,
+    pub(super) repos: Option<BTreeSet<Repo>>,
     /// Where its machines run. `None` when the answer does not say.
     pub(super) environment: Option<CloudId>,
     /// How many connectors it has; `None` when the answer does not say.

@@ -386,6 +386,7 @@ impl Cloud {
         if let (None, Some(chosen)) = (launcher, chosen) {
             places = places.require(chosen)?;
         }
+        let has = launcher.is_none().then_some(repos);
         let launcher = found?;
         let file = self.store.read()?;
         if let Some(until_ms) = file.benched(launcher.id.as_str(), crate::now_ms()) {
@@ -411,6 +412,9 @@ impl Cloud {
                     task: task_words(task),
                     at_ms: crate::now_ms(),
                     org_uuid,
+                    repos: has
+                        .or(launcher.repos.as_ref())
+                        .map(|repos| repos.iter().map(ToString::to_string).collect()),
                 };
                 let saved = self
                     .store

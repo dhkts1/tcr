@@ -589,10 +589,16 @@ impl Fleet {
             Only::Launcher(id) => {
                 // The rest of the plain list was started by no launcher.
                 self.cuts.retain(|(_, cut)| cut.launchers);
-                let is_there = self.launchers.iter().any(|(_, one)| one.id == *id);
+                let having = self.launchers.iter().find(|(_, one)| one.id == *id);
+                let owner = having.map(|(login, _)| login.clone());
                 let all_answered =
                     self.failures.is_empty() && self.no_mac.is_none() && self.cuts.is_empty();
-                if !is_there && all_answered {
+                if let Some(owner) = owner {
+                    // It is one account's, so the trouble of the others hides none of its machines.
+                    self.failures.retain(|(login, _)| *login == owner);
+                    self.cuts.retain(|(login, _)| *login == owner);
+                    self.no_mac = None;
+                } else if all_answered {
                     bail!("no cloud account that was asked has a launcher {id}");
                 }
                 self.machines
