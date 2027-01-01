@@ -93,8 +93,14 @@ struct OauthSection {
 /// invalid JSON, or a field of the wrong type. The error text names the
 /// problem and never quotes the document, which holds tokens.
 pub fn parse(json: &str) -> anyhow::Result<Option<ClaudeCodeLogin>> {
-    let document: CredentialsDocument = serde_json::from_str(json)
-        .map_err(|err| anyhow::anyhow!("not a Claude Code credentials document: {err}"))?;
+    // Only the position: serde's own message quotes a value of the wrong type.
+    let document: CredentialsDocument = serde_json::from_str(json).map_err(|err| {
+        anyhow::anyhow!(
+            "not a Claude Code credentials document (line {}, column {})",
+            err.line(),
+            err.column()
+        )
+    })?;
     let Some(oauth) = document.claude_ai_oauth else {
         return Ok(None);
     };
@@ -178,7 +184,7 @@ fn default_file_path() -> Option<PathBuf> {
         })
 }
 
-fn read_file(path: &Path) -> anyhow::Result<Option<ClaudeCodeLogin>> {
+pub(crate) fn read_file(path: &Path) -> anyhow::Result<Option<ClaudeCodeLogin>> {
     match std::fs::read_to_string(path) {
         Ok(json) => parse(&json).with_context(|| format!("reading {}", path.display())),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -382,9 +388,15 @@ mod tests {
     }
 
     #[test]
-    fn a_wrongly_typed_expiry_is_an_error() {
-        parse(r#"{"claudeAiOauth": {"accessToken": "x", "expiresAt": "soon"}}"#)
-            .expect_err("a string where an epoch-ms number belongs must not parse");
+    fn a_value_of_the_wrong_type_is_an_error_that_does_not_quote_it() {
+        for document in [
+            r#"{"claudeAiOauth": {"accessToken": "x", "expiresAt": "hidden-value"}}"#,
+            r#"{"claudeAiOauth": "hidden-value"}"#,
+        ] {
+            let err = parse(document).expect_err("a value of the wrong type must not parse");
+            let text = format!("{err:#}");
+            assert!(!text.contains("hidden-value"), "{text}");
+        }
     }
 
     #[test]
