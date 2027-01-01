@@ -305,7 +305,8 @@ impl<'a> TaskSet<'a> {
 }
 
 /// The first words of the task, from a whole log. A launcher sends its standing prompt and the text
-/// of the run, in one message ([`text_of_run`]) or one after the other, so the task is the last message before the model wrote anything.
+/// of the run, in one message ([`text_of_run`]) or one after the other, so the task is in the last
+/// message before the model wrote anything.
 fn task_of(newest_first: &[Value]) -> Option<String> {
     newest_first
         .iter()
