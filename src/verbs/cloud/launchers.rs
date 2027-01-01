@@ -12,6 +12,7 @@ use std::str::FromStr;
 use anyhow::{Context as _, anyhow, bail};
 use serde_json::{Value, json};
 
+use super::environments::environment_for;
 use super::{Cloud, Reply, about_launcher, id_at, list, one_line, row, table};
 use crate::clients::cloud::{CloudClient, CloudError, CloudId};
 
@@ -62,6 +63,8 @@ pub(super) struct Launcher {
     enabled: bool,
     /// `None` when the answer does not say.
     pub(super) repos: Option<BTreeSet<Repo>>,
+    /// Where its machines run. `None` when the answer does not say.
+    environment: Option<CloudId>,
     /// How many connectors it has; `None` when the answer does not say.
     connectors: Option<usize>,
 }
@@ -76,6 +79,8 @@ impl Launcher {
             enabled: body["enabled"] == true,
             repos: repos_in(&body["session_request"]["config"]["sources"])
                 .or_else(|| repos_in(&body["job_config"]["ccr"]["session_context"]["sources"])),
+            environment: id_at(&body["session_request"], "environment_id")
+                .or_else(|| id_at(&body["job_config"]["ccr"], "environment_id")),
             connectors: body["mcp_connections"].as_array().map(Vec::len),
         })
     }
@@ -217,14 +222,18 @@ impl Cloud {
         account: Option<&str>,
         json: bool,
     ) -> anyhow::Result<Reply> {
-        let client = self.client_for(&self.one_login(account).await?).await?;
+        let login = self.one_login(account).await?;
+        let client = self.client_for(&login).await?;
+        let preferred = self.preferred(&login)?;
+        let preferred = preferred.as_ref();
         if new.name.is_some() {
-            return launcher_reply(&self.create_on(&client, new).await?, json);
+            return launcher_reply(&create_on(&client, new, preferred).await?, json);
         }
         let _creating = self.store.lock_creation().await?;
         let repos: BTreeSet<Repo> = new.repos.iter().cloned().collect();
-        let Some(kept) = find_kept(&client, &repos).await? else {
-            return launcher_reply(&self.create_on(&client, new).await?, json);
+        let wanted = new.environment.as_ref().or(preferred);
+        let Some(kept) = find_kept(&client, &repos, wanted).await? else {
+            return launcher_reply(&create_on(&client, new, preferred).await?, json);
         };
         let path = format!("/v1/code/triggers/{}", kept.id);
         let mut reply = launcher_reply(&client.get(&path).await?, json)?;
@@ -236,60 +245,19 @@ impl Cloud {
         Ok(reply)
     }
 
-    /// Create a launcher, clear the connectors that come with it, and read it back.
-    async fn create_on(&self, client: &CloudClient, new: NewLauncher) -> anyhow::Result<Value> {
-        let repos: BTreeSet<Repo> = new.repos.into_iter().collect();
-        let environment = match new.environment {
-            Some(environment) => environment,
-            None => only_environment(client).await?,
-        };
-        let sources: Vec<Value> = repos
-            .iter()
-            .map(|repo| {
-                json!({ "type": "git_repository", "url": format!("https://github.com/{}", repo.0) })
-            })
-            .collect();
-        let created = client
-            .post(
-                "/v1/code/triggers",
-                &json!({
-                    "name": new.name.unwrap_or_else(|| kept_name(&repos)),
-                    "enabled": false,
-                    "session_request": {
-                        "environment_id": environment.as_str(),
-                        "config": {
-                            "model": new.model.as_deref().unwrap_or(DEFAULT_MODEL),
-                            "allowed_tools": ["Bash", "Read", "Write", "Edit", "Glob", "Grep"],
-                            "sources": sources,
-                        },
-                        "events": [{ "payload": {
-                            "type": "user",
-                            "message": { "role": "user", "content": PROMPT },
-                        }}],
-                    },
-                }),
-            )
-            .await
-            .map_err(about_launcher)?;
-        let launcher = Launcher::read(&created)
-            .context("Anthropic's answer to the create names no launcher")?;
-        clear_connectors(client, &launcher.id).await?;
-        let path = format!("/v1/code/triggers/{}", launcher.id);
-        Ok(client.get(&path).await?)
-    }
-
-    /// The launcher `tcr cloud start` keeps on this account for exactly `repos`: the one there
-    /// is, or a new one. Read from the API just now, connectors included.
+    /// The launcher `tcr cloud start` keeps on this account for exactly `repos` in the `preferred`
+    /// environment: the one there is, or a new one. Read from the API just now, connectors included.
     pub(super) async fn kept_launcher(
         &self,
         client: &CloudClient,
         repos: &BTreeSet<Repo>,
+        preferred: Option<&CloudId>,
     ) -> anyhow::Result<Launcher> {
-        let mut kept = find_kept(client, repos).await?;
+        let mut kept = find_kept(client, repos, preferred).await?;
         if kept.is_none() {
             let _creating = self.store.lock_creation().await?;
             // Another start may have created it while this one waited.
-            kept = find_kept(client, repos).await?;
+            kept = find_kept(client, repos, preferred).await?;
             if kept.is_none() {
                 let new = NewLauncher {
                     repos: repos.iter().cloned().collect(),
@@ -297,7 +265,7 @@ impl Cloud {
                     model: None,
                     environment: None,
                 };
-                let body = self.create_on(client, new).await?;
+                let body = create_on(client, new, preferred).await?;
                 kept = Launcher::read(&body);
             }
         }
@@ -340,6 +308,53 @@ impl Cloud {
     }
 }
 
+/// Create a launcher, clear the connectors that come with it, and read it back. Without an
+/// environment of its own it goes in the `preferred` one, or in the only one there is.
+async fn create_on(
+    client: &CloudClient,
+    new: NewLauncher,
+    preferred: Option<&CloudId>,
+) -> anyhow::Result<Value> {
+    let repos: BTreeSet<Repo> = new.repos.into_iter().collect();
+    let environment = match new.environment {
+        Some(environment) => environment,
+        None => environment_for(client, preferred).await?,
+    };
+    let sources: Vec<Value> = repos
+        .iter()
+        .map(|repo| {
+            json!({ "type": "git_repository", "url": format!("https://github.com/{}", repo.0) })
+        })
+        .collect();
+    let created = client
+        .post(
+            "/v1/code/triggers",
+            &json!({
+                "name": new.name.unwrap_or_else(|| kept_name(&repos)),
+                "enabled": false,
+                "session_request": {
+                    "environment_id": environment.as_str(),
+                    "config": {
+                        "model": new.model.as_deref().unwrap_or(DEFAULT_MODEL),
+                        "allowed_tools": ["Bash", "Read", "Write", "Edit", "Glob", "Grep"],
+                        "sources": sources,
+                    },
+                    "events": [{ "payload": {
+                        "type": "user",
+                        "message": { "role": "user", "content": PROMPT },
+                    }}],
+                },
+            }),
+        )
+        .await
+        .map_err(about_launcher)?;
+    let launcher =
+        Launcher::read(&created).context("Anthropic's answer to the create names no launcher")?;
+    clear_connectors(client, &launcher.id).await?;
+    let path = format!("/v1/code/triggers/{}", launcher.id);
+    Ok(client.get(&path).await?)
+}
+
 fn is_not_found(why: &anyhow::Error) -> bool {
     matches!(
         why.downcast_ref::<CloudError>(),
@@ -372,10 +387,12 @@ async fn clear_connectors(client: &CloudClient, id: &CloudId) -> anyhow::Result<
     Ok(())
 }
 
-/// The kept launcher for `repos` in this account's list, read whole.
+/// The kept launcher for `repos` in this account's list, read whole. With `environment` it is the
+/// one there: the machines of another would be paid for by somebody else.
 async fn find_kept(
     client: &CloudClient,
     repos: &BTreeSet<Repo>,
+    environment: Option<&CloudId>,
 ) -> anyhow::Result<Option<Launcher>> {
     let name = kept_name(repos);
     let body = client.get("/v1/code/triggers").await?;
@@ -386,7 +403,21 @@ async fn find_kept(
     for listed in named {
         let launcher = read_launcher(client, &listed.id).await?;
         // Somebody may have edited its repositories since.
-        if launcher.repos.as_ref().is_none_or(|has| has == repos) {
+        let fits = launcher.repos.as_ref().is_none_or(|has| has == repos);
+        let is_there = match (environment, &launcher.environment) {
+            (Some(wanted), Some(is)) => wanted == is,
+            // Another one could not be told from it either, and none can be deleted.
+            (Some(wanted), None) => {
+                eprintln!(
+                    "[tcr] warning: Anthropic does not say whether launcher {} is in {wanted}, the \
+                     environment chosen for this account",
+                    launcher.id
+                );
+                true
+            }
+            (None, _) => true,
+        };
+        if fits && is_there {
             return Ok(Some(launcher));
         }
     }
@@ -397,34 +428,4 @@ async fn find_kept(
         );
     }
     Ok(None)
-}
-
-/// The account's only active environment.
-async fn only_environment(client: &CloudClient) -> anyhow::Result<CloudId> {
-    let body = client.get("/v1/environment_providers").await?;
-    let active: Vec<(CloudId, &str)> = list(&body, "environments")
-        .iter()
-        .filter(|environment| environment["state"] == "active")
-        .filter_map(|environment| {
-            let name = environment["name"].as_str().unwrap_or("-");
-            Some((id_at(environment, "environment_id")?, name))
-        })
-        .collect();
-    match active.as_slice() {
-        [(id, _)] => Ok(id.clone()),
-        [] => Err(anyhow!(
-            "this account has no active cloud environment: open https://claude.ai/code as it once"
-        )),
-        several => {
-            let lines: Vec<String> = several
-                .iter()
-                .map(|(id, name)| format!("  {id}  {}", one_line(name, 60)))
-                .collect();
-            Err(anyhow!(
-                "this account has several environments; make the launcher with \
-                 `tcr cloud launcher create --environment ID` and one of:\n{}",
-                lines.join("\n")
-            ))
-        }
-    }
 }

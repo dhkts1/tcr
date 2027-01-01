@@ -365,7 +365,11 @@ impl Cloud {
         let client = self.client_for(login).await?;
         let launcher = match launcher {
             Some(id) => read_launcher(&client, id).await?,
-            None => self.kept_launcher(&client, repos).await?,
+            None => {
+                let preferred = self.preferred(login)?;
+                self.kept_launcher(&client, repos, preferred.as_ref())
+                    .await?
+            }
         };
         let file = self.store.read()?;
         if let Some(until_ms) = file.benched(launcher.id.as_str(), crate::now_ms()) {
