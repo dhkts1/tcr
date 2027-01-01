@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::base::identity::org_key_of;
 use crate::stores::cache_file::{CacheRead, Layout, read_cache, write_cache};
 
 const VERSION: u32 = 1;
@@ -53,6 +54,20 @@ pub struct CloudLogin {
     pub expires_at: i64,
 }
 
+impl CloudLogin {
+    /// Whether it is a login of this account in this organization.
+    pub fn is_of(
+        &self,
+        account_uuid: &str,
+        org_uuid: Option<&str>,
+        org_name: Option<&str>,
+    ) -> bool {
+        self.account_uuid == account_uuid
+            && org_key_of(self.org_uuid.as_deref(), self.org_name.as_deref())
+                == org_key_of(org_uuid, org_name)
+    }
+}
+
 /// One machine start. Counted by account UUID, because Anthropic's hourly limit belongs to the
 /// person: two organizations of one person are two logins and one count.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,6 +88,10 @@ pub struct StartedMachine {
     pub launcher: String,
     pub task: String,
     pub at_ms: i64,
+    /// The organization of `login`, whose name can pass to another: Claude Code may be signed in
+    /// to a second organization of the same person. Not in rows of an older tcr.
+    #[serde(default)]
+    pub org_uuid: Option<String>,
 }
 
 /// What tcr did to a machine.
@@ -139,22 +158,12 @@ impl Default for CloudFile {
 }
 
 impl CloudFile {
-    /// The login called exactly `name`.
+    /// The saved login called exactly `name`.
     pub fn login(&self, name: &str) -> anyhow::Result<&CloudLogin> {
         self.logins
             .iter()
             .find(|login| login.name == name)
-            .ok_or_else(|| {
-                let names: Vec<&str> = self.logins.iter().map(|l| l.name.as_str()).collect();
-                if names.is_empty() {
-                    return no_logins();
-                }
-                NoLogin(format!(
-                    "no cloud login is called '{name}'; there is {}. `tcr cloud login` adds one",
-                    names.join(", ")
-                ))
-                .into()
-            })
+            .ok_or_else(|| NoLogin(format!("no cloud login is called '{name}'")).into())
     }
 
     /// Starts in the past hour by the person `account_uuid` names, over all their logins.
@@ -180,11 +189,11 @@ impl CloudFile {
     /// keeps its name. Returns the name it is saved under.
     pub fn save_login(&mut self, mut new: CloudLogin) -> String {
         let same = |old: &CloudLogin| {
-            let org = |l: &CloudLogin| {
-                crate::base::identity::org_key_of(l.org_uuid.as_deref(), l.org_name.as_deref())
-                    .map(str::to_string)
-            };
-            old.account_uuid == new.account_uuid && org(old) == org(&new)
+            old.is_of(
+                &new.account_uuid,
+                new.org_uuid.as_deref(),
+                new.org_name.as_deref(),
+            )
         };
         if let Some(index) = self.logins.iter().position(same) {
             new.name.clone_from(&self.logins[index].name);
@@ -214,15 +223,10 @@ impl CloudFile {
     }
 }
 
-/// What every verb says before the first `tcr cloud login`.
-pub fn no_logins() -> anyhow::Error {
-    NoLogin("no cloud login yet: run `tcr cloud login`".to_string()).into()
-}
-
 /// The login asked for is not there. Its own type because it has its own exit code.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub struct NoLogin(String);
+pub struct NoLogin(pub String);
 
 /// The count `tcr status` last took.
 #[derive(Serialize, Deserialize)]

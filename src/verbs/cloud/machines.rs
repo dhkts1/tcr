@@ -18,8 +18,8 @@ use tokio::time::Instant;
 use super::log::not_run;
 use super::look::{AT_ONCE, GLANCE, Look, THOROUGH, Turn, next_page};
 use super::{
-    AT_LIMIT, BUSY, Cloud, GONE, Reply, about_machine, coded, exit_code, id_at, length, list,
-    one_line, row, shared_code, table,
+    AT_LIMIT, BUSY, Cloud, GONE, LOGIN, Reply, about_machine, coded, exit_code, id_at, length,
+    list, one_line, row, shared_code, table,
 };
 use crate::clients::cloud::{CloudClient, CloudError, CloudId};
 use crate::stores::cloud::{Action, Outcome, START_WINDOW_MS, StartedMachine};
@@ -371,6 +371,8 @@ pub(super) struct Fleet {
     pub(super) unread: Vec<(String, anyhow::Error)>,
     /// What was not read, by login.
     cuts: Vec<(String, Cut)>,
+    /// Ids that an account not signed in now may have, with the reason to think so.
+    hidden: Vec<(MachineId, String)>,
 }
 
 impl Fleet {
@@ -435,13 +437,18 @@ impl Fleet {
                 cut.what
             );
         }
-        match starting.as_slice() {
-            [] => Err(coded(
+        let hidden = self.hidden.iter().find(|(hidden, _)| hidden == id);
+        match (starting.as_slice(), hidden) {
+            ([], Some((_, why))) => Err(coded(
+                LOGIN,
+                format!("no account signed in now has '{}': {why}", id.0),
+            )),
+            ([], None) => Err(coded(
                 GONE,
                 format!("no machine has an id that starts with '{}'", id.0),
             )),
-            [one] => Ok(one),
-            several => {
+            ([one], _) => Ok(one),
+            (several, _) => {
                 let lines: Vec<String> =
                     several.iter().map(|m| format!("  {}", m.named())).collect();
                 Err(anyhow!(
@@ -559,22 +566,31 @@ impl Cloud {
         account: Option<&str>,
     ) -> anyhow::Result<Fleet> {
         let file = self.store.read()?;
-        let logins = self.logins(account)?;
+        let mut logins = Vec::new();
+        let mut hidden = Vec::new();
         let mut asked = Vec::new();
         let mut needs_lists = false;
         for id in ids {
             let full = id.as_api_id();
             let started = file.machines.get(&full);
+            let owner = match started.filter(|_| account.is_none()) {
+                Some(started) => self.owner(&file, started).await,
+                None => None,
+            };
+            if owner.is_none() && logins.is_empty() {
+                logins = self.logins(account).await?;
+            }
+            if owner.is_none() && account.is_none() {
+                let why = self.may_be_hidden(started).await;
+                hidden.extend(why.map(|why| (id.clone(), why)));
+            }
             if started.is_none() && !id.is_whole() {
                 needs_lists = true;
                 continue;
             }
             let full: CloudId = full.parse().map_err(|why: String| anyhow!(why))?;
-            let owner = started
-                .filter(|_| account.is_none())
-                .and_then(|started| file.login(&started.login).ok());
             match owner {
-                Some(owner) => asked.push((owner.name.clone(), full)),
+                Some(owner) => asked.push((owner, full)),
                 None => asked.extend(logins.iter().map(|login| (login.clone(), full.clone()))),
             }
         }
@@ -583,6 +599,7 @@ impl Cloud {
         } else {
             Fleet::default()
         };
+        fleet.hidden = hidden;
         self.look_up(&asked, &mut fleet).await;
         Ok(fleet)
     }
@@ -596,7 +613,7 @@ impl Cloud {
         all: bool,
         json: bool,
     ) -> anyhow::Result<Reply> {
-        let mut fleet = self.fleet(self.logins(account)?, all).await?;
+        let mut fleet = self.fleet(self.logins(account).await?, all).await?;
         let ids: Vec<String> = fleet
             .machines
             .iter()
@@ -975,7 +992,7 @@ impl Cloud {
         account: Option<&str>,
         confirm: impl FnOnce(&str) -> anyhow::Result<bool>,
     ) -> anyhow::Result<Reply> {
-        let mut fleet = self.fleet(self.logins(account)?, false).await?;
+        let mut fleet = self.fleet(self.logins(account).await?, false).await?;
         self.look_at(&mut fleet, THOROUGH, |m| {
             m.is_cloud && matches!(m.state, State::Idle | State::Finished)
         })

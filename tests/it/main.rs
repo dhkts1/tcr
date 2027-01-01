@@ -34,6 +34,8 @@ mod api_contract;
 mod cache_ttl_rewrite;
 #[path = "../cli/claude_code_import.rs"]
 mod claude_code_import;
+#[path = "../cli/cloud_mac_login.rs"]
+mod cloud_mac_login;
 #[path = "../codex/codex_cli_login.rs"]
 mod codex_cli_login;
 #[path = "../codex/codex_e2e.rs"]

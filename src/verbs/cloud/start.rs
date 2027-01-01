@@ -104,7 +104,7 @@ impl Cloud {
         let repos: BTreeSet<Repo> = repos.iter().cloned().collect();
         let mut candidates = match launcher {
             Some(id) => vec![self.launcher_owner(id, account).await?.0],
-            None => self.logins(account)?,
+            None => self.logins(account).await?,
         };
         // Accounts passed over, with the reason.
         let mut errors: Vec<(String, anyhow::Error)> = Vec::new();
@@ -114,7 +114,11 @@ impl Cloud {
             // An account that does not answer has an unknown number of starts, not none.
             errors.append(&mut fleet.failures);
             candidates.retain(|login| !errors.iter().any(|(failed, _)| failed == login));
-            listed_starts(&self.store.read()?, &fleet, crate::now_ms())
+            listed_starts(
+                &self.accounts_in(&self.store.read()?),
+                &fleet,
+                crate::now_ms(),
+            )
         } else {
             Listed::new()
         };
@@ -216,7 +220,7 @@ impl Cloud {
         let mut locked = self.store.lock().await?;
         let mut best: Option<(usize, Reserved)> = None;
         for login in std::mem::take(left) {
-            let account_uuid = locked.file.login(&login)?.account_uuid.clone();
+            let account_uuid = self.account_in(&locked.file, &login)?.account_uuid;
             if let Some(until) = locked.file.benched(&account_uuid, now) {
                 waits.push((login, until));
                 continue;
@@ -274,6 +278,7 @@ impl Cloud {
             });
         }
         launcher.ready()?;
+        let org_uuid = self.account_in(&file, login)?.org_uuid;
         let path = format!("/v1/code/triggers/{}/run", launcher.id);
         match client.post(&path, &json!({ "text": task })).await {
             Ok(body) => {
@@ -285,6 +290,7 @@ impl Cloud {
                     launcher: launcher.id.to_string(),
                     task: one_line(task, 80),
                     at_ms: crate::now_ms(),
+                    org_uuid,
                 };
                 let saved = self
                     .store
@@ -317,7 +323,7 @@ impl Cloud {
                 let key = if names_the_launcher(&message) {
                     launcher.id.to_string()
                 } else {
-                    file.login(login)?.account_uuid.clone()
+                    reserved.start.account_uuid.clone()
                 };
                 self.store
                     .update(|file| file.benched_until.insert(key, until_ms))

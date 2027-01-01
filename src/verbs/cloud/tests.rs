@@ -1,6 +1,7 @@
 //! `tcr cloud` against a fake of Anthropic's API that keeps sessions and launchers by token.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -10,6 +11,7 @@ use axum::response::{IntoResponse as _, Response};
 use serde_json::json;
 
 use super::*;
+use crate::clients::claude_code_login;
 use crate::test_support::{loopback, stub_upstream};
 
 const LIMIT: &str =
@@ -46,6 +48,10 @@ struct World {
     /// Whether clearing a launcher's connectors does nothing.
     keeps_connectors: bool,
     spent_refresh_tokens: HashSet<String>,
+    /// What the profile route says of a token.
+    profiles: HashMap<String, Value>,
+    /// Tokens whose every call answers 401.
+    refused: HashSet<String>,
     refreshes: usize,
     /// `token METHOD path`, in order, and the body of each.
     calls: Vec<(String, Value)>,
@@ -91,6 +97,21 @@ impl World {
                 json!({ "error": { "message": message }, "request_id": "req_1" }),
             );
         }
+        if self.refused.contains(token) {
+            return (401, json!({ "error": { "message": "token refused" } }));
+        }
+        if path == "/api/oauth/profile" {
+            return match self.profiles.get(token) {
+                Some(profile) => (200, profile.clone()),
+                None => (401, json!({ "error": { "message": "unknown token" } })),
+            };
+        }
+        // Ids are kept in files, where the token of this Mac's login must not turn up.
+        let whose = if self.profiles.contains_key(token) {
+            "mac"
+        } else {
+            token
+        };
         let parts: Vec<&str> = path.trim_start_matches("/v1/").split('/').collect();
         match (method, parts.as_slice()) {
             ("GET", ["environment_providers"]) => (
@@ -165,7 +186,7 @@ impl World {
             ("POST", ["code", "triggers"]) => {
                 let mine = self.launchers.entry(token.to_string()).or_default();
                 let mut launcher = body.clone();
-                launcher["id"] = json!(format!("trig_{token}_{}", mine.len()));
+                launcher["id"] = json!(format!("trig_{whose}_{}", mine.len()));
                 launcher["mcp_connections"] = json!([{ "name": "mail" }, { "name": "chat" }]);
                 mine.push(launcher.clone());
                 (200, json!({ "trigger": launcher }))
@@ -183,7 +204,7 @@ impl World {
                     if let Some(message) = self.limited.get(token) {
                         return (429, json!({ "error": { "message": message } }));
                     }
-                    return (200, json!({ "session_id": format!("cse_from_{token}") }));
+                    return (200, json!({ "session_id": format!("cse_from_{whose}") }));
                 }
                 if body["clear_mcp_connections"] == true && !keeps {
                     launcher["mcp_connections"] = json!([]);
@@ -263,6 +284,10 @@ async fn serve(State(world): State<Arc<Mutex<World>>>, request: Request) -> Resp
 
 struct Bench {
     dir: tempfile::TempDir,
+    /// Where Claude Code's login would be, apart from tcr's own files.
+    mac: tempfile::TempDir,
+    /// How often that login was read.
+    mac_reads: Arc<AtomicUsize>,
     world: Arc<Mutex<World>>,
     base: String,
 }
@@ -274,6 +299,8 @@ impl Bench {
         let app: Router = Router::new().fallback(serve).with_state(Arc::clone(&world));
         let bench = Self {
             dir: tempfile::tempdir().unwrap(),
+            mac: tempfile::tempdir().unwrap(),
+            mac_reads: Arc::default(),
             world,
             base: stub_upstream::http(app).url(),
         };
@@ -302,9 +329,18 @@ impl Bench {
 
     /// A `tcr` process of its own over the same files.
     fn cloud(&self) -> Cloud {
+        let http = loopback::client();
+        let (file, reads) = (self.mac_file(), Arc::clone(&self.mac_reads));
+        let mac = MacLogin::new(&http, &self.base, move || {
+            reads.fetch_add(1, Ordering::Relaxed);
+            claude_code_login::read_file(&file)
+        });
         Cloud {
             store: CloudStore::beside(&self.config()),
-            http: loopback::client(),
+            mac: Arc::new(mac),
+            mac_account: OnceLock::new(),
+            mac_told: AtomicBool::new(false),
+            http,
             api_base: self.base.clone(),
             token_endpoint: format!("{}/token", self.base),
             poll: Duration::from_millis(10),
@@ -312,6 +348,42 @@ impl Bench {
             stop_wait: Duration::from_millis(200),
             send_wait: Duration::from_millis(50),
         }
+    }
+
+    fn mac_file(&self) -> std::path::PathBuf {
+        self.mac.path().join("credentials.json")
+    }
+
+    /// Sign Claude Code in with `token`, as `account` in `org`.
+    fn sign_in_mac(&self, token: &str, account: &str, org: &str) {
+        self.write_mac(token, CLOUD_SCOPES, crate::now_ms() + 3_600_000);
+        let profile = json!({
+            "account": { "uuid": account, "email": "carol" },
+            "organization": { "uuid": org },
+        });
+        self.world().profiles.insert(token.to_string(), profile);
+    }
+
+    fn write_mac(&self, token: &str, scopes: &[&str], expires_at: i64) {
+        let login = json!({ "claudeAiOauth": {
+            "accessToken": token,
+            "refreshToken": "rt-mac",
+            "expiresAt": expires_at,
+            "scopes": scopes,
+        }});
+        std::fs::write(self.mac_file(), login.to_string()).unwrap();
+    }
+
+    fn mac_reads(&self) -> usize {
+        self.mac_reads.load(Ordering::Relaxed)
+    }
+
+    /// The calls made with `token`.
+    fn calls_of(&self, token: &str) -> Vec<String> {
+        let start = format!("{token} ");
+        let world = self.world();
+        let calls = world.calls.iter().map(|(call, _)| call.clone());
+        calls.filter(|call| call.starts_with(&start)).collect()
     }
 
     fn config(&self) -> std::path::PathBuf {
@@ -348,6 +420,22 @@ impl Bench {
             })
             .collect()
     }
+}
+
+/// What Claude Code's own login may do.
+const CLOUD_SCOPES: &[&str] = &[
+    "user:inference",
+    "user:profile",
+    "user:sessions:claude_code",
+];
+
+/// The files under `dir` that hold `secret`.
+fn files_with(dir: &Path, secret: &str) -> Vec<String> {
+    let files = std::fs::read_dir(dir).unwrap().map(|one| one.unwrap());
+    files
+        .filter(|file| std::fs::read_to_string(file.path()).is_ok_and(|it| it.contains(secret)))
+        .map(|file| file.file_name().to_string_lossy().into_owned())
+        .collect()
 }
 
 /// The launcher that started every machine [`session`] makes.
@@ -1641,7 +1729,10 @@ async fn a_machine_started_elsewhere_counts_in_the_table_and_in_the_choice() {
         .collect();
     assert_eq!(
         cells,
-        [["alice", "1", "1", "1", "-"], ["bob", "0", "0", "0", "-"]]
+        [
+            ["alice", "1", "1", "1", "-", "tcr", "cloud", "login"],
+            ["bob", "0", "0", "0", "-", "tcr", "cloud", "login"]
+        ]
     );
 
     let reply = bench
@@ -1770,4 +1861,212 @@ async fn an_api_error_shows_its_message_and_request_id_and_never_the_token() {
         err.to_string(),
         "Anthropic answered HTTP 500: bad day for Bearer [token] (request id: req_1)"
     );
+}
+
+// --- this Mac's login --------------------------------------------------------------------
+
+/// The verbs work with no `tcr cloud login`, count against the account like any other, and leave
+/// nothing of the login in tcr's files.
+#[tokio::test]
+async fn the_macs_login_is_enough_and_is_never_saved() {
+    let bench = Bench::new(&[]).await;
+    bench.sign_in_mac("at-mac", "c", "org-c");
+    let cloud = bench.cloud();
+    let reply = cloud
+        .start("x", &[], None, None, None, false)
+        .await
+        .unwrap();
+    assert!(reply.out.contains("Account: carol"), "{}", reply.out);
+    let accounts = cloud.accounts().await.unwrap();
+    assert!(accounts.out.ends_with("this Mac"), "{}", accounts.out);
+
+    let limit = "Too many starts. Try again in 5m0s.";
+    bench.world().limited.insert("at-mac".to_string(), limit);
+    let limited = cloud.start("x", &[], None, None, None, false).await;
+    assert_eq!(exit_code(&limited.unwrap_err()), AT_LIMIT);
+
+    let file = cloud.store.read().unwrap();
+    assert!(file.logins.is_empty());
+    let counted: Vec<&str> = file
+        .starts
+        .iter()
+        .map(|s| s.account_uuid.as_str())
+        .collect();
+    assert_eq!(counted, ["c"]);
+    assert!(file.benched_until.contains_key("c"));
+    assert_eq!(bench.record(), ["carol start ok", "carol start 429"]);
+
+    for secret in ["at-mac", "rt-mac"] {
+        assert!(!files_with(bench.mac.path(), secret).is_empty());
+        assert_eq!(files_with(bench.dir.path(), secret), Vec::<String>::new());
+    }
+}
+
+/// Among equals the start goes to a saved login, and after that to the one with fewer starts.
+#[tokio::test]
+async fn the_macs_login_is_one_candidate_and_wins_no_tie() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.sign_in_mac("at-mac", "c", "org-c");
+    let mut taken = Vec::new();
+    for _ in 0..2 {
+        let cloud = bench.cloud();
+        let reply = cloud
+            .start("x", &[], None, None, None, false)
+            .await
+            .unwrap();
+        taken.push(reply.out.lines().next().unwrap().to_string());
+    }
+    assert_eq!(taken, ["Account: alice", "Account: carol"]);
+}
+
+#[tokio::test]
+async fn a_login_of_the_mac_without_the_scope_is_left_out_with_the_reason() {
+    let bench = Bench::new(&[]).await;
+    bench.sign_in_mac("at-mac", "c", "org-c");
+    let later = crate::now_ms() + 3_600_000;
+    bench.write_mac("at-mac", &["user:inference", "user:profile"], later);
+    let err = bench.cloud().accounts().await.unwrap_err();
+    assert_eq!(exit_code(&err), 13);
+    let text = err.to_string();
+    assert!(text.contains("lacks the scope"), "{text}");
+    assert!(text.contains("tcr cloud login"), "{text}");
+    assert_eq!(bench.calls_of("at-mac"), Vec::<String>::new());
+}
+
+/// A refresh by tcr would sign Claude Code out.
+#[tokio::test]
+async fn an_expired_login_of_the_mac_is_read_once_more_and_never_renewed() {
+    let bench = Bench::new(&[]).await;
+    bench.sign_in_mac("at-mac", "c", "org-c");
+    bench.write_mac("at-mac", CLOUD_SCOPES, 1);
+    let err = bench.cloud().accounts().await.unwrap_err();
+    assert_eq!(exit_code(&err), 13);
+    assert!(err.to_string().contains("open Claude Code once"), "{err}");
+    assert_eq!(bench.mac_reads(), 2);
+    assert!(
+        bench.world().calls.is_empty(),
+        "no refresh, and no call at all"
+    );
+}
+
+/// Claude Code renews its login while a verb runs, and then it does not.
+#[tokio::test]
+async fn a_refused_token_of_the_mac_is_read_again_and_the_call_made_once_more() {
+    let bench = Bench::new(&[]).await;
+    bench.sign_in_mac("at-mac", "c", "org-c");
+    bench.world().events = ended("done");
+    let cloud = bench.cloud();
+    cloud.accounts().await.unwrap();
+    assert_eq!(bench.mac_reads(), 1);
+
+    bench.sign_in_mac("at-mac-2", "c", "org-c");
+    bench.world().refused.insert("at-mac".to_string());
+    cloud.environments(None, false).await.unwrap();
+    assert_eq!(bench.mac_reads(), 2);
+
+    bench.world().refused.insert("at-mac-2".to_string());
+    for _ in 0..2 {
+        let err = cloud.environments(None, false).await.unwrap_err();
+        assert_eq!(exit_code(&err), 13);
+        assert!(
+            format!("{err:#}").contains("open Claude Code once"),
+            "{err:#}"
+        );
+    }
+    assert_eq!(bench.mac_reads(), 3);
+    assert_eq!(bench.world().refreshes, 0);
+    assert_eq!(files_with(bench.dir.path(), "at-mac"), Vec::<String>::new());
+}
+
+/// The verb was told to act as one account, so it does not go on as another.
+#[tokio::test]
+async fn another_account_signed_in_on_the_mac_meanwhile_is_not_taken_for_the_first() {
+    let bench = Bench::new(&[]).await;
+    bench.sign_in_mac("at-mac", "c", "org-c");
+    let cloud = bench.cloud();
+    cloud.environments(None, false).await.unwrap();
+    bench.sign_in_mac("at-mac-2", "d", "org-d");
+    bench.world().refused.insert("at-mac".to_string());
+    let err = cloud.environments(None, false).await.unwrap_err();
+    assert!(format!("{err:#}").contains("another account"), "{err:#}");
+    assert_eq!(
+        bench.calls_of("at-mac-2"),
+        ["at-mac-2 GET /api/oauth/profile"]
+    );
+}
+
+#[tokio::test]
+async fn the_same_account_saved_and_on_the_mac_is_one_row_and_the_saved_one_is_used() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    let rows = async || {
+        let out = bench.cloud().accounts().await.unwrap().out;
+        out.lines().skip(1).map(str::to_string).collect::<Vec<_>>()
+    };
+    bench.sign_in_mac("at-mac", "a", "org-of-alice");
+    let one = rows().await;
+    assert_eq!(one.len(), 1, "{one:?}");
+    assert!(one[0].starts_with("alice") && one[0].ends_with("tcr cloud login"));
+    assert_eq!(bench.calls_of("at-mac"), ["at-mac GET /api/oauth/profile"]);
+
+    // The same person in another organization is another login.
+    bench.sign_in_mac("at-mac", "a", "org-other");
+    let two = rows().await;
+    assert_eq!(two.len(), 2, "{two:?}");
+    assert!(two[1].starts_with("carol") && two[1].ends_with("this Mac"));
+}
+
+/// TcrBar runs status every few seconds, and a Keychain read can open a dialog.
+#[tokio::test]
+async fn status_never_reads_the_login_of_the_mac() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.sign_in_mac("at-mac", "c", "org-c");
+    let store = CloudStore::beside(&bench.config());
+    let limit = Duration::from_secs(5);
+    let used = use_of(&store, || Ok(bench.cloud()), limit).await.unwrap();
+    assert_eq!((used.accounts, used.error), (1, None));
+    assert_eq!(bench.mac_reads(), 0);
+}
+
+#[tokio::test]
+async fn a_login_of_the_mac_that_cannot_be_read_leaves_the_others_working() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    std::fs::write(bench.mac_file(), r#"{"claudeAiOauth": "hidden-value"}"#).unwrap();
+    let cloud = bench.cloud();
+    let accounts = cloud.accounts().await.unwrap();
+    assert_eq!(accounts.code, 0);
+    assert!(accounts.out.contains("alice"), "{}", accounts.out);
+    assert!(cloud.mac_told.load(Ordering::Relaxed), "the reason is said");
+    let why = cloud.mac.account().await.unwrap_err();
+    assert!(matches!(why, MacLoginError::Unread(_)), "{why}");
+    assert!(!why.to_string().contains("hidden-value"), "{why}");
+}
+
+/// A script starts a task again when its machine is gone, so an account that is only signed out
+/// must not read as that.
+#[tokio::test]
+async fn a_machine_of_an_account_not_signed_in_now_is_not_called_gone() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.sign_in_mac("at-mac", "c", "org-c");
+    let carol = Some("carol");
+    let started = bench
+        .cloud()
+        .start("x", &[], None, carol, None, false)
+        .await;
+    started.unwrap();
+    let machine = id("from_mac");
+    let send = async || {
+        let sent = bench.cloud().send(&machine, "x", None, false).await;
+        sent.unwrap_err()
+    };
+    let gone = send().await;
+    assert_eq!(exit_code(&gone), 10, "its own account has it not: {gone}");
+
+    // The same name, now in another organization.
+    bench.sign_in_mac("at-mac-2", "c", "org-other");
+    let err = send().await;
+    assert_eq!(exit_code(&err), 13, "{err}");
+    assert!(err.to_string().contains("started on carol"), "{err}");
+
+    std::fs::remove_file(bench.mac_file()).unwrap();
+    assert_eq!(exit_code(&send().await), 13);
 }

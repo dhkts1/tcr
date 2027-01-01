@@ -7,10 +7,13 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Method;
 use serde_json::Value;
+
+use super::mac_login::{MacLogin, MacLoginError};
 
 /// Where the API answers.
 pub const API_BASE: &str = "https://api.anthropic.com";
@@ -72,11 +75,37 @@ pub enum CloudError {
     NotJson(#[source] serde_json::Error),
 }
 
+impl CloudError {
+    /// A 401 to the login of this Mac, with `why` nothing more can be done about it here.
+    fn of_mac(self, why: &MacLoginError) -> Self {
+        match self {
+            Self::Refused {
+                status: 401,
+                message,
+                request_id,
+                retry_after,
+            } => Self::Refused {
+                status: 401,
+                message: format!("{message}; {why}"),
+                request_id,
+                retry_after,
+            },
+            other => other,
+        }
+    }
+}
+
+const fn is_unauthorized(answer: &Result<Value, CloudError>) -> bool {
+    matches!(answer, Err(CloudError::Refused { status: 401, .. }))
+}
+
 /// One account's view of the API. No `Debug`: it holds the access token.
 pub struct CloudClient {
     http: reqwest::Client,
     base: String,
     token: String,
+    /// Where `token` came from, when it is the login Claude Code holds on this Mac.
+    mac: Option<Arc<MacLogin>>,
 }
 
 impl CloudClient {
@@ -86,6 +115,15 @@ impl CloudClient {
             http: http.clone(),
             base: base.to_string(),
             token: token.to_string(),
+            mac: None,
+        }
+    }
+
+    /// The API as Claude Code's login on this Mac, whose token `token` is.
+    pub fn as_mac(http: &reqwest::Client, base: &str, token: &str, mac: &Arc<MacLogin>) -> Self {
+        Self {
+            mac: Some(Arc::clone(mac)),
+            ..Self::new(http, base, token)
         }
     }
 
@@ -97,16 +135,40 @@ impl CloudClient {
         self.call(Method::POST, path, Some(body)).await
     }
 
+    /// One call. tcr does not renew the login of this Mac, so when Anthropic refuses its token the
+    /// login is read again, and the call is made once more if Claude Code has renewed it. A 401
+    /// did nothing, so that holds for a `POST` too.
     async fn call(
         &self,
         method: Method,
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, CloudError> {
+        let first = self.send(method.clone(), path, body, &self.token).await;
+        let Some(mac) = self.mac.as_ref().filter(|_| is_unauthorized(&first)) else {
+            return first;
+        };
+        let (answer, why) = match mac.token(Some(&self.token)).await {
+            Ok(token) => (
+                self.send(method, path, body, &token).await,
+                MacLoginError::Stale,
+            ),
+            Err(why) => (first, why),
+        };
+        answer.map_err(|refused| refused.of_mac(&why))
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        token: &str,
+    ) -> Result<Value, CloudError> {
         let mut request = self
             .http
             .request(method, format!("{}{path}", self.base))
-            .header("Authorization", format!("Bearer {}", self.token))
+            .header("Authorization", format!("Bearer {token}"))
             .header("anthropic-version", "2023-06-01")
             .header("anthropic-beta", BETA)
             .timeout(TIMEOUT);
@@ -128,7 +190,7 @@ impl CloudClient {
         let body: Value = serde_json::from_str(&text).unwrap_or_default();
         let message = body["error"]["message"].as_str().unwrap_or(&text);
         // Before the cut, so a token the error echoes cannot survive it in part.
-        let message = message.replace(&self.token, "[token]");
+        let message = message.replace(token, "[token]");
         Err(CloudError::Refused {
             status: status.as_u16(),
             message: message.chars().take(ERROR_TEXT_CHARS).collect(),

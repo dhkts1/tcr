@@ -1,15 +1,20 @@
 //! `tcr cloud`: Claude cloud machines (claude.ai/code sessions) on any account signed in for it.
 //!
 //! A machine runs on Anthropic's side and is paid by the account that started it; nothing here
-//! goes through the proxy. The work is split by what it acts on: [`machines`] lists, sends to,
-//! stops and closes machines, [`log`] reads one, [`start`] starts one on the account with the
-//! most room, and [`launchers`] holds the launchers a start fires.
+//! goes through the proxy. An account is one that `tcr cloud login` saved, or the one Claude Code
+//! is signed in with on this Mac ([`MacLogin`]), which is read and never saved.
+//!
+//! The work is split by what it acts on: [`machines`] lists, sends to, stops and closes machines,
+//! [`log`] reads one, [`start`] starts one on the account with the most room, and [`launchers`]
+//! holds the launchers a start fires.
 //!
 //! Every verb returns a [`Reply`] and prints nothing, except `log`, which hands over its text as
 //! it arrives because `--follow` runs for as long as the machine does.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
@@ -19,12 +24,15 @@ use tcr_status_wire::CloudUse;
 use time::OffsetDateTime;
 
 use self::machines::Fleet;
+use crate::base::identity::mint_name;
+use crate::clients::claude_code_login::read_login_for_launch;
 use crate::clients::cloud::{API_BASE, CloudClient, CloudError, CloudId};
+use crate::clients::mac_login::{MacAccount, MacLogin, MacLoginError};
 use crate::clients::oauth::{
     OAuthError, Profile, TOKEN_ENDPOINT, Tokens, is_expiring_soon, refresh_access_token_at,
 };
 use crate::stores::cloud::{
-    Action, ActionLine, CloudFile, CloudLogin, CloudStore, NoLogin, Outcome, no_logins,
+    Action, ActionLine, CloudFile, CloudLogin, CloudStore, NoLogin, Outcome, StartedMachine,
 };
 
 mod launchers;
@@ -75,6 +83,9 @@ pub fn exit_code(why: &anyhow::Error) -> i32 {
     if why.is::<DeadLogin>() || why.is::<NoLogin>() {
         return LOGIN;
     }
+    if let Some(why) = why.downcast_ref() {
+        return mac_code(why);
+    }
     if why.is::<start::AllAtLimit>() {
         return AT_LIMIT;
     }
@@ -82,6 +93,15 @@ pub fn exit_code(why: &anyhow::Error) -> i32 {
         Some(CloudError::Refused { status: 401, .. }) => LOGIN,
         Some(CloudError::Refused { status: 409, .. }) => BUSY,
         _ => 1,
+    }
+}
+
+/// [`exit_code`] for the login of this Mac. That Anthropic did not say whose it is can pass by
+/// itself, so it does not ask for a sign-in.
+const fn mac_code(why: &MacLoginError) -> i32 {
+    match why {
+        MacLoginError::Unnamed(_) => 1,
+        _ => LOGIN,
     }
 }
 
@@ -127,9 +147,52 @@ impl Reply {
     }
 }
 
+/// Where an account's login comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Saved,
+    ThisMac,
+}
+
+impl Source {
+    const fn words(self) -> &'static str {
+        match self {
+            Self::Saved => "tcr cloud login",
+            Self::ThisMac => "this Mac",
+        }
+    }
+}
+
+/// One account the verbs can act as.
+#[derive(Clone, Debug)]
+struct Account {
+    name: String,
+    account_uuid: String,
+    org_uuid: Option<String>,
+    source: Source,
+}
+
+impl Account {
+    fn saved(login: &CloudLogin) -> Self {
+        Self {
+            name: login.name.clone(),
+            account_uuid: login.account_uuid.clone(),
+            org_uuid: login.org_uuid.clone(),
+            source: Source::Saved,
+        }
+    }
+}
+
 /// The verbs, over one store and one API.
 pub struct Cloud {
     store: CloudStore,
+    /// The login Claude Code holds on this Mac.
+    mac: Arc<MacLogin>,
+    /// The account of `mac`, once it was read and when no saved login is of the same one. Kept for
+    /// the whole run, so its name cannot pass to a login that is saved meanwhile.
+    mac_account: OnceLock<Account>,
+    /// Whether it was said that `mac` cannot be used.
+    mac_told: AtomicBool,
     http: reqwest::Client,
     api_base: String,
     token_endpoint: String,
@@ -154,14 +217,18 @@ struct DeadLogin(String);
 impl Cloud {
     /// The live API, and the logins beside `config_file`.
     pub fn new(config_file: &Path) -> anyhow::Result<Self> {
+        // No ambient proxy: inside a `tcr run` shell it is tcr itself, which would put one of its
+        // pool accounts on the request.
+        let http = crate::base::http_client::builder()
+            .no_proxy()
+            .build()
+            .context("building the HTTP client")?;
         Ok(Self {
             store: CloudStore::beside(config_file),
-            // No ambient proxy: inside a `tcr run` shell it is tcr itself, which would put one of
-            // its pool accounts on the request.
-            http: crate::base::http_client::builder()
-                .no_proxy()
-                .build()
-                .context("building the HTTP client")?,
+            mac: Arc::new(MacLogin::new(&http, API_BASE, read_login_for_launch)),
+            mac_account: OnceLock::new(),
+            mac_told: AtomicBool::new(false),
+            http,
             api_base: API_BASE.to_string(),
             token_endpoint: TOKEN_ENDPOINT.to_string(),
             poll: Duration::from_secs(2),
@@ -199,18 +266,20 @@ impl Cloud {
 
     /// Every login, its machines, its starts in the past hour, and its limit if it is at one.
     pub async fn accounts(&self) -> anyhow::Result<Reply> {
-        let fleet = self.fleet(self.logins(None)?, false).await?;
+        let fleet = self.fleet(self.logins(None).await?, false).await?;
         let file = self.store.read()?;
         let now = crate::now_ms();
-        let listed = listed_starts(&file, &fleet, now);
+        let accounts = self.accounts_in(&file);
+        let listed = listed_starts(&accounts, &fleet, now);
         let mut rows = vec![row([
             "ACCOUNT",
             "WORKING",
             "OPEN",
             "STARTS (1H)",
             "AT ITS LIMIT UNTIL",
+            "LOGIN",
         ])];
-        for login in &file.logins {
+        for login in &accounts {
             let silent = fleet.failures.iter().any(|(name, _)| *name == login.name);
             let count = fleet.count(&login.name);
             let shown = |count: usize| {
@@ -227,6 +296,7 @@ impl Cloud {
                 starts(&file, &listed, &login.account_uuid, now).to_string(),
                 file.benched(&login.account_uuid, now)
                     .map_or_else(|| "-".to_string(), |until| clock(until, now)),
+                login.source.words().to_string(),
             ]);
         }
         Ok(Reply {
@@ -305,7 +375,7 @@ impl Cloud {
 
     /// The environments a machine can start in.
     pub async fn environments(&self, account: Option<&str>, json: bool) -> anyhow::Result<Reply> {
-        let client = self.client_for(&self.one_login(account)?).await?;
+        let client = self.client_for(&self.one_login(account).await?).await?;
         let body = client.get("/v1/environment_providers").await?;
         if json {
             return Reply::json(&body);
@@ -319,8 +389,8 @@ impl Cloud {
     }
 
     /// The login `account` names, or the only one there is.
-    fn one_login(&self, account: Option<&str>) -> anyhow::Result<String> {
-        let names = self.logins(account)?;
+    async fn one_login(&self, account: Option<&str>) -> anyhow::Result<String> {
+        let names = self.logins(account).await?;
         match names.as_slice() {
             [only] => Ok(only.clone()),
             several => Err(anyhow!(
@@ -331,15 +401,117 @@ impl Cloud {
     }
 
     /// The login `account` names, or all of them. Never empty.
-    fn logins(&self, account: Option<&str>) -> anyhow::Result<Vec<String>> {
+    ///
+    /// The login of this Mac is read unless `account` names a saved one. When it cannot be used,
+    /// that is an error only if nothing else is left.
+    async fn logins(&self, account: Option<&str>) -> anyhow::Result<Vec<String>> {
         let file = self.store.read()?;
-        if let Some(name) = account {
-            return Ok(vec![file.login(name)?.name.clone()]);
+        if let Some(name) = account
+            && file.login(name).is_ok()
+        {
+            return Ok(vec![name.to_string()]);
         }
-        if file.logins.is_empty() {
-            return Err(no_logins());
+        let no_mac = match self.mac.account().await {
+            Ok(mac) => {
+                self.take_mac(&file, &mac);
+                None
+            }
+            Err(why) => Some(why),
+        };
+        let names: Vec<String> = self
+            .accounts_in(&file)
+            .into_iter()
+            .map(|one| one.name)
+            .collect();
+        if names.is_empty() {
+            return Err(no_logins(&no_mac.unwrap_or(MacLoginError::Absent)));
         }
-        Ok(file.logins.into_iter().map(|login| login.name).collect())
+        if let Some(why) = &no_mac {
+            self.tell(why);
+        }
+        match account {
+            None => Ok(names),
+            Some(name) if names.iter().any(|one| one == name) => Ok(vec![name.to_string()]),
+            Some(name) => Err(NoLogin(format!(
+                "no cloud login is called '{name}'; there is {}. `tcr cloud login` adds one",
+                names.join(", ")
+            ))
+            .into()),
+        }
+    }
+
+    /// Count the account of this Mac among the others, unless a saved login is of the same one:
+    /// that one is used then, because tcr can renew it.
+    fn take_mac(&self, file: &CloudFile, mac: &MacAccount) {
+        let (org_uuid, org_name) = (mac.org_uuid.as_deref(), mac.org_name.as_deref());
+        let is_saved = |login: &CloudLogin| login.is_of(&mac.account_uuid, org_uuid, org_name);
+        if file.logins.iter().any(is_saved) {
+            return;
+        }
+        self.mac_account.get_or_init(|| {
+            let taken = file.logins.iter().map(|login| login.name.clone()).collect();
+            Account {
+                name: mint_name(&mac.email, org_name, org_uuid, &taken),
+                account_uuid: mac.account_uuid.clone(),
+                org_uuid: mac.org_uuid.clone(),
+                source: Source::ThisMac,
+            }
+        });
+    }
+
+    /// The saved logins, then the one of this Mac if [`Self::logins`] has found it. It stands last
+    /// so that a start, which takes the first of equals, prefers an account other than the Mac's.
+    fn accounts_in(&self, file: &CloudFile) -> Vec<Account> {
+        let saved = file.logins.iter().map(Account::saved);
+        saved.chain(self.mac_account.get().cloned()).collect()
+    }
+
+    fn account_in(&self, file: &CloudFile, name: &str) -> anyhow::Result<Account> {
+        match self.mac_account.get().filter(|mac| mac.name == name) {
+            Some(mac) => Ok(mac.clone()),
+            None => file.login(name).map(Account::saved),
+        }
+    }
+
+    /// Say once why the login of this Mac is left out. Not being signed in is no news.
+    fn tell(&self, why: &MacLoginError) {
+        if *why != MacLoginError::Absent && !self.mac_told.swap(true, Ordering::Relaxed) {
+            eprintln!("[tcr] warning: {why}. Going on without it.");
+        }
+    }
+
+    /// The login that started a machine, if it is signed in now. A name alone does not say: Claude
+    /// Code can be signed in to another organization of the same person since.
+    async fn owner(&self, file: &CloudFile, started: &StartedMachine) -> Option<String> {
+        let find = || {
+            self.accounts_in(file).into_iter().find(|one| {
+                one.name == started.login
+                    && (started.org_uuid.is_none() || started.org_uuid == one.org_uuid)
+            })
+        };
+        if let Some(owner) = find() {
+            return Some(owner.name);
+        }
+        // Without any login the caller's own look for one fails, and says so.
+        self.logins(None).await.ok()?;
+        find().map(|owner| owner.name)
+    }
+
+    /// Why a machine that no login has may still be there, if there is a reason to think so.
+    async fn may_be_hidden(&self, started: Option<&StartedMachine>) -> Option<String> {
+        let started = started.map(|started| {
+            format!(
+                "it was started on {}, which is not signed in here now",
+                started.login
+            )
+        });
+        let no_mac = self.mac.account().await.err();
+        let no_mac = no_mac.filter(|why| *why != MacLoginError::Absent);
+        let whys: Vec<String> = started
+            .into_iter()
+            .chain(no_mac.map(|why| why.to_string()))
+            .collect();
+        (!whys.is_empty()).then(|| whys.join("; "))
     }
 
     /// The API as `login`, unless its token in `file` is about to expire.
@@ -353,7 +525,18 @@ impl Cloud {
     ///
     /// A refresh happens under the store's lock and starts by reading the file again: of two
     /// processes that find the same token expired, the second finds the first one's new token.
+    ///
+    /// The token of this Mac's login is read and never refreshed ([`MacLogin`]).
     async fn client_for(&self, login: &str) -> anyhow::Result<CloudClient> {
+        if self.mac_account.get().is_some_and(|mac| mac.name == login) {
+            let token = self.mac.token(None).await?;
+            return Ok(CloudClient::as_mac(
+                &self.http,
+                &self.api_base,
+                &token,
+                &self.mac,
+            ));
+        }
         if let Some(client) = self.fresh_client(&self.store.read()?, login)? {
             return Ok(client);
         }
@@ -383,8 +566,20 @@ impl Cloud {
     }
 }
 
-/// What `tcr status` says about cloud machines. `None` with no cloud login beside `config_file`,
-/// and then nothing is asked and nothing is written.
+/// What every verb says when there is no login at all, with `why` there is none on this Mac.
+fn no_logins(why: &MacLoginError) -> anyhow::Error {
+    let text = match why {
+        MacLoginError::Absent => "no cloud login yet: sign in to Claude Code on this Mac, or run \
+                                  `tcr cloud login`"
+            .to_string(),
+        why => format!("no cloud login: {why}. Or run `tcr cloud login`"),
+    };
+    coded(mac_code(why), text)
+}
+
+/// What `tcr status` says about cloud machines. `None` with no saved login beside `config_file`,
+/// and then nothing is asked and nothing is written. The login of this Mac is not counted: reading
+/// it can open a Keychain dialog, and TcrBar runs status every few seconds.
 pub(crate) async fn in_use(config_file: &Path) -> Option<CloudUse> {
     let store = CloudStore::beside(config_file);
     use_of(&store, || Cloud::new(config_file), STATUS_WAIT).await
@@ -430,9 +625,9 @@ type Listed = HashMap<String, BTreeMap<String, i64>>;
 
 /// [`Listed`] from the launchers' lists, whoever fired them: a machine another tool started counts
 /// like one of tcr's.
-fn listed_starts(file: &CloudFile, fleet: &Fleet, now_ms: i64) -> Listed {
+fn listed_starts(accounts: &[Account], fleet: &Fleet, now_ms: i64) -> Listed {
     let mut listed = Listed::new();
-    for login in &file.logins {
+    for login in accounts {
         listed
             .entry(login.account_uuid.clone())
             .or_default()

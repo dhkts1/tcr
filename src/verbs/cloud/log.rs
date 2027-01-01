@@ -155,10 +155,10 @@ impl Cloud {
         let known = id.as_api_id();
         if account.is_none()
             && let Some(machine) = file.machines.get(&known)
-            && let Ok(login) = file.login(&machine.login)
+            && let Some(login) = self.owner(&file, machine).await
             && let Ok(id) = known.parse()
         {
-            return Ok((login.name.clone(), id));
+            return Ok((login, id));
         }
         let fleet = self.fleet_for(std::slice::from_ref(id), account).await?;
         let machine = fleet.pick(id)?;
