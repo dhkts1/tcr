@@ -108,7 +108,7 @@ enum Choice<'a> {
     /// In the one that was chosen, or in the only one there is.
     In(&'a Environment),
     /// There are several and none was chosen.
-    Open(Vec<&'a Environment>),
+    Open,
     /// The one that was chosen is not active any more.
     Lost(&'a CloudId),
     /// There is none.
@@ -125,7 +125,7 @@ impl<'a> Choice<'a> {
         match active.as_slice() {
             [] => Self::Nowhere,
             [only] => Self::In(only),
-            _ => Self::Open(active),
+            _ => Self::Open,
         }
     }
 }
@@ -348,7 +348,7 @@ impl Cloud {
             let preferred = self.preferred(login).ok()?;
             Some(match Choice::of(&environments, preferred.as_ref()) {
                 Choice::In(one) => one.name.clone(),
-                Choice::Open(_) => "none chosen".to_string(),
+                Choice::Open => "none chosen".to_string(),
                 Choice::Lost(id) => format!("{id} is gone"),
                 Choice::Nowhere => "none".to_string(),
             })
@@ -378,7 +378,7 @@ pub(super) async fn environment_for(
              `tcr cloud environment use ID` one of:\n{}",
             lines(&environments)
         )),
-        Choice::Open(_) => Err(anyhow!(
+        Choice::Open => Err(anyhow!(
             "this account has several environments; choose one with `tcr cloud environment use ID`, \
              or make the launcher with `tcr cloud launcher create --environment ID`:\n{}",
             lines(&environments)

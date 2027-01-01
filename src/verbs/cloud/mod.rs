@@ -23,7 +23,6 @@ use serde_json::Value;
 use tcr_status_wire::CloudUse;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use self::environments::Setup;
 use self::log::NoPlace;
 use self::machines::{Fleet, Listing, Reach};
 use crate::base::identity::mint_name;
@@ -317,7 +316,7 @@ impl Cloud {
     /// Every login, its machines, its starts in the past hour, its limit if it is at one, and how it
     /// is set up.
     pub async fn accounts(&self) -> anyhow::Result<Reply> {
-        let (fleet, setups) = join(self.fleet(None, Reach::Recent), self.setups()).await;
+        let (fleet, mut setups) = join(self.fleet(None, Reach::Recent), self.setups()).await;
         let fleet = fleet?;
         let file = self.store.read()?;
         let now = crate::now_ms();
@@ -354,8 +353,8 @@ impl Cloud {
                 (true, _) => format!("{known}+"),
                 (false, _) => known.to_string(),
             };
-            let setup = setups.get(&login.name);
-            let [github, environment] = setup.unwrap_or(&Setup::default()).cells();
+            let setup = setups.remove(&login.name);
+            let [github, environment] = setup.unwrap_or_default().cells();
             rows.push(vec![
                 login.name.clone(),
                 shown(count.working),
