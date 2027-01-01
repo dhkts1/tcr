@@ -797,6 +797,7 @@ async fn probe_add_capabilitys_blank_body_is_a_stamped_400_and_mutates_nothing()
         egress: config::Egress::Local,
         egress_strict: false,
         codex_home: None,
+        login_terms: None,
         extra: serde_json::Map::new(),
     };
     let resp = client

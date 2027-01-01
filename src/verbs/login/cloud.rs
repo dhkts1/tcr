@@ -70,7 +70,7 @@ pub(super) async fn held_longer<'a>(
     );
     let row = config.identity_row(&probe)?;
     let ends_at = row.expires_at.map(normalize_expires_at);
-    if ends_at <= Some(0) {
+    if ends_at <= Some(tokens.expires_at_ms.min(0)) {
         return None;
     }
     let client = crate::clients::oauth::account_read_client()?;

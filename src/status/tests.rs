@@ -830,6 +830,7 @@ fn account_status_carries_every_codex_field_through_the_snapshot() {
         login_error: Some("refresh_token_reused".into()),
         codex_home: Some("/Users/example/.codex".into()),
         token_sync_pending: true,
+        login_ends_at: Some(1_800_000_000_000),
         banked_resets: None,
         auto_reset: None,
         reset_credits: Some(tcr_status_wire::ResetCredits {
