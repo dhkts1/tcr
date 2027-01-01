@@ -1476,6 +1476,88 @@ a failed mint, so it does not change the exit code.
 
 ---
 
+## `tcr cloud`
+
+Claude cloud machines: the sessions of [claude.ai/code](https://claude.ai/code), each on a
+computer at Anthropic. `tcr cloud` lists, starts, reads and ends them on any account signed in
+for it. A machine is paid by the account that started it and does not go through the proxy, so
+none of this needs a running server.
+
+```
+tcr cloud login
+tcr cloud machines
+tcr cloud start "fix the flaky test" --repo OWNER/REPO
+tcr cloud log ID --follow
+tcr cloud send ID "now open a pull request"
+tcr cloud wait ID... --any
+tcr cloud stop ID
+tcr cloud close ID...
+```
+
+| command | what it does |
+|---|---|
+| `login` | sign an account in through the browser. Separate from `tcr login`: these calls need a scope a pool login does not have. Signing in again replaces that account's sign-in, and its pool login keeps working |
+| `accounts` | each account's machines working (main threads) and open, its starts in the past hour, and when its limit ends |
+| `machines` | the open machines of every account, newest activity first. `--all` adds the closed ones. An account that does not answer is named under the table and the exit code is not 0 |
+| `start "task"` (or `run`) | start a machine, with the repositories of each `--repo`. `--wait` waits when every account is at its limit, `--launcher ID` uses that launcher |
+| `log ID` | one line an event, then the final answer. `--follow` prints until the turn ends, `--limit N` reads that many events (100) |
+| `send ID "text"` | give a machine a message; an idle one wakes with its files and history. `--file F` sends one message a line, each an id, a tab and the text (`-` is standard input), and prints one result a line |
+| `wait ID...` | block until all of them, or with `--any` the first, are finished, then print what each said last. `--timeout` takes `90s` or `1h30m` (30m). One that fails, is closed or needs an answer ends its own wait too |
+| `stop ID` | interrupt the current work. It says stopped only when the machine confirms it, within 30 seconds |
+| `close ID...`, `close --idle` | close machines. `--idle` takes every finished one, shows them and asks; `--yes` does not ask |
+| `environments` | the environments an account can start machines in |
+| `launcher list\|create\|get\|update` | the launchers, below. `update ID --body JSON` sends Anthropic's API that change |
+
+`--account NAME` picks an account, by the name `tcr cloud accounts` shows. Every command but
+`login`, `accounts`, `stop` and `close` takes `--json`.
+
+**An ID** is a whole one (`cse_…` or `session_…`), a claude.ai/code link, or the start of one. A
+start that fits several machines is refused with the list. `send`, `stop`, `close` and `wait` refuse
+a session that runs on somebody's own computer under Remote Control.
+
+**States** are `working`, `helpers running`, `finished`, `needs an answer`, `failed` and `closed`. An idle
+main thread is not a finished machine, because subagents and background commands go on without
+it. `idle (helpers unknown)` means the events tcr read do not settle it; neither `wait` nor
+`close --idle` takes that for finished.
+
+`machines --json` prints an array of `{id, account, launcher, created, last_event, state,
+helpers_running, last_said, started_by, task}`. `helpers_running` is `null` when it is not known,
+`last_said` is cut to 200 characters, and `started_by` is `tcr` or `elsewhere`.
+
+### Which account a start takes
+
+The one with the fewest starts in the past hour, counted from its session list, so machines
+started on claude.ai or by another tool count too. Two organizations of one person share one
+count. Anthropic allows 30 starts an hour from one launcher and 100 from one account. An account
+that answers 429 is left alone until the time it names plus 90 seconds, and the next one is tried.
+
+A machine starts from a **launcher**, which holds its repositories, model and standing prompt. tcr
+keeps one for each account and set of repositories and creates it on first use, with no schedule.
+Anthropic attaches every connector of the account (mail, chat) to a new launcher; tcr clears them,
+and never starts a launcher that has one.
+
+### Exit codes
+
+| code | meaning |
+|---|---|
+| 0 | done |
+| 1 | any other failure, or several different ones |
+| 2 | the command line does not parse |
+| 10 | the machine is closed, or there is none |
+| 11 | the machine is busy: `wait` ran out of time or it needs an answer, or a `stop` was not confirmed |
+| 12 | every account is at its start limit |
+| 13 | no such cloud login, or Anthropic refuses it: run `tcr cloud login` |
+
+### Files
+
+All sit beside the config, readable by their owner only, and move with `--config`.
+`tcr-cloud.json` holds the sign-ins, the starts and the limits. It is not part of `tcr.json`.
+`tcr-cloud-actions.jsonl` gets one line for each start, send, stop and close (`t`, `account`,
+`machine`, `action`, `outcome`), never the text, and keeps 90 days. `tcr-cloud-use.json` is the count
+`tcr status` shows.
+
+---
+
 ## `tcr status`
 
 Probes every account's live quota and prints the fleet.
@@ -1739,6 +1821,23 @@ The plan is learned at login, and backfilled for accounts that logged in before 
 the background quota probe fetches the profile once for any account that has no `organizationType`,
 records it, and writes it to the config. So a fresh checkout shows `null` until each account's first
 probe, not forever.
+
+### The cloud line, and the `cloud` key on `--json`
+
+With at least one [`tcr cloud`](#tcr-cloud) login, the text form ends in one more line:
+
+```
+cloud  3 working, 5 open on 2 accounts
+```
+
+`working` counts the machines whose main thread runs, and `accounts` the logins that answered. One
+that did not answer within 3 seconds is named after the counts, and with none the line is
+`cloud  unknown (reason)`. It never changes the exit code. A count is kept for a minute, because
+TcrBar asks every few seconds. `status` does not renew a sign-in that has run out (they last about
+8 hours); any other `tcr cloud` command does.
+
+`--json` repeats it on every row as `cloud`: `{working, open, accounts}`, and `error` when a login was
+not counted. With no cloud login there is no line and no key, and nothing is asked.
 
 ### The `access` key on `--json`: verification programs and Mythos
 
