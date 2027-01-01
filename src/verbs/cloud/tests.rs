@@ -1725,14 +1725,12 @@ async fn a_machine_started_elsewhere_counts_in_the_table_and_in_the_choice() {
         .out
         .lines()
         .skip(1)
+        .filter_map(|line| line.strip_suffix("tcr cloud login"))
         .map(|line| line.split_whitespace().collect())
         .collect();
     assert_eq!(
         cells,
-        [
-            ["alice", "1", "1", "1", "-", "tcr", "cloud", "login"],
-            ["bob", "0", "0", "0", "-", "tcr", "cloud", "login"]
-        ]
+        [["alice", "1", "1", "1", "-"], ["bob", "0", "0", "0", "-"]]
     );
 
     let reply = bench
