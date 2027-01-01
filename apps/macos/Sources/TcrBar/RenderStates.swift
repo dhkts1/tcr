@@ -185,6 +185,13 @@ enum RenderStates {
             // DEV's one live account, pinned by ``hoverCardFixture(for:)`` and
             // held to the same with-and-without size check as 02b.
             ("15c-parked-group-hover", .loaded(fleet(parkedGroupJSON)), false, nil),
+            // One group holding every state at once, beside a wholly parked and
+            // a wholly live one: closed as the panel first draws it, then open.
+            // See `oneBoxJSON`.
+            ("15d-one-box-per-group", .loaded(fleet(oneBoxJSON)), false, nil),
+            ("15e-one-box-per-group-open", .loaded(fleet(oneBoxJSON)), false, nil),
+            // The longest legend a group can draw. See `widestLegendJSON`.
+            ("15f-widest-group-legend", .loaded(fleet(widestLegendJSON)), false, nil),
             // F2 — the Sessions tab, grouped by account, one row with a
             // tool running and one waiting, plus an unassigned session with
             // no matching Claude Code session file (`sessionsFixture`'s
@@ -1226,7 +1233,7 @@ enum RenderStates {
         // `TCRBAR_DEV_BUILD=1`'s OWN bundle id (`build-tcrbar.sh`'s own
         // comment: "gives a non-shipping build its own identity"), a
         // `UserDefaults` domain the shipping app never reads or writes.
-        // Seeded here, for exactly one scene, rather than threading a new
+        // Seeded here, for the scenes that open a group, rather than threading a new
         // constructor parameter through `FleetView` for a harness-only need:
         // every OTHER scene explicitly clears the key first, so construction
         // order across scenes cannot leak one render's expansion into the
@@ -1234,6 +1241,8 @@ enum RenderStates {
         if scene.name == "15b-parked-group-expanded" {
             UserDefaults.standard.set(
                 ["g:henry-team"], forKey: FleetView.expandedGroupsKey)
+        } else if scene.name == "15e-one-box-per-group-open" {
+            UserDefaults.standard.set(["g:orchard"], forKey: FleetView.expandedGroupsKey)
         } else {
             UserDefaults.standard.removeObject(forKey: FleetView.expandedGroupsKey)
         }
@@ -5030,6 +5039,63 @@ enum RenderStates {
         let ungrouped = account("dave@example.com", quota: "0.08", state: "ok", gate: "ok")
         return
             "[\(parkedLive),\(parkedAndDisabled),\(parkedThird),\(parkedFourth),\(live),\(ungrouped)]"
+    }
+
+    /// `orchard` holds three live accounts, one out of tokens and two parked by
+    /// hand, beside a wholly parked `night-shift` and a wholly live `dev`. Three
+    /// accounts in no group, one in each state, show that the loose rows and
+    /// their band headings stay as they are.
+    private static var oneBoxJSON: String {
+        let colors = ["orchard": "#c79ae8", "night-shift": "#92d188", "dev": "#0a84ff"]
+        func waiting(_ name: String, groups: [String]?) -> String {
+            account(
+                name, quota: "1.0", state: "spent", held: heldFiveHour(inMinutes: 42),
+                fiveHour: "1.0", fiveHourState: "spent", sevenDay: "0.6", sevenDayState: "ok",
+                fiveHourResetInMinutes: 42, sevenDayResetInMinutes: 6_498,
+                groups: groups, groupColors: colors)
+        }
+        // The parked and spent names sort before the live ones, so a box ordered
+        // by name alone would show here.
+        var rows = ["kim", "lee", "mia"].map {
+            account(
+                "\($0)@example.com", quota: "0.22", state: "ok",
+                groups: ["orchard"], groupColors: colors)
+        }
+        rows.append(waiting("bob@example.com", groups: ["orchard"]))
+        rows += ["alice", "carol"].map {
+            account(
+                "\($0)@example.com", quota: "0.31", state: "ok", disabled: true,
+                groups: ["orchard"], groupColors: colors)
+        }
+        rows += ["nia", "oli", "pat"].map {
+            account(
+                "\($0)@example.com", quota: "0.12", state: "ok",
+                groups: ["night-shift"], parkedGroups: ["night-shift"], groupColors: colors)
+        }
+        rows += ["dan", "eve"].map {
+            account(
+                "\($0)@example.com", quota: "0.44", state: "ok",
+                groups: ["dev"], groupColors: colors)
+        }
+        rows.append(account("solo@example.com", quota: "0.08", state: "ok"))
+        rows.append(waiting("sam@example.com", groups: nil))
+        rows.append(account("sid@example.com", quota: "0.2", state: "ok", disabled: true))
+        return "[\(rows.joined(separator: ","))]"
+    }
+
+    /// A group with a 17-letter name and ten accounts in each state: the longest
+    /// legend, and the longest tally a closed group draws under it.
+    private static var widestLegendJSON: String {
+        let group = "warehouse-workers"
+        let colors = [group: "#c79ae8"]
+        let rows = (10...39).map { i in
+            account(
+                "m\(i)@example.com", quota: i < 20 ? "1.0" : "0.2",
+                state: i < 20 ? "spent" : "ok", disabled: i >= 30,
+                held: i < 20 ? heldFiveHour(inMinutes: 42) : "[]",
+                groups: [group], groupColors: colors)
+        }
+        return "[\(rows.joined(separator: ","))]"
     }
 
     /// Real colours for the parked scene: dimming is invisible against the
