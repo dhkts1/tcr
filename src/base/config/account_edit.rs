@@ -258,6 +258,16 @@ fn merge_account(
                         entry.remove(CODEX_SYNC_PENDING_KEY);
                     }
                 }
+                // The terms are the credential's: a login that says none takes the old ones away,
+                // or the row would claim a scope or an end its new token does not have.
+                match account.settled_login_terms(crate::now_ms()) {
+                    Some(terms) => {
+                        entry.insert("loginTerms".to_string(), serde_json::to_value(terms)?);
+                    }
+                    None => {
+                        entry.remove("loginTerms");
+                    }
+                }
                 let present = |entry: &Map<String, Value>, key: &str| matches!(entry.get(key), Some(Value::String(s)) if !s.is_empty());
                 if !present(entry, "accountUuid")
                     && let Some(uuid) = &account.account_uuid

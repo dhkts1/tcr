@@ -3087,6 +3087,10 @@ struct AddAccountRequest {
     /// `add_account_request_carries_the_codex_home` pins it.
     #[serde(default)]
     codex_home: Option<String>,
+    /// What the sign-in was granted ([`config::Account::login_terms`]), named for the same seam
+    /// reason. `add_account_request_carries_the_login_terms` pins it.
+    #[serde(default)]
+    login_terms: Option<config::LoginTerms>,
 }
 
 /// The 200 body of [`ADD_ACCOUNT_PATH`]. Deserializable too — unit 3's CLI
@@ -3282,6 +3286,7 @@ async fn add_account_handler(State(manager): State<Arc<Manager>>, req: Request) 
         egress: config::Egress::Local,
         egress_strict: false,
         codex_home: parsed.codex_home,
+        login_terms: parsed.login_terms,
         extra: serde_json::Map::new(),
     };
     // Captured before the move below: on an ambiguous match this is the ONLY

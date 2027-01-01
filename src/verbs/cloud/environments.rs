@@ -295,8 +295,8 @@ impl Cloud {
             }
         };
         let saved = join_all(
-            file.logins
-                .iter()
+            file.usable()
+                .into_iter()
                 .map(|login| self.setup_of(&file, &login.name)),
         );
         let mac = async {
@@ -306,7 +306,7 @@ impl Cloud {
             Some((login, setup))
         };
         let (saved, mac) = join(saved, mac).await;
-        let names = file.logins.iter().map(|login| login.name.clone());
+        let names = file.usable().into_iter().map(|login| login.name.clone());
         names.zip(saved).chain(mac).collect()
     }
 

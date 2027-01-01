@@ -129,7 +129,12 @@ async fn machine_mode_emits_browser_then_waiting_and_completes_on_the_callback()
     let mut sink = |event: LoginEvent<'_>| {
         collected.lock().expect("sink mutex").push(event.line());
     };
-    let authorized = authorize_and_wait(POOL_GRANT, None, LoginUi::Machine, &mut sink)
+    let page = Page {
+        grant: POOL_GRANT,
+        hint: None,
+        on_enter: OnEnter::Nothing,
+    };
+    let authorized = authorize_and_wait(page, LIVE.wait, LoginUi::Machine, &mut sink)
         .await
         .expect("the fake callback must settle the login");
     browser.await.expect("fake browser task");
@@ -339,12 +344,12 @@ fn the_pool_login_sends_exactly_what_it_always_sent() {
     );
 }
 
-/// The cloud login asks for the session scope and sends no `expires_in` at all: the token
-/// endpoint answers 400 to the two together.
+/// The cloud login asks for the session scope and 30 days: the token endpoint answers 400 to
+/// more beside that scope.
 #[test]
-fn the_cloud_login_asks_for_the_session_scope_and_no_lifetime() {
+fn the_cloud_login_asks_for_the_session_scope_and_thirty_days() {
     let body = exchange_request_body(CLOUD_GRANT, "a-code", "a-verifier", "a-state", "https://cb");
-    assert!(body.get("expires_in").is_none(), "{body}");
+    assert_eq!(body["expires_in"], 30 * 24 * 60 * 60);
     assert_eq!(body["code"], "a-code");
     assert_eq!(
         scope_on_the_authorize_url(CLOUD_GRANT),

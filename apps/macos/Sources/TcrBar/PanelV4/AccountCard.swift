@@ -80,6 +80,8 @@ struct AccountCard<Actions: View>: View {
     /// render's bare card), which draws the button disabled so the row keeps its
     /// shape. See ``CardResetAction``.
     var reset: CardResetAction? = nil
+    /// The re-login ``SignInAgainLink`` starts, on an account whose login ends soon.
+    var onSignIn: () -> Void = {}
     /// The card's visible per-account controls — the actions menu, and the
     /// re-login button on a broken account. A closure so ``AccountCard`` stays
     /// free of the controllers those controls are wired to: they are built from
@@ -324,7 +326,7 @@ struct AccountCard<Actions: View>: View {
                 .foregroundStyle(Tok.ink)
                 .lineLimit(1)
                 .layoutPriority(1)
-            if let domain {
+            if let domain, signInAgain.map({ fits($0, beside: domain) }) ?? true {
                 Text(domain)
                     .font(V4.font(V4.nameSize, .medium))
                     .foregroundStyle(Tok.dim)
@@ -332,7 +334,13 @@ struct AccountCard<Actions: View>: View {
                     .truncationMode(.tail)
                     .layoutPriority(-1)
             }
-            if let plan = drawnPlanName {
+            if let signInAgain {
+                // In the plan's place, so the header keeps its size. Where the two do not fit
+                // together the handle goes, and then a word and the end of the name, never the
+                // day: the name is whole in this row's help.
+                SignInAgainLink(text: signInAgain, account: account.name, action: onSignIn)
+                    .fixedSize()
+            } else if let plan = drawnPlanName {
                 // ABOVE the handle, not below it. Being drawn at all already
                 // means it fits beside a handle shrunk to its floor
                 // (``drawnPlanName``), so the piece that has to give from here
@@ -359,10 +367,20 @@ struct AccountCard<Actions: View>: View {
         // A usage offer rides beside the plan, `Ultra · 2x`, and is what gives way
         // first: a card with no room for both still names its plan.
         let withPromo = account.usagePromo.map { "\(plan) · \($0.label)" }
-        return [withPromo, plan].compactMap { $0 }.first {
-            NameRowFit.drawsPlan(
-                localPart: localPart, domain: domain, plan: $0, available: nameRowWidth,
-                nameSize: V4.nameSize, planSize: V4.muteSize, gap: V4.tabGap)
+        return [withPromo, plan].compactMap { $0 }.first { fits($0, beside: domain) }
+    }
+
+    /// Whether `plan`, or what is said in its place, fits whole beside the name and a handle
+    /// shrunk to its floor.
+    private func fits(_ plan: String, beside domain: String?) -> Bool {
+        NameRowFit.drawsPlan(
+            localPart: localPart, domain: domain, plan: plan, available: nameRowWidth,
+            nameSize: V4.nameSize, planSize: V4.muteSize, gap: V4.tabGap)
+    }
+
+    private var signInAgain: String? {
+        account.signInAgainText().flatMap {
+            fits($0, beside: nil) ? $0 : account.signInAgainText(short: true)
         }
     }
 
@@ -414,23 +432,29 @@ struct AccountCard<Actions: View>: View {
         guard let access = account.access else { return [] }
         var pills: [(text: String, role: V4Pill.Role, help: String)] = []
         if let cvp = access.cyberVerification {
-            pills.append((
-                text: cvp.level.map { "CVP · \($0)" } ?? "CVP",
-                role: .ok,
-                help: ([cvp.name] + cvp.lines).joined(separator: "\n")))
+            pills.append(
+                (
+                    text: cvp.level.map { "CVP · \($0)" } ?? "CVP",
+                    role: .ok,
+                    help: ([cvp.name] + cvp.lines).joined(separator: "\n")
+                ))
         } else if access.programs == nil {
-            pills.append((
-                text: "CVP ?",
-                role: .neutral,
-                help: "Anthropic answered without listing this account's programs, the case "
-                    + "Claude Code's /access shows as \"programs can't be shown\". "
-                    + "It may or may not be in the Cyber Verification Program."))
+            pills.append(
+                (
+                    text: "CVP ?",
+                    role: .neutral,
+                    help: "Anthropic answered without listing this account's programs, the case "
+                        + "Claude Code's /access shows as \"programs can't be shown\". "
+                        + "It may or may not be in the Cyber Verification Program."
+                ))
         }
         let mythos = access.mythosModels
         if !mythos.isEmpty {
-            pills.append((
-                text: "Mythos", role: .ok,
-                help: "Can pick " + mythos.joined(separator: ", ") + "."))
+            pills.append(
+                (
+                    text: "Mythos", role: .ok,
+                    help: "Can pick " + mythos.joined(separator: ", ") + "."
+                ))
         }
         return pills
     }

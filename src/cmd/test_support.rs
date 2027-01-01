@@ -61,6 +61,7 @@ pub(super) fn account_with_groups(name: &str, groups: Option<&[&str]>) -> config
         egress: config::Egress::Local,
         egress_strict: false,
         codex_home: None,
+        login_terms: None,
         extra: serde_json::Map::new(),
     }
 }

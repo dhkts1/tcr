@@ -962,6 +962,7 @@ fn anthropic_rows_serialize_with_no_new_key() {
                 balance: Some("12.50".to_string()),
             }),
             login_error: Some("refresh_token_reused".to_string()),
+            login_ends_at: None,
             codex_home: Some("/Users/example/.codex".to_string()),
             token_sync_pending: true,
             banked_resets: None,

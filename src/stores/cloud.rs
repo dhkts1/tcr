@@ -4,12 +4,16 @@
 //! A file of its own, never part of `tcr.json`: a running server writes the config back from its
 //! own view of it, and an older one would drop these rows.
 //!
+//! A login in `tcr.json` that may have cloud machines, which is what `tcr login` makes, is kept
+//! there alone. It is read along with this file ([`CloudFile::usable`]) and never written here, and
+//! renewing it is the proxy's work.
+//!
 //! Every write goes through [`CloudStore::lock`], which takes an advisory lock and then reads the
-//! file again. A cloud token lives about 8 hours and its refresh token works once, so a process
+//! file again. A cloud token that is renewed lives 8 hours and its refresh token works once, so a process
 //! that refreshed from a copy it read before the lock could spend a token another process had
 //! already rotated, and the login would be dead.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -17,8 +21,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, anyhow, bail};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::base::identity::org_key_of;
+use crate::base::config::{Account, LoginTerms};
+use crate::base::identity::{mint_name, org_key_of};
+use crate::clients::oauth::normalize_expires_at;
 use crate::stores::cache_file::{CacheRead, Layout, read_cache, write_cache};
 
 const VERSION: u32 = 1;
@@ -39,7 +46,7 @@ const SESSION_KEPT_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 /// `usageRetentionDays`.
 const RECORD_KEPT_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 
-/// One account signed in with `tcr cloud login`. No `Debug`: it holds live tokens.
+/// One account signed in for cloud machines. No `Debug`: it holds live tokens.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudLogin {
@@ -53,9 +60,40 @@ pub struct CloudLogin {
     pub refresh_token: String,
     /// Epoch milliseconds.
     pub expires_at: i64,
+    /// Whether it ends at `expires_at`: a sign-in for 30 days, whose refresh token is dead by
+    /// then. One of an older tcr is renewed every 8 hours instead, and does not say how long.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub long_lived: bool,
+    /// Whether Anthropic refused it, or its last renewal. It is asked again all the same.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
+    /// The name of its account in `tcr.json`, for a login that is kept there.
+    #[serde(skip)]
+    pub pool_row: Option<String>,
 }
 
 impl CloudLogin {
+    /// The login of a row of `tcr.json`, if it may have cloud machines. It goes by the row's name.
+    pub fn of_row(row: Account) -> Option<Self> {
+        let terms = row
+            .settled_login_terms(crate::now_ms())
+            .filter(LoginTerms::covers_cloud)?;
+        let expires_at = row.expires_at.map_or_default(normalize_expires_at);
+        Some(Self {
+            name: row.name.clone(),
+            account_uuid: row.account_uuid?,
+            org_uuid: row.org_uuid,
+            org_name: row.org_name,
+            access_token: row.access_token,
+            refresh_token: row.refresh_token.unwrap_or_default(),
+            expires_at,
+            // A token that was renewed before the end is one of 8 hours.
+            long_lived: terms.ends_at.is_some_and(|ends_at| expires_at >= ends_at),
+            refused: false,
+            pool_row: Some(row.name),
+        })
+    }
+
     /// Whether it is a login of this account in this organization.
     pub fn is_of(
         &self,
@@ -66,6 +104,17 @@ impl CloudLogin {
         self.account_uuid == account_uuid
             && org_key_of(self.org_uuid.as_deref(), self.org_name.as_deref())
                 == org_key_of(org_uuid, org_name)
+    }
+
+    /// When it ends, if that is known and within a week or past.
+    pub fn ends_soon(&self, now_ms: i64) -> Option<i64> {
+        let soon = self.expires_at - now_ms <= tcr_status_wire::SIGN_IN_AGAIN_MS;
+        (self.long_lived && soon).then_some(self.expires_at)
+    }
+
+    /// Whether the person has to sign in again for it to go on.
+    pub fn needs_sign_in(&self, now_ms: i64) -> bool {
+        self.refused || self.ends_soon(now_ms).is_some()
     }
 }
 
@@ -152,8 +201,16 @@ pub struct ActionLine {
 #[serde(rename_all = "camelCase")]
 pub struct CloudFile {
     version: u32,
+    /// The logins saved here.
     #[serde(default)]
     pub logins: Vec<CloudLogin>,
+    /// Those of `tcr.json`. One of an account that is saved here too goes by the name it has here.
+    #[serde(skip)]
+    pool: Vec<CloudLogin>,
+    /// Those of the pool that Anthropic refused: the name of the row, and when the login ends,
+    /// which tells it from the one that replaces it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    refused_pool: BTreeMap<String, i64>,
     #[serde(default)]
     pub starts: Vec<Start>,
     /// An account UUID, a launcher id or a [`places_key`], and the epoch millisecond
@@ -178,6 +235,8 @@ impl Default for CloudFile {
         Self {
             version: VERSION,
             logins: Vec::new(),
+            pool: Vec::new(),
+            refused_pool: BTreeMap::new(),
             starts: Vec::new(),
             benched_until: BTreeMap::new(),
             environments: BTreeMap::new(),
@@ -197,12 +256,43 @@ pub fn places_key(account_uuid: &str, org_uuid: Option<&str>, org_name: Option<&
 }
 
 impl CloudFile {
-    /// The saved login called exactly `name`.
-    pub fn login(&self, name: &str) -> anyhow::Result<&CloudLogin> {
-        self.logins
+    /// Every login the verbs can use, one for each account and organization: the one of `tcr.json`
+    /// until it ends or is refused, and else the one saved here.
+    pub fn usable(&self) -> Vec<&CloudLogin> {
+        let now = crate::now_ms();
+        let in_pool = |saved: &CloudLogin| {
+            self.pool
+                .iter()
+                .find(|pool| pool.name == saved.name && pool.expires_at > now && !pool.refused)
+        };
+        let saved = self
+            .logins
             .iter()
+            .map(|saved| in_pool(saved).unwrap_or(saved));
+        let is_saved = |pool: &&CloudLogin| self.logins.iter().any(|one| one.name == pool.name);
+        saved
+            .chain(self.pool.iter().filter(|pool| !is_saved(pool)))
+            .collect()
+    }
+
+    /// The login called exactly `name`, of [`Self::usable`].
+    pub fn login(&self, name: &str) -> anyhow::Result<&CloudLogin> {
+        self.usable()
+            .into_iter()
             .find(|login| login.name == name)
             .ok_or_else(|| NoLogin(format!("no cloud login is called '{name}'")).into())
+    }
+
+    /// Keep that Anthropic refused `login`, unless another has taken its place meanwhile.
+    pub fn note_refused(&mut self, login: &CloudLogin) {
+        if let Some(row) = &login.pool_row {
+            self.refused_pool.insert(row.clone(), login.expires_at);
+            return;
+        }
+        let mut saved = self.logins.iter_mut();
+        if let Some(saved) = saved.find(|one| one.access_token == login.access_token) {
+            saved.refused = true;
+        }
     }
 
     /// Starts in the past hour by the person `account_uuid` names, over all their logins.
@@ -241,7 +331,7 @@ impl CloudFile {
             return name;
         }
         let taken = self.logins.iter().map(|l| l.name.clone()).collect();
-        new.name = crate::base::identity::mint_name(
+        new.name = mint_name(
             &new.name,
             new.org_name.as_deref(),
             new.org_uuid.as_deref(),
@@ -257,6 +347,7 @@ impl CloudFile {
         self.starts
             .retain(|start| start.at_ms > now_ms - START_WINDOW_MS);
         self.benched_until.retain(|_, until| *until > now_ms);
+        self.refused_pool.retain(|_, ends_at| *ends_at > now_ms);
         self.machines
             .retain(|_, machine| machine.at_ms > now_ms - SESSION_KEPT_MS);
         self.tasks
@@ -278,9 +369,54 @@ struct SavedUse {
     cloud: tcr_status_wire::CloudUse,
 }
 
+/// The logins of the config at `path` that may have cloud machines. Where `file` has one of the same
+/// account, they go by its name.
+///
+/// Read off the document and not with [`crate::base::config::load`], which mends what it finds.
+fn pool_logins(path: &Path, file: &CloudFile) -> anyhow::Result<Vec<CloudLogin>> {
+    let saved = &file.logins;
+    let shown = path.display();
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err).with_context(|| format!("reading {shown}")),
+    };
+    // Only the position, as in `CloudStore::read`: serde can quote a token.
+    let document: Value = serde_json::from_str(&text).map_err(|err| {
+        anyhow!(
+            "{shown} is not JSON (line {}, column {})",
+            err.line(),
+            err.column()
+        )
+    })?;
+    let mut taken: HashSet<String> = saved.iter().map(|login| login.name.clone()).collect();
+    let mut logins: Vec<CloudLogin> = Vec::new();
+    let rows = document["accounts"].as_array().into_iter().flatten();
+    for row in rows.filter(|row| row.get("loginTerms").is_some()) {
+        let row: Account = Account::deserialize(row)
+            .map_err(|_| anyhow!("an account in {shown} does not read as one"))?;
+        let Some(mut login) = CloudLogin::of_row(row) else {
+            continue;
+        };
+        let (org_uuid, org_name) = (login.org_uuid.as_deref(), login.org_name.as_deref());
+        let same = saved
+            .iter()
+            .find(|one| one.is_of(&login.account_uuid, org_uuid, org_name));
+        login.refused = file.refused_pool.get(&login.name) == Some(&login.expires_at);
+        login.name = match same {
+            Some(same) => same.name.clone(),
+            None => mint_name(&login.name, org_name, org_uuid, &taken),
+        };
+        taken.insert(login.name.clone());
+        logins.push(login);
+    }
+    Ok(logins)
+}
+
 /// The file beside one config.
 #[derive(Clone)]
 pub struct CloudStore {
+    config_path: PathBuf,
     path: PathBuf,
     record_path: PathBuf,
     use_path: PathBuf,
@@ -310,6 +446,7 @@ impl CloudStore {
     /// The store beside `config_file`.
     pub fn beside(config_file: &Path) -> Self {
         Self {
+            config_path: config_file.to_path_buf(),
             path: crate::base::paths::cloud_file(config_file),
             record_path: crate::base::paths::cloud_record_file(config_file),
             use_path: crate::base::paths::cloud_use_file(config_file),
@@ -318,9 +455,16 @@ impl CloudStore {
         }
     }
 
-    /// The file now. A missing one is an empty one; one that does not read is an error, so the
-    /// credentials in it are never written over.
+    /// The file now, with the logins of the config beside it.
     pub fn read(&self) -> anyhow::Result<CloudFile> {
+        let mut file = self.read_saved()?;
+        file.pool = pool_logins(&self.config_path, &file)?;
+        Ok(file)
+    }
+
+    /// The file itself. A missing one is an empty one; one that does not read is an error, so the
+    /// credentials in it are never written over.
+    fn read_saved(&self) -> anyhow::Result<CloudFile> {
         let path = self.path.display();
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
@@ -475,6 +619,9 @@ mod tests {
             access_token: format!("at-{name}"),
             refresh_token: format!("rt-{name}"),
             expires_at: 1,
+            long_lived: false,
+            refused: false,
+            pool_row: None,
         }
     }
 
@@ -512,6 +659,24 @@ mod tests {
             .map(|l| l.access_token.as_str())
             .collect();
         assert_eq!(tokens, ["at-alice@example.com", "at-new"]);
+    }
+
+    /// A row of an older tcr reads, and a sign-in asks for a new one in its last week.
+    #[test]
+    fn a_login_needs_a_sign_in_when_it_was_refused_or_ends_within_a_week() {
+        const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+        let old = r#"{"name":"a","accountUuid":"u","accessToken":"at","refreshToken":"rt",
+            "expiresAt":1}"#;
+        let mut login: CloudLogin = serde_json::from_str(old).unwrap();
+        assert!(!login.needs_sign_in(0));
+        login.long_lived = true;
+        login.expires_at = 8 * DAY_MS;
+        assert!(!login.needs_sign_in(0));
+        assert_eq!(login.ends_soon(DAY_MS), Some(8 * DAY_MS));
+        assert!(login.needs_sign_in(DAY_MS));
+        login.long_lived = false;
+        login.refused = true;
+        assert!(login.needs_sign_in(0));
     }
 
     /// The record grows by a line, drops what is past its age, and stays its owner's alone.

@@ -701,11 +701,14 @@ impl Cloud {
     /// `reach` says. Whose the login of this Mac is gets asked meanwhile, and then for its lists.
     pub(super) async fn fleet(&self, account: Option<&str>, reach: Reach) -> anyhow::Result<Fleet> {
         let file = self.store.read()?;
-        let (logins, all) = if account.is_some() || file.logins.is_empty() {
+        let (logins, all) = if account.is_some() || file.usable().is_empty() {
             (self.logins(account).await?, false)
         } else {
             (
-                file.logins.iter().map(|one| one.name.clone()).collect(),
+                file.usable()
+                    .into_iter()
+                    .map(|one| one.name.clone())
+                    .collect(),
                 true,
             )
         };

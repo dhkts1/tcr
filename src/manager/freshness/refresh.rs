@@ -261,6 +261,7 @@ impl Manager {
         // A previous POST may have rotated the shared token while auth.json was temporarily
         // unwritable. Retry its guarded publication even when this access token is still valid.
         self.retry_codex_writeback(idx).await;
+        self.note_ended_login(idx, crate::now_ms());
         // Decide whether to refresh and snapshot the access token we intend to
         // replace — all before taking the (async) coalescing lock.
         let Some((refresh_token, access_before)) = self.refresh_plan(idx, force, crate::now_ms())
@@ -297,6 +298,28 @@ impl Manager {
                     .await
             }
         }
+    }
+
+    /// Mark account `idx` as needing a sign-in once its login has reached its fixed end. That was
+    /// known from the start, so nothing is asked and no fault is logged; the row then reads like
+    /// one whose refresh token was refused.
+    fn note_ended_login(&self, idx: usize, now_ms: i64) {
+        {
+            let mut accounts = self
+                .accounts
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(account) = accounts.get_mut(idx).filter(|account| {
+                account.status != AccountStatus::Error
+                    && account.holds_unrenewable_login()
+                    && oauth::is_expired(account.expires_at_ms, now_ms)
+            }) else {
+                return;
+            };
+            account.status = AccountStatus::Error;
+            tracing::info!(account = %account.name, "the login has ended; it needs a new sign-in");
+        }
+        self.grow_error_backoff(idx);
     }
 
     /// The coalescing lock and everything under it. Split out of
@@ -640,6 +663,11 @@ impl Manager {
         // never all carry a just-dead token into an upstream 401 storm.
         let is_expiring_soon = oauth::is_expiring_soon(account.expires_at_ms, now_ms);
         if !(force || is_expired || is_expiring_soon) {
+            return None;
+        }
+        // At a fixed end there is nothing to renew with. Before it, a token upstream refused
+        // (`force`) may still have a refresh token that works.
+        if account.holds_unrenewable_login() && (is_expired || !force) {
             return None;
         }
         // A transient failure stamped a short cooldown to coalesce the batch —

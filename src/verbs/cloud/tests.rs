@@ -14,6 +14,8 @@ use super::*;
 use crate::clients::claude_code_login;
 use crate::test_support::{loopback, stub_upstream};
 
+mod sign_in;
+
 const LIMIT: &str =
     "This scheduled task has been fired too many times in the past hour. Try again in 13m27s.";
 
@@ -416,6 +418,9 @@ impl Bench {
                             access_token: format!("at-{name}"),
                             refresh_token: format!("rt-{name}"),
                             expires_at: crate::now_ms() + 3_600_000,
+                            long_lived: false,
+                            refused: false,
+                            pool_row: None,
                         });
                     }
                 })

@@ -16,6 +16,15 @@ accepts a client-supplied `expires_in` in the JSON body and honours it.
 | scope `user:inference user:profile user:file_upload`, `expires_in: 31536000` | `31536000` (365 d) |
 | all six of tcr's current scopes, `expires_in: 31536000` | HTTP 400 (below) |
 | `grant_type=refresh_token`, `expires_in: 31536000` | `28800`, parameter ignored |
+| scope `user:inference user:profile user:file_upload user:sessions:claude_code`, `expires_in` of 365, 180, 90 or 60 days | HTTP 400 `Invalid expiry for scope` |
+| the same four scopes, `expires_in: 2592000` | `2592000` (30 d), with `refresh_token_expires_in: 2350277` (27.2 d) |
+
+The last two rows were measured 2027-01-01. A refused expiry does not spend the code: the same code
+was accepted afterwards. That 30-day token was answered 200 on the routes for cloud machines
+(triggers, sessions and environment providers). Its refresh token ends before it does, so such a
+login is not renewed: the person signs in again. `tcr login` asks for that one, so one page gives a
+login for messages and for cloud machines, once a month. `tcr login --no-cloud` asks for the year of
+the first row, for messages only.
 
 The 400 names its own cause, which is what makes this searchable rather than guesswork:
 
@@ -26,8 +35,8 @@ The 400 names its own cause, which is what makes this searchable rather than gue
 
 So the restriction is per-scope and the server enumerates the offending scope one at a
 time. `user:inference`, `user:profile` and `user:file_upload` are all compatible with a
-custom lifetime. `user:mcp_servers` is not. `org:create_api_key` and
-`user:sessions:claude_code` were not tested individually, only as part of the failing six.
+custom lifetime. `user:mcp_servers` is not, and `user:sessions:claude_code` is for up to 30 days.
+`org:create_api_key` was not tested individually, only as part of the failing six.
 
 ## Why this matters more than the lifetime
 

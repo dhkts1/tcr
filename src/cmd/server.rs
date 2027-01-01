@@ -190,6 +190,8 @@ pub(crate) async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
         }
     }
 
+    let settled = config.settled_login_terms.clone();
+
     // Spelled out rather than built from `ServeOptions::new`, which is
     // deliberately inert: writing the config back, owning the shared pin cache
     // and signalling whatever holds the port are all things only the BINARY may
@@ -253,6 +255,8 @@ pub(crate) async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
         }
     };
     let bound = handle.addr();
+    // After the bind: a process that stood down must not touch the file another one serves from.
+    handle.manager().save_login_terms(&settled);
 
     // Fan control: a binary-only side effect like the caches above, because
     // `fan.json` is one shared file and the helper takes one holder. Started

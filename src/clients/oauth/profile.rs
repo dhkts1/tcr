@@ -9,7 +9,7 @@ pub const PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 /// optional so a partial or failed fetch degrades gracefully: `email` names the
 /// account (falls back to a prompt when absent) and `account_uuid`/`org_uuid`/
 /// `org_name` key the account's identity so multi-org logins stay distinct.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Profile {
     pub(crate) email: Option<String>,
     pub(crate) account_uuid: Option<String>,
@@ -149,11 +149,16 @@ pub fn account_read_client() -> Option<reqwest::Client> {
 /// so the caller can still prompt for a name and login without org info. Serde
 /// ignores unknown fields, so extra profile keys are harmless.
 ///
-/// Builds its own client, because login calls it once per process. A caller that
+/// Builds its own client, because login calls it once per sign-in. A caller that
 /// reads repeatedly holds an [`account_read_client`] and calls [`fetch_profile_at`].
 pub async fn fetch_profile(access_token: &str) -> Profile {
+    fetch_profile_from(PROFILE_URL, access_token).await
+}
+
+/// [`fetch_profile`] from an explicit profile URL (for tests).
+pub async fn fetch_profile_from(url: &str, access_token: &str) -> Profile {
     match account_read_client() {
-        Some(client) => fetch_profile_at(&client, PROFILE_URL, access_token).await,
+        Some(client) => fetch_profile_at(&client, url, access_token).await,
         None => Profile::default(),
     }
 }

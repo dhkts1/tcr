@@ -76,6 +76,8 @@ struct AccountsTabV4<Menu: View, Actions: View>: View {
     /// none. Every card host passes the same closure, so the tall card, the kept-open
     /// card and the floating one spend a reset the same way.
     var reset: (Account) -> CardResetAction? = { _ in nil }
+    /// Signs an account in again, from its own ``SignInAgainLink``.
+    var onSignIn: (Account) -> Void = { _ in }
     /// The row's own actions, as a context menu — the SECOND route to them,
     /// from the one definition in ``AccountRow``.
     @ViewBuilder var menu: (Account) -> Menu
@@ -260,7 +262,7 @@ struct AccountsTabV4<Menu: View, Actions: View>: View {
                 snapshotMode: snapshotMode,
                 lit: litAccount == row.account.id,
                 namesProvider: fleet.holdsCodex,
-                reset: reset(row.account)
+                reset: reset(row.account), onSignIn: { onSignIn(row.account) }
             ) {
                 actions(row.account)
             } menu: {
@@ -305,7 +307,8 @@ struct AccountsTabV4<Menu: View, Actions: View>: View {
                         account: row.account, now: now, isControl: row.isControl,
                         snapshotMode: snapshotMode, nameWidth: nameWidth,
                         namesProvider: fleet.holdsCodex,
-                        labelWidth: fit.labelWidth, barWidth: fit.barWidth
+                        labelWidth: fit.labelWidth, barWidth: fit.barWidth,
+                        onSignIn: { onSignIn(row.account) }
                     ) { menu(row.account) }
                     RowNotices(notices: notices(row.account))
                 }
@@ -317,7 +320,8 @@ struct AccountsTabV4<Menu: View, Actions: View>: View {
                     WaitingLineRow(
                         row: row, now: now, snapshotMode: snapshotMode,
                         namesProvider: fleet.holdsCodex,
-                        liveNameWidth: waiting ? nil : nameWidth
+                        liveNameWidth: waiting ? nil : nameWidth,
+                        onSignIn: { onSignIn(row.account) }
                     ) { menu(row.account) }
                     RowNotices(notices: notices(row.account))
                 }
@@ -430,7 +434,7 @@ struct AccountsTabV4<Menu: View, Actions: View>: View {
                 else { return }
                 onSetExit(row.account.name, current.route, must)
             },
-            reset: reset(row.account)
+            reset: reset(row.account), onSignIn: { onSignIn(row.account) }
         ) {
             actions(row.account)
         }

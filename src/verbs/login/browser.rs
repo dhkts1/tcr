@@ -6,11 +6,11 @@ use super::*;
 
 /// Authorize endpoint.
 pub const AUTHORIZE_URL: &str = "https://claude.ai/oauth/authorize";
-/// OAuth scopes requested at login. Narrowed from six scopes to the three the token endpoint will grant a custom `expires_in`
-/// for. `org:create_api_key`, `user:sessions:claude_code` and
-/// `user:mcp_servers` are dropped: requesting any of them alongside a
-/// custom `expires_in` gets HTTP 400 `Custom expires_in not allowed for
-/// scope 'user:mcp_servers'` — measured against the live endpoint,
+/// OAuth scopes requested at login. Narrowed from six scopes to the three the token endpoint
+/// grants a year for. `org:create_api_key`, `user:sessions:claude_code` and
+/// `user:mcp_servers` are dropped: a year asked for with all six gets HTTP 400 `Custom expires_in
+/// not allowed for scope 'user:mcp_servers'`, and with `user:sessions:claude_code` alone beside the
+/// three, `Invalid expiry for scope` — measured against the live endpoint,
 /// `docs/design/long-lived-tokens.md` ("The finding" / "A reduced scope set
 /// loses nothing tcr uses"). `user:profile` is kept because `rate_limit_tier`
 /// is not in the token response, so `fetch_profile` still needs it.
@@ -22,26 +22,68 @@ pub const OAUTH_SCOPES: &str = "user:inference user:profile user:file_upload";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct LoginGrant {
     pub(super) scopes: &'static str,
-    /// `None` leaves `expires_in` out of the body, and the server picks (8 hours, measured).
-    pub(super) expires_in: Option<u64>,
+    /// Seconds. The server picks 8 hours when the body names none (measured).
+    pub(super) expires_in: u64,
 }
 
-/// The pool login, `tcr login`: a year-long token.
+/// A login for messages alone, `tcr login --no-cloud`: a year-long token.
 pub(super) const POOL_GRANT: LoginGrant = LoginGrant {
     scopes: OAUTH_SCOPES,
-    expires_in: Some(LOGIN_TOKEN_LIFETIME_SECS),
+    expires_in: LOGIN_TOKEN_LIFETIME_SECS,
 };
 
-/// The cloud login, `tcr cloud login`. The launcher routes refuse a pool login (401
-/// `oauth_scope_insufficient`): they need `user:sessions:claude_code`, which the token endpoint
-/// grants only without a custom `expires_in`. Measured 2027-01-01.
+/// A login for messages and for cloud machines: `tcr login`, and `tcr cloud login`. The routes for
+/// machines ask for `user:sessions:claude_code`, beside which the token endpoint grants 30 days and
+/// answers 400 `Invalid expiry for scope` to 60 and more. Measured 2027-01-01,
+/// `docs/design/long-lived-tokens.md`. Its refresh token ends some days before that, so it is never
+/// renewed: the person signs in once a month.
 pub(super) const CLOUD_GRANT: LoginGrant = LoginGrant {
     scopes: "user:inference user:profile user:file_upload user:sessions:claude_code",
-    expires_in: None,
+    expires_in: CLOUD_TOKEN_LIFETIME_SECS,
 };
+
+/// Thirty days: the most [`CLOUD_GRANT`]'s scopes are granted.
+pub(super) const CLOUD_TOKEN_LIFETIME_SECS: u64 = 2_592_000;
 
 /// Overall login timeout: the callback server waits two minutes.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Where a sign-in is exchanged and named, and how long each of its pages waits.
+#[derive(Clone, Copy)]
+pub(super) struct SignInServer<'a> {
+    pub(super) token_url: &'a str,
+    pub(super) profile_url: &'a str,
+    pub(super) wait: Duration,
+}
+
+/// Anthropic's own. A test names a fake.
+pub(super) const LIVE: SignInServer<'static> = SignInServer {
+    token_url: TOKEN_ENDPOINT,
+    profile_url: PROFILE_URL,
+    wait: LOGIN_TIMEOUT,
+};
+
+/// One page in the browser.
+#[derive(Clone, Copy)]
+pub(super) struct Page<'a> {
+    pub(super) grant: LoginGrant,
+    /// The address to fill in (see [`build_login_flow`]).
+    pub(super) hint: Option<&'a str>,
+    pub(super) on_enter: OnEnter,
+}
+
+/// What an empty line typed at a page does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OnEnter {
+    Nothing,
+    /// The page is left out, as [`LeftOut`].
+    LeavesOut,
+}
+
+/// The person pressed Enter at a page that can be given up.
+#[derive(Debug, thiserror::Error)]
+#[error("left out")]
+pub(crate) struct LeftOut;
 
 /// PKCE + CSRF material for one login attempt, produced by the `oauth2` crate.
 /// Holds the plaintext `verifier` and `state` secrets we replay at the manual
@@ -234,25 +276,66 @@ async fn run_callback_server(
     }
 }
 
-/// Fallback path: accept a pasted callback URL or raw code from stdin. Empty
-/// lines keep waiting; a full URL has its `state` validated (reject on
+type TypedLine = oneshot::Receiver<std::io::Result<String>>;
+
+/// The line being read from stdin. A read cannot be called off, so a page that the browser
+/// settled leaves its read behind, and the next page goes on with it: a second read would get
+/// only the line after the one typed.
+static TYPED: tokio::sync::Mutex<Option<TypedLine>> = tokio::sync::Mutex::const_new(None);
+
+/// Read one line on a thread of its own, which the end of the process does not wait for.
+fn read_line() -> TypedLine {
+    let (send, line) = oneshot::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let read = std::io::stdin().read_line(&mut text).map(|_| text);
+        if send.send(read).is_err() {
+            tracing::debug!("nobody waits for the typed line");
+        }
+    });
+    line
+}
+
+/// Fallback path: accept a pasted callback URL or raw code from stdin. An empty
+/// line does what `on_enter` says; a full URL has its `state` validated (reject on
 /// mismatch) exactly like the callback. On a non-TTY / EOF stdin, this never
 /// settles so the browser callback or the timeout wins (mirrors the JS
 /// `isTTY` guard).
-async fn read_stdin_code(expected_state: &str) -> anyhow::Result<String> {
-    eprint!("Paste authorization code here (or wait for browser callback): ");
+async fn read_stdin_code(expected_state: &str, on_enter: OnEnter) -> anyhow::Result<String> {
+    eprint!(
+        "{}",
+        match on_enter {
+            OnEnter::Nothing => "Paste authorization code here (or wait for browser callback): ",
+            OnEnter::LeavesOut =>
+                "Paste authorization code here (or wait for browser callback; Enter leaves this \
+                 page out): ",
+        }
+    );
     std::io::stderr().flush().log_debug("flushing the prompt");
 
-    let mut reader = BufReader::new(tokio::io::stdin());
+    let mut typed = TYPED.lock().await;
+    // A line that is there already was typed at the page before.
+    let is_old = typed
+        .as_mut()
+        .is_some_and(|line| !matches!(line.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+    if is_old {
+        *typed = None;
+    }
     loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
-        if read == 0 {
+        let line = typed
+            .get_or_insert_with(read_line)
+            .await
+            .context("the read of stdin stopped")??;
+        *typed = None;
+        if line.is_empty() {
             // EOF (piped/closed stdin): never settle from here.
             std::future::pending::<()>().await;
         }
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            if on_enter == OnEnter::LeavesOut {
+                return Err(LeftOut.into());
+            }
             continue;
         }
         // A pasted callback URL: validate state, extract code.
@@ -275,7 +358,7 @@ async fn read_stdin_code(expected_state: &str) -> anyhow::Result<String> {
 }
 
 /// Wait for the authorization code from whichever source arrives first — the
-/// browser callback or a manual stdin paste — bounded by the 2-minute timeout.
+/// browser callback or a manual stdin paste — bounded by `wait`, two minutes.
 /// In [`LoginUi::Machine`] the stdin branch is not merely inert, it is not
 /// constructed: a GUI parent's child process has a pipe (or `/dev/null`) on
 /// stdin, and `read_stdin_code`'s first act is an `eprint!` prompt to a human
@@ -284,18 +367,20 @@ async fn read_stdin_code(expected_state: &str) -> anyhow::Result<String> {
 async fn wait_for_code(
     listener: TcpListener,
     expected_state: &str,
+    on_enter: OnEnter,
+    wait: Duration,
     ui: LoginUi,
 ) -> anyhow::Result<String> {
     if !ui.reads_stdin() {
         return tokio::select! {
             result = run_callback_server(listener, expected_state) => result,
-            () = tokio::time::sleep(LOGIN_TIMEOUT) => Err(anyhow!("Login timed out after 2 minutes")),
+            () = tokio::time::sleep(wait) => Err(anyhow!("Login timed out after 2 minutes")),
         };
     }
     tokio::select! {
         result = run_callback_server(listener, expected_state) => result,
-        result = read_stdin_code(expected_state) => result,
-        () = tokio::time::sleep(LOGIN_TIMEOUT) => Err(anyhow!("Login timed out after 2 minutes")),
+        result = read_stdin_code(expected_state, on_enter) => result,
+        () = tokio::time::sleep(wait) => Err(anyhow!("Login timed out after 2 minutes")),
     }
 }
 
@@ -319,18 +404,15 @@ pub(super) fn exchange_request_body(
     state: &str,
     redirect_uri: &str,
 ) -> serde_json::Value {
-    let mut body = serde_json::json!({
+    serde_json::json!({
         "code": code,
         "state": state,
         "grant_type": "authorization_code",
         "client_id": CLIENT_ID,
         "redirect_uri": redirect_uri,
         "code_verifier": verifier,
-    });
-    if let Some(expires_in) = grant.expires_in {
-        body["expires_in"] = expires_in.into();
-    }
-    body
+        "expires_in": grant.expires_in,
+    })
 }
 
 /// Exchange the authorization code for tokens (`POST {TOKEN_ENDPOINT}`).
@@ -340,7 +422,11 @@ pub(super) fn exchange_request_body(
 /// a JSON body with `Content-Type: application/json`, not the RFC 6749 form-encoding oauth2 emits, and it echoes `state`
 /// in the body. Uses a `.no_proxy()` client so an ambient `HTTPS_PROXY` cannot
 /// swallow the request.
-async fn exchange_code(grant: LoginGrant, authorized: &Authorized) -> anyhow::Result<Exchanged> {
+async fn exchange_code(
+    token_url: &str,
+    grant: LoginGrant,
+    authorized: &Authorized,
+) -> anyhow::Result<Exchanged> {
     let Authorized {
         flow,
         redirect_uri,
@@ -353,7 +439,7 @@ async fn exchange_code(grant: LoginGrant, authorized: &Authorized) -> anyhow::Re
         .context("build OAuth token-exchange client")?;
 
     let response = client
-        .post(TOKEN_ENDPOINT)
+        .post(token_url)
         .header("Content-Type", "application/json")
         .header("Accept", OAUTH_ACCEPT)
         .header("User-Agent", OAUTH_USER_AGENT)
@@ -473,8 +559,8 @@ pub(super) struct Authorized {
 /// The two modes differ in exactly two places, both here: who opens the
 /// browser, and whether the progress is prose or JSON.
 pub(super) async fn authorize_and_wait(
-    grant: LoginGrant,
-    hint: Option<&str>,
+    page: Page<'_>,
+    wait: Duration,
     ui: LoginUi,
     emit: &mut dyn FnMut(LoginEvent<'_>),
 ) -> anyhow::Result<Authorized> {
@@ -486,7 +572,7 @@ pub(super) async fn authorize_and_wait(
     let redirect_uri = format!("http://localhost:{callback_port}/callback");
 
     // PKCE + CSRF state + authorize URL, built by the oauth2 crate.
-    let flow = build_login_flow(grant, &redirect_uri, hint)?;
+    let flow = build_login_flow(page.grant, &redirect_uri, page.hint)?;
     match ui {
         LoginUi::Terminal => {
             println!("Opening browser for authentication...");
@@ -499,7 +585,7 @@ pub(super) async fn authorize_and_wait(
     }
     emit(LoginEvent::Waiting);
 
-    let code = wait_for_code(listener, &flow.state, ui).await?;
+    let code = wait_for_code(listener, &flow.state, page.on_enter, wait, ui).await?;
     Ok(Authorized {
         flow,
         redirect_uri,
@@ -507,21 +593,44 @@ pub(super) async fn authorize_and_wait(
     })
 }
 
-/// The browser sign-in and the code exchange, for either grant. Nothing is saved here.
-async fn sign_in(grant: LoginGrant, hint: Option<&str>, ui: LoginUi) -> anyhow::Result<Exchanged> {
-    let authorized = authorize_and_wait(grant, hint, ui, &mut |event| ui.emit(event)).await?;
+/// The browser sign-in and the code exchange, for either grant, and whose account it is.
+/// Nothing is saved here.
+pub(super) async fn sign_in(
+    server: SignInServer<'_>,
+    page: Page<'_>,
+    ui: LoginUi,
+    emit: &mut dyn FnMut(LoginEvent<'_>),
+) -> anyhow::Result<SignedIn> {
+    let authorized = authorize_and_wait(page, server.wait, ui, emit).await?;
     ui.say("Exchanging authorization code for tokens...");
-    exchange_code(grant, &authorized).await
-}
-
-/// The sign-in behind `tcr cloud login`: the credential, and whose it is. The caller
-/// ([`crate::verbs::cloud`]) saves it in its own file, never in the config.
-pub(crate) async fn cloud_sign_in() -> anyhow::Result<(Tokens, Profile)> {
-    let Exchanged { tokens, identity } = sign_in(CLOUD_GRANT, None, LoginUi::Terminal).await?;
-    let profile = fetch_profile(&tokens.access_token)
+    let Exchanged { tokens, identity } =
+        exchange_code(server.token_url, page.grant, &authorized).await?;
+    // A failed profile fetch still names the account, from the exchange response.
+    let profile = fetch_profile_from(server.profile_url, &tokens.access_token)
         .await
         .or_exchange_identity(identity);
-    Ok((tokens, profile))
+    let terms =
+        config::LoginTerms::granted(page.grant.scopes, tokens.expires_at_ms, crate::now_ms());
+    Ok(SignedIn {
+        tokens,
+        profile,
+        terms,
+    })
+}
+
+/// What `tcr login` was asked for, beside the config it writes.
+#[derive(Clone, Copy, Default)]
+pub struct LoginOptions<'a> {
+    /// Override a refusal of the login guard.
+    pub force: bool,
+    /// The row to sign in again.
+    pub account: Option<&'a str>,
+    /// The name to save under.
+    pub name: Option<&'a str>,
+    /// Whether the login is for cloud machines too ([`CLOUD_GRANT`]), and not for messages alone.
+    pub cloud: bool,
+    /// Whether Enter at the terminal gives the page up, as [`LeftOut`].
+    pub can_leave_out: bool,
 }
 
 /// Run the full browser OAuth login and persist the account. Returns the
@@ -537,13 +646,32 @@ pub(crate) async fn cloud_sign_in() -> anyhow::Result<(Tokens, Profile)> {
 /// server owns the write with its own current state, so the window above
 /// does not exist on that path at all. Detection is read-only; the server is
 /// never signalled.
+///
+/// With [`LoginOptions::cloud`] the one login serves messages and cloud machines, for 30 days. It
+/// never takes the place of a login that serves messages for longer (`held_longer`).
 pub async fn login(
     config_path: &Path,
-    force: bool,
-    account: Option<&str>,
-    name_override: Option<&str>,
+    options: LoginOptions<'_>,
     ui: LoginUi,
 ) -> anyhow::Result<String> {
+    login_at(LIVE, config_path, options, ui, &mut |event| ui.emit(event)).await
+}
+
+/// [`login`] against an explicit server and event sink (for tests).
+pub(super) async fn login_at(
+    server: SignInServer<'_>,
+    config_path: &Path,
+    options: LoginOptions<'_>,
+    ui: LoginUi,
+    emit: &mut dyn FnMut(LoginEvent<'_>),
+) -> anyhow::Result<String> {
+    let LoginOptions {
+        force,
+        account,
+        name: name_override,
+        cloud,
+        can_leave_out,
+    } = options;
     ui.install();
     let route = admit_login(config_path, force, LoginCommand::Browser)
         .await?
@@ -577,30 +705,65 @@ pub async fn login(
         None => None,
     };
 
-    let Exchanged { tokens, identity } = sign_in(POOL_GRANT, hint.as_deref(), ui).await?;
+    let page = Page {
+        grant: if cloud { CLOUD_GRANT } else { POOL_GRANT },
+        hint: hint.as_deref(),
+        on_enter: if can_leave_out {
+            OnEnter::LeavesOut
+        } else {
+            OnEnter::Nothing
+        },
+    };
+    let SignedIn {
+        tokens,
+        profile,
+        terms,
+    } = sign_in(server, page, ui, emit).await?;
 
     // Load the existing config once (missing file → empty default; a corrupt
     // file surfaces as an error so login never clobbers it with defaults).
     let config = load_or_default(config_path)?;
+    if let Some(query) = account {
+        assert_requested_identity(&config, query, &profile)?;
+    }
+    let held = if cloud {
+        held_longer(server, &config, &profile, &tokens).await
+    } else {
+        None
+    };
+    if let Some(row) = held {
+        let notice = keep_for_messages(config_path, row, tokens, profile, &terms).await?;
+        // Handed back as it is, so that a running proxy that gave the account up takes it again.
+        let saved = finish_login_account(config_path, route, &config, row.clone()).await?;
+        ui.say(&notice);
+        emit(LoginEvent::Notice { text: &notice });
+        emit(LoginEvent::Saved { account: &saved });
+        return Ok(saved);
+    }
+    let moved = if cloud {
+        None
+    } else {
+        keep_for_machines(server, config_path, &config, &profile).await?
+    };
 
-    // Fetch the account+org identity, then MINT a name for it. A failed
-    // profile fetch still names the row from the exchange response.
-    let profile = fetch_profile(&tokens.access_token)
-        .await
-        .or_exchange_identity(identity);
     let name = mint_login_name(&config, &profile, account, name_override, ui)?;
-
-    let saved = finish_login_checked(
-        config_path,
-        route,
-        &config,
-        &name,
-        &tokens,
-        profile,
-        account,
-    )
-    .await?;
-    ui.emit(LoginEvent::Saved { account: &saved });
+    let end = terms.ends_at;
+    let row = Account {
+        login_terms: Some(terms),
+        ..claude_login_row(&name, &tokens, &profile)
+    };
+    let saved = finish_login_account(config_path, route, &config, row).await?;
+    if let Some(moved) = &moved {
+        ui.say(moved);
+        emit(LoginEvent::Notice { text: moved });
+    }
+    if let Some(end) = end {
+        ui.say(&format!(
+            "This login ends on {}. `tcr login --account {saved}` signs it in again.",
+            day_of(end)
+        ));
+    }
+    emit(LoginEvent::Saved { account: &saved });
     Ok(saved)
 }
 

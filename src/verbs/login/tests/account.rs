@@ -316,9 +316,10 @@ async fn a_relogin_of_a_codex_row_is_refused_before_the_browser_opens() {
         Duration::from_secs(5),
         login(
             &path,
-            false,
-            Some("bob@example.com/codex"),
-            None,
+            LoginOptions {
+                account: Some("bob@example.com/codex"),
+                ..LoginOptions::default()
+            },
             LoginUi::Machine,
         ),
     )

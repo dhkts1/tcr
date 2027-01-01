@@ -17,7 +17,7 @@ use super::claude_code_login::ClaudeCodeLogin;
 use super::oauth::{ProfileFetchError, is_expired, try_fetch_profile_at};
 
 /// What a login must be allowed to do before Anthropic's cloud routes take it.
-const SCOPE: &str = "user:sessions:claude_code";
+const SCOPE: &str = crate::base::config::CLOUD_SCOPE;
 
 const PROFILE_PATH: &str = "/api/oauth/profile";
 

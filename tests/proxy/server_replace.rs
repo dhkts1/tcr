@@ -829,11 +829,27 @@ fn a_stand_down_flushes_its_log_and_a_taken_handoff_socket_still_serves() {
 #[test]
 fn replace_against_an_embedded_proxy_prints_the_stand_down_marker() {
     let home = scratch_home();
+    let output = stood_down(home.path(), true);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(tcr::stores::singleton::INCUMBENT_MARKER),
+        "--replace against an embedded proxy must print the stand-down marker; status {}, \
+         stderr: {stderr}",
+        output.status
+    );
+    assert!(
+        stderr.contains("served from inside its host application"),
+        "the line must name the embedded host, not offer --replace; stderr: {stderr}"
+    );
+}
+
+/// What `tcr server` over `home` says when a proxy is there already.
+fn stood_down(home: &Path, replace: bool) -> std::process::Output {
     // This test process plays the embedded host: it holds the port and claims it.
     let held = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = held.local_addr().unwrap().port();
     let owner_dir = tcr::base::paths::cache_dir_in(&tcr::base::paths::Roots {
-        home: Some(home.path().to_path_buf()),
+        home: Some(home.to_path_buf()),
         xdg_cache_home: None,
     })
     .affinity_file()
@@ -853,36 +869,80 @@ fn replace_against_an_embedded_proxy_prints_the_stand_down_marker() {
     .unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_tcr"))
-        .args([
-            "server",
-            "--headless",
-            "--replace",
-            "--port",
-            &port.to_string(),
-            "--config",
-        ])
-        .arg(home.path().join("config.json"))
+        .args(["server", "--headless", "--port", &port.to_string()])
+        .args(replace.then_some("--replace"))
+        .arg("--config")
+        .arg(home.join("config.json"))
         .env_clear()
-        .env("HOME", home.path())
+        .env("HOME", home)
         .env("PATH", "/usr/bin:/bin")
-        .env(
-            "TCR_CLAUDE_CODE_CREDENTIALS",
-            home.path().join("no-login.json"),
-        )
-        .env(tcr::stores::restart::DIR_TEST_ENV, restart_dir(home.path()))
+        .env("TCR_CLAUDE_CODE_CREDENTIALS", home.join("no-login.json"))
+        .env(tcr::stores::restart::DIR_TEST_ENV, restart_dir(home))
         .stdin(Stdio::null())
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains(tcr::stores::singleton::INCUMBENT_MARKER),
-        "--replace against an embedded proxy must print the stand-down marker; status {}, \
-         stderr: {stderr}",
-        output.status
-    );
-    assert!(
-        stderr.contains("served from inside its host application"),
-        "the line must name the embedded host, not offer --replace; stderr: {stderr}"
-    );
     drop(held);
+    output
+}
+
+/// A config with a login whose end the file does not say, a row that is set aside, and keys no
+/// build knows. It has a request key, which a first start makes. The accounts are disabled and
+/// nothing is probed, so nothing is asked of Anthropic.
+fn config_without_ends(ends: i64) -> serde_json::Value {
+    serde_json::json!({
+        "proxy": { "port": 0, "requestKey": "3".repeat(64) }, "claudeCodeImport": false,
+        "quotaProbeSeconds": 0, "warmupSeconds": 0,
+        "pacing": { "unknown": 1 }, "accountThrottle": { "minSpacingMs": 5, "unknown": 2 },
+        "fleetThrottle": { "unknown": 3 }, "unknown": { "a": [1, null] },
+        "accounts": [
+            { "name": "alice@example.com", "accessToken": "at-alice", "refreshToken": "rt-alice",
+              "expiresAt": ends, "disabled": true, "unknown": 4 },
+            { "name": "key", "type": "apikey", "apiKey": "made-up" },
+            { "name": "bob@example.com", "accessToken": "at-bob", "refreshToken": "rt-bob",
+              "expiresAt": ends, "disabled": true,
+              "loginTerms": { "scopes": "user:inference", "endsAt": ends, "unknown": 5 } },
+        ],
+    })
+}
+
+fn in_200_days() -> i64 {
+    let now = std::time::SystemTime::now();
+    let now = now.duration_since(std::time::UNIX_EPOCH).unwrap();
+    i64::try_from(now.as_millis()).unwrap() + 200 * 24 * 60 * 60 * 1000
+}
+
+/// A process that finds a proxy there has no business in the file that one serves from.
+#[test]
+fn a_stand_down_leaves_the_config_as_it_was() {
+    let home = scratch_home();
+    let path = home.path().join("config.json");
+    std::fs::write(&path, config_without_ends(in_200_days()).to_string()).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    for replace in [false, true] {
+        let output = stood_down(home.path(), replace);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(tcr::stores::singleton::INCUMBENT_MARKER),
+            "it must stand down: {stderr}"
+        );
+        assert!(std::fs::read(&path).unwrap() == before, "replace={replace}");
+    }
+}
+
+/// One that serves writes down when a login ends, and changes nothing else.
+#[test]
+fn a_start_writes_when_the_logins_end_and_nothing_else() {
+    let home = scratch_home();
+    let path = home.path().join("config.json");
+    let ends = in_200_days();
+    let mut expected = config_without_ends(ends);
+    std::fs::write(&path, expected.to_string()).unwrap();
+    let mut proxy = Proxy::spawn(home.path(), 0, false);
+    proxy.ready();
+    expected["accounts"][0]["loginTerms"] = serde_json::json!({ "endsAt": ends });
+    let now = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&now).unwrap(),
+        expected
+    );
 }

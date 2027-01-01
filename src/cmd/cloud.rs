@@ -55,12 +55,12 @@ enum CloudAction {
     Stop(StopArgs),
     /// Close machines.
     Close(CloseArgs),
-    /// Sign an account in through the browser for cloud machines. Separate from
-    /// `tcr login`, and signing in again replaces that account's sign-in.
+    /// Sign an account in through the browser for cloud machines alone. `tcr login` does it
+    /// for messages too. Signing in again replaces that account's sign-in.
     Login(LoginArgs),
     /// List the accounts signed in for cloud machines, with their machines and limits. The
     /// one Claude Code is signed in with on this Mac is among them without a sign-in here.
-    Accounts(LoginArgs),
+    Accounts(AccountsArgs),
     /// List the environments an account can start machines in, and the one its new
     /// launchers use.
     Environments(ReadArgs),
@@ -71,9 +71,21 @@ enum CloudAction {
     Launcher(LauncherArgs),
 }
 
-/// `login` and `accounts`: where the sign-ins are.
+/// `login`: where the sign-ins are, and for whom.
 #[derive(clap::Args)]
 struct LoginArgs {
+    #[command(flatten)]
+    config: ConfigFile,
+    /// Sign in each Claude account of the pool that has no login for cloud machines, or one
+    /// that ends within a week or was refused. One page each, as `tcr login --account` opens it;
+    /// Enter leaves one out.
+    #[arg(long)]
+    all: bool,
+}
+
+/// `accounts`: where the sign-ins are.
+#[derive(clap::Args)]
+struct AccountsArgs {
     #[command(flatten)]
     config: ConfigFile,
 }
@@ -412,6 +424,10 @@ async fn act(args: CloudArgs) -> anyhow::Result<()> {
             cloud(&a.config)?
                 .close(&a.ids, a.account.as_deref())
                 .await?
+        }
+        CloudAction::Login(a) if a.all => {
+            let say = |line: &str| eprintln!("{line}");
+            cloud(&a.config)?.login_all(&a.config.path(), say).await?
         }
         CloudAction::Login(a) => cloud(&a.config)?.login().await?,
         CloudAction::Accounts(a) => cloud(&a.config)?.accounts().await?,

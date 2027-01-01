@@ -648,7 +648,8 @@ whatever it finds.
 
 ## `tcr login`
 
-Runs the browser OAuth flow and adds the resulting account to the pool. With `--codex` it signs
+Runs the browser OAuth flow and adds the resulting account to the pool. The login serves messages and
+[cloud machines](#tcr-cloud), and lasts 30 days ([below](#how-long-a-login-lasts)). With `--codex` it signs
 in a Codex account instead, by running `codex login` in a folder of tcr's own; with `--from-codex`
 it imports the login the `codex` CLI already holds.
 
@@ -657,6 +658,7 @@ it imports the login the `codex` CLI already holds.
 | `--config <path>` | path | `~/.config/tcr.json` | config to write into |
 | `--force` | bool | `false` | override a refusal and write the config file anyway — never overrides a confirmed live route or a rejected api-key |
 | `--account <name>` | string | none | re-login a specific existing account, and refuse to write anything unless the identity that comes back resolves to it. A Codex account is refused, before anything runs, without `--codex` or `--from-codex` |
+| `--no-cloud` | bool | `false` | a login for messages only, which lasts a year. Refused together with `--token`, `--from-claude-code`, `--codex` or `--from-codex` |
 | `--token` | bool | `false` | add an account from a `claude setup-token` credential instead of the browser flow — see below |
 | `--from-claude-code` | bool | `false` | add an account from the login the `claude` CLI on this machine already holds, instead of the browser flow — see below. A first run does this by itself |
 | `--from-codex` | bool | `false` | add a Codex account from the login the `codex` CLI on this machine already holds — see below. Refused together with `--token` or `--from-claude-code` |
@@ -664,6 +666,37 @@ it imports the login the `codex` CLI already holds.
 | `--codex-home <dir>` | path | none | read `<dir>/auth.json` instead of `$CODEX_HOME/auth.json`; accepted only with `--from-codex` |
 | `--name <name>` | string | none | name this account explicitly instead of letting `login` mint a name for it; refused when another account already has that name |
 | `--non-interactive` | bool | `false` | drive the login from another program: never reads stdin, never opens the browser itself (under `--codex`, `codex` opens it), reports progress as JSON lines — see below |
+
+### How long a login lasts
+
+A login that may have cloud machines lasts 30 days: Anthropic grants no more beside that scope. Nothing
+can renew it past its end, so you sign in again once a month. In its last week these say by when:
+
+* `tcr status` prints `[tcr] alice@example.com: sign in again by 2027-01-31 — tcr login --account alice@example.com`
+  on standard error, and `--json` has [`signInAgainByMs`](#tcr-status).
+* `tcr cloud accounts` says `sign in again by 2027-01-31` in its LOGIN column.
+* TcrBar says `sign in again by 31 Jan` on the account's line and card. A click on it starts the re-login.
+
+After the end the account needs a re-login, like any other whose login is dead, and the other accounts
+go on.
+
+**Signing in again never shortens a login.** An account may hold one for messages that ends later than
+the new one: one from `--no-cloud`, from a `claude setup-token`, or from before tcr asked for cloud
+machines. Messages keep it, and the new login is saved for cloud machines only, in
+[`tcr-cloud.json`](#files). `tcr login` says so:
+
+```
+'alice@example.com' keeps its login for messages, which lasts until 2027-11-20. The new one is for its cloud machines, until 2027-01-31.
+```
+
+A longer login that Anthropic refuses is replaced. `tcr login --no-cloud` always replaces the one the
+account has. If that one has cloud machines, it is moved to `tcr-cloud.json` for them, and a line says so:
+
+```
+'alice@example.com' keeps its login for cloud machines, until 2027-01-31. The new one is for messages.
+```
+
+Dates are days in this Mac's time zone, here and in TcrBar.
 
 ### `--codex`: a Codex login of tcr's own
 
@@ -1480,13 +1513,14 @@ a failed mint, so it does not change the exit code.
 ## `tcr cloud`
 
 Claude cloud machines: the sessions of [claude.ai/code](https://claude.ai/code), each on a
-computer at Anthropic. `tcr cloud` lists, starts, reads and ends them on any account signed in
-for it, and on the one Claude Code is signed in with on this Mac. None of this needs a running server.
+computer at Anthropic. `tcr cloud` lists, starts, reads and ends them on every account signed in with
+[`tcr login`](#tcr-login), on those with a sign-in of their own here, and on the one Claude Code is
+signed in with on this Mac. None of this needs a running server.
 A machine is paid by the account that started it and does not go through the proxy, unless you
 [set the account up for that](#machines-on-other-accounts-paid-by-this-pool).
 
 ```
-tcr cloud login
+tcr cloud login --all
 tcr cloud machines
 tcr cloud start "fix the flaky test" --repo OWNER/REPO
 tcr cloud log ID --follow
@@ -1499,7 +1533,8 @@ tcr cloud environment create --name pool --base-url https://relay.example.com --
 
 | command | what it does |
 |---|---|
-| `login` | sign an account in through the browser. Separate from `tcr login`: these calls need a scope a pool login does not have. Signing in again replaces that account's sign-in, and its pool login keeps working |
+| `login` | sign an account in through the browser for cloud machines only. An account from `tcr login` needs this only when its login is for messages alone. Signing in again replaces that account's sign-in here, and its pool login keeps working |
+| `login --all` | the same as `tcr login` for each Claude account of the pool that has no login for cloud machines, or one that was refused or ends within a week. One at a time, and it names the account. One person's organizations are an account each: choose the named one on the page. Enter leaves an account out. At the end it lists those signed in and those skipped; the exit code is 1 when one failed |
 | `accounts` | each account's machines: working (main thread), with helpers running, and open; its starts in the past hour, and when its start limit ends. `?` is not known, and `3+` starts are those tcr recorded while the account does not answer. GITHUB says whether GitHub is linked to the account, and NEW LAUNCHERS IN names the environment `start` makes launchers in, or `none chosen` when there are several. Both cost one request an account beside the lists below, and `?` there does not change the exit code. The last column says where the login comes from |
 | `machines` | the open machines of every account, newest activity first, each with its state. `--launcher` or `--repo` limits it, below. `--all` adds the closed ones and the old ones, below. An account that does not answer is named under the table and the exit code is not 0, and so it is with this Mac's login when it has run out or could not be read. A line says so when tcr started machines in the last 3 days with a login that is not here now |
 | `start "task"` (or `run`) | start a machine, with the repositories of each `--repo`. `--wait` waits when every account is at its limit, for at most `--max-wait` (2h), `--launcher ID` uses that launcher. It prints the environment the machine runs in and whether that is the chosen one |
@@ -1514,6 +1549,12 @@ tcr cloud environment create --name pool --base-url https://relay.example.com --
 
 `--account NAME` picks an account, by the name `tcr cloud accounts` shows. Every command but
 `login`, `accounts`, `stop`, `close` and `environment` takes `--json`.
+
+**The pool's logins.** An account signed in with `tcr login` is used with that login, read from
+`tcr.json` and shown as `tcr login` in the LOGIN column. tcr cloud never renews it: the proxy does
+that, and a refresh token works once. When it has run out or Anthropic refuses it, the error names
+`tcr login --account NAME`. A login that `tcr cloud login` saved for the same account is then used in its
+place.
 
 **This Mac's login.** The account Claude Code is signed in with needs no `tcr cloud login`. tcr reads
 that login from the Keychain at each run (or from the file `TCR_CLAUDE_CODE_CREDENTIALS` names, and
@@ -1645,13 +1686,13 @@ chooses. A launcher named with `--launcher` stays in the environment it has.
 | 10 | the machine is closed, or there is none. With `wait --launcher` or `--repo` only when a machine it waited for was closed meanwhile |
 | 11 | the machine is busy: `wait` ran out of time or it needs an answer, or a `stop` was not confirmed |
 | 12 | every account is at its start limit, or a message did not run because the organization has too many machines at work (`send`, `wait`, `log --follow`): try again later |
-| 13 | no such cloud login, or Anthropic refuses it: run `tcr cloud login`, or for this Mac's login open Claude Code once. Also a machine that was started on an account not signed in now, or not the one `--account` names: it may still run, so do not start its task again |
+| 13 | no such cloud login, or it has run out, or Anthropic refuses it: run `tcr login --account NAME` or `tcr cloud login --all`, whichever the message names, or for this Mac's login open Claude Code once. Also a machine that was started on an account not signed in now, or not the one `--account` names: it may still run, so do not start its task again |
 | 14 | the account has no GitHub connection, which a start with `--repo` needs: connect it at claude.ai/code as that account, with the login's organization chosen there. The login is fine |
 
 ### Files
 
 All sit beside the config, readable by their owner only, and move with `--config`.
-`tcr-cloud.json` holds the sign-ins, the starts and the limits, and for 90 days the first 80
+`tcr-cloud.json` holds the sign-ins made for cloud machines only, the starts and the limits, and for 90 days the first 80
 characters of the task of each machine tcr started or read the log of, and the id of the environment
 chosen for an account. It is not part of `tcr.json`.
 `tcr-cloud-actions.jsonl` gets one line for each start, send, stop and close (`t`, `account`,
@@ -1899,6 +1940,7 @@ has: *which* of these is the company seat?
 |---|---|---|
 | `plan` | string or `null` | the customer-facing label: `Ultra`, `Max 20x`, `Team 5x`, `Team Standard`, `Pro`, … `null` for an account never profiled — never a fabricated default |
 | `usagePromo` | object, absent when none runs | a limited-time offer under which usage counts for less toward the limits: `multiplier` (`2` means a request counts half) and `endsAtMs`. `usage_promo=2x` in the text form, `2x` beside the plan in the TUI and on TcrBar's account card, and `2x until 4 Jan` on TcrBar's Accounts tab. The dates are Anthropic's published terms, written into tcr, because no response names the offer; routing does not read it. An account created after the offer began does not have the offer and is still marked |
+| `signInAgainByMs` | i64, absent outside the last week | when the account's login ends, as epoch milliseconds, for a login that nothing can renew past that time ([how long a login lasts](#how-long-a-login-lasts)). Present only in the 7 days before. The text form prints a line on standard error, and TcrBar `sign in again by 31 Jan` |
 | `planDisplayName` | string or `null` | the plan's own name as the provider shows it, verbatim (`Ultra`). `null` on an org whose profile has none, Team among them |
 | `organizationType` | string or `null` | the provider's own word, verbatim: `claude_max`, `claude_team`, `claude_pro`, `claude_enterprise` |
 | `rateLimitTier` | string or `null` | verbatim, e.g. `default_claude_max_20x` — the rate-limit multiplier, when it names one |
@@ -1926,7 +1968,7 @@ probe, not forever.
 
 ### The cloud line, and the `cloud` key on `--json`
 
-With at least one login saved by [`tcr cloud login`](#tcr-cloud), the text form ends in one more line:
+With at least one login for [cloud machines](#tcr-cloud), the text form ends in one more line:
 
 ```
 cloud  3 working, 5 open on 2 accounts
@@ -1937,10 +1979,11 @@ that did not answer within 3 seconds is named after the counts, and with none th
 `cloud  unknown (reason)`. To be that quick it does not read a long list past the machines quiet for
 3 days, and then says `5+ open`. It never changes the exit code. A count is kept for a minute, because
 TcrBar asks every few seconds. `status` does not renew a sign-in that has run out (they last about
-8 hours); any other `tcr cloud` command does.
+8 hours); any other `tcr cloud` command does. One for 30 days is never renewed: when it has run out, the
+line names `tcr cloud login --all`.
 
 `--json` repeats it on every row as `cloud`: `{working, open, accounts}`, `partial` when `open` is
-the least there can be, and `error` when a login was not counted. With no saved login there is
+the least there can be, and `error` when a login was not counted. With no such login there is
 no line and no key, and nothing is asked. The machines of this Mac's own Claude Code login are not in
 the count, because `status` does not read the Keychain for it; `tcr cloud accounts` shows them.
 

@@ -15,7 +15,7 @@ use super::edit::provider_of_entry;
 use super::file::{read_document, save, write_atomic};
 use super::{
     Account, AccountRename, AccountType, Config, ConfigError, ControlAccountRef, DailyUsd,
-    SpendBlock, ThrottleConfig, default_codex_upstream, default_upstream,
+    SettledTerms, SpendBlock, ThrottleConfig, default_codex_upstream, default_upstream,
 };
 
 /// `entry`'s `credentialVersion` key, read directly off the raw JSON so
@@ -446,6 +446,15 @@ impl Config {
         let mut config: Self = serde_json::from_value(doc)?;
         config.quarantined_accounts = quarantined;
         config.migrated_legacy_throttle = migrated_legacy_throttle;
+        let now = crate::now_ms();
+        for account in &mut config.accounts {
+            if account.settle_login_terms(now) {
+                config.settled_login_terms.push(SettledTerms {
+                    access_token: account.access_token.clone(),
+                    terms: account.login_terms.clone(),
+                });
+            }
+        }
         config.migrate_duplicate_names(path, file_index);
         Ok(config)
     }

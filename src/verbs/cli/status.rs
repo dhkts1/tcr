@@ -261,6 +261,9 @@ pub async fn status(config_path: &Path, json: bool, check: bool) -> anyhow::Resu
         for line in relogin_hint_lines(&snapshot, home.as_deref()) {
             eprintln!("{line}");
         }
+        for line in sign_in_again_lines(&snapshot, OffsetDateTime::now_utc()) {
+            eprintln!("{line}");
+        }
         // What tcr did with codex lately goes to stderr, below the account lines it points at,
         // and only for a fleet that holds a Codex account.
         if holds_provider(&snapshot, Provider::Codex)
@@ -480,6 +483,21 @@ pub(super) fn eligible_token(snapshot: &StatsSnapshot) -> String {
         return String::new();
     }
     format!(" eligible=claude:{claude}/{claude_rows},codex:{codex}/{codex_rows}")
+}
+
+/// The stderr line `tcr status` prints for each Claude row whose login ends within a week, in row
+/// order: by which day, where this Mac is, to sign it in again, and the command.
+pub(super) fn sign_in_again_lines(snapshot: &StatsSnapshot, now: OffsetDateTime) -> Vec<String> {
+    let now_ms = now.unix_timestamp() * 1000;
+    let rows = snapshot.accounts.iter().filter_map(|a| {
+        let by = tcr_status_wire::sign_in_again_by(a.codex.login_ends_at, now_ms)?;
+        let day = crate::records::usage::local_day(by);
+        let name = &a.name;
+        Some(format!(
+            "[tcr] {name}: sign in again by {day} — tcr login --account {name}"
+        ))
+    });
+    rows.collect()
 }
 
 /// The stderr line `tcr status` prints for each Codex row whose login is dead (gate LOGIN), in

@@ -156,6 +156,8 @@ struct AccountHoverCardContent<Actions: View, Menu: View>: View {
     var namesProvider: Bool = false
     /// The reset row's button (``AccountCard/reset``).
     var reset: CardResetAction? = nil
+    /// ``AccountCard/onSignIn``.
+    var onSignIn: () -> Void = {}
     @ViewBuilder var actions: () -> Actions
     @ViewBuilder var menu: () -> Menu
 
@@ -163,7 +165,7 @@ struct AccountHoverCardContent<Actions: View, Menu: View>: View {
         AccountCard(
             account: row.account, shape: shape, now: now, isControl: row.isControl,
             namesProvider: namesProvider,
-            snapshotMode: snapshotMode, lit: lit, reset: reset
+            snapshotMode: snapshotMode, lit: lit, reset: reset, onSignIn: onSignIn
         ) {
             actions()
         }

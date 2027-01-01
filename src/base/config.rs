@@ -34,7 +34,8 @@ pub use color::{ColorSource, best_readable_apca, derive_group_color, validate_he
 pub(crate) use edit::{CODEX_SYNC_PENDING_KEY, save_codex_token_sync_pending};
 pub use edit::{
     ControlWrite, DisabledWrite, DocEdit, Edit, GroupWrite, PlanWrite, RequestKeyWrite,
-    read_request_key, save_control_account, save_disabled, save_group_membership, save_plan,
+    read_request_key, save_control_account, save_disabled, save_group_membership, save_login_terms,
+    save_plan,
 };
 pub use file::save;
 pub(crate) use file::{Durability, read_document, write_atomic, write_atomic_with};
@@ -422,12 +423,116 @@ pub struct Account {
     /// the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_home: Option<String>,
+    /// What the browser sign-in behind a Claude row was granted. They belong to the credential:
+    /// whatever replaces that replaces them, with nothing when it says nothing. Absent on a row
+    /// of an older tcr, a setup token and an import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_terms: Option<LoginTerms>,
     /// Any per-account keys we do not model (e.g. `models`, `upstream`, `sx`).
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
 
+/// The scope Anthropic's routes for cloud machines ask for.
+pub const CLOUD_SCOPE: &str = "user:sessions:claude_code";
+
+/// A token that is good for longer than this was granted for weeks or a year. One that is
+/// renewed lives 8 hours.
+const LONG_LIVED_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// What one browser sign-in was granted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginTerms {
+    /// The scopes, separated by spaces, as they were asked for. Empty when they are not known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scopes: String,
+    /// Epoch milliseconds at which the login ends for good: its refresh token is dead by then.
+    /// `None` for one that is renewed every few hours, whose end nobody says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends_at: Option<i64>,
+}
+
+/// The terms [`load`] worked out for a row, and the access token they are true of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettledTerms {
+    pub access_token: String,
+    /// `None` when the row's terms were another login's and nothing takes their place.
+    pub terms: Option<LoginTerms>,
+}
+
+impl LoginTerms {
+    /// The terms of a sign-in that asked for `scopes` and got a token good until `expires_at`.
+    pub fn granted(scopes: &str, expires_at: i64, now_ms: i64) -> Self {
+        Self {
+            scopes: scopes.to_string(),
+            ends_at: (expires_at - now_ms > LONG_LIVED_MS).then_some(expires_at),
+        }
+    }
+
+    /// Whether the login may have cloud machines.
+    pub fn covers_cloud(&self) -> bool {
+        self.scopes.split(' ').any(|scope| scope == CLOUD_SCOPE)
+    }
+}
+
+/// When the login of a Claude row ends for good, epoch milliseconds. Its terms say, and without
+/// any ([`Account::settled_login_terms`]) a token that no refresh token can renew ends it.
+pub fn login_ends_at(
+    terms: Option<&LoginTerms>,
+    has_refresh_token: bool,
+    expires_at: Option<i64>,
+) -> Option<i64> {
+    match terms {
+        Some(terms) => terms.ends_at,
+        None => expires_at.filter(|_| !has_refresh_token),
+    }
+}
+
+/// Normalize an `expires_at` to milliseconds. OAuth backends may report seconds;
+/// Claude Code credentials use milliseconds. Values below ~`1e12` are seconds
+/// (that boundary is year 2001 in ms, far in the future in seconds).
+pub const fn normalize_expires_at(value: i64) -> i64 {
+    if value < 1_000_000_000_000 {
+        value * 1000
+    } else {
+        value
+    }
+}
+
 impl Account {
+    /// The terms that are true of the credential this row holds.
+    ///
+    /// Those of a token that outlives them are another login's: an older tcr replaces a credential
+    /// and leaves the key. A row with none gets its end from its token, while that can be told: one
+    /// good for more than a day is no token that is renewed. On its last day it looks like one, so
+    /// the end is kept from the first load that sees it.
+    pub fn settled_login_terms(&self, now_ms: i64) -> Option<LoginTerms> {
+        if !self.provider.is_anthropic() {
+            return None;
+        }
+        let Some(expires_at) = self.expires_at.map(normalize_expires_at) else {
+            return self.login_terms.clone();
+        };
+        let found = LoginTerms::granted("", expires_at, now_ms);
+        let known = self
+            .login_terms
+            .clone()
+            .filter(|terms| match terms.ends_at {
+                Some(ends_at) => expires_at <= ends_at,
+                None => found.ends_at.is_none(),
+            });
+        known.or_else(|| found.ends_at.is_some().then_some(found))
+    }
+
+    /// Put [`Self::settled_login_terms`] in place, and say whether that changed the row.
+    pub fn settle_login_terms(&mut self, now_ms: i64) -> bool {
+        let settled = self.settled_login_terms(now_ms);
+        let changed = settled != self.login_terms;
+        self.login_terms = settled;
+        changed
+    }
+
     /// An OAuth account holding only what it cannot exist without: a name, the
     /// upstream it belongs to and an access token. Every other field is unset,
     /// so a caller names the ones it knows with struct update syntax
@@ -462,6 +567,7 @@ impl Account {
             egress: Egress::Local,
             egress_strict: false,
             codex_home: None,
+            login_terms: None,
             extra: Map::new(),
         }
     }
@@ -1160,6 +1266,11 @@ pub struct Config {
     /// migrated install self-heals instead of re-warning on every start.
     #[serde(skip)]
     pub migrated_legacy_throttle: bool,
+    /// The rows whose [`Account::login_terms`] [`load`] filled in or dropped. A server that
+    /// serves writes these to the file ([`save_login_terms`]): on its last day a login no longer
+    /// shows that it is one that ends.
+    #[serde(skip)]
+    pub settled_login_terms: Vec<SettledTerms>,
     /// The renames [`load`] applied on this load because two `accounts[]`
     /// entries carried the same `name`. Empty on every load of an already-unique
     /// config, which after the first migration is every load.

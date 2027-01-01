@@ -91,16 +91,7 @@ pub(crate) struct RefreshResponse {
     pub(crate) expires_in: Option<i64>,
 }
 
-/// Normalize an `expires_at` to milliseconds. OAuth backends may report seconds;
-/// Claude Code credentials use milliseconds. Values below ~`1e12` are seconds
-/// (that boundary is year 2001 in ms, far in the future in seconds).
-pub const fn normalize_expires_at(value: i64) -> i64 {
-    if value < 1_000_000_000_000 {
-        value * 1000
-    } else {
-        value
-    }
-}
+pub use crate::base::config::normalize_expires_at;
 
 /// Absolute expiry (ms) from `now_ms` and an optional `expires_in` (seconds,
 /// default 3600). Saturating so a hostile/huge `expires_in` can never overflow

@@ -102,6 +102,9 @@ enum RenderStates {
             ("01d-unmeasured-window-proof", .loaded(fleet(unmeasuredWindowJSON)), false, nil),
             ("01e-plan-labels", .loaded(fleet(planLabelsJSON)), false, nil),
             ("01e-usage-promo", .loaded(fleet(usagePromoJSON)), false, nil),
+            ("01k-sign-in-again", .loaded(fleet(signInAgainJSON(ending: true))), false, nil),
+            ("01k-sign-in-again-before", .loaded(fleet(signInAgainJSON(ending: false))), false, nil),
+            ("01k-sign-in-again-cards", .loaded(fleet(signInAgainJSON(ending: true))), false, nil),
             ("01f-duplicate-email", .loaded(fleet(duplicateEmailJSON)), false, nil),
             // The access line under a card's header, every card kept open by
             // ``keptOpenFixture(for:)``: a Cyber Verification Program member with
@@ -793,7 +796,7 @@ enum RenderStates {
         switch sceneName {
         case "02b-mixed-thirteen-hover":
             return FleetSectionRow.id(group: .ungrouped, accountID: "near@example.com")
-        case "01e-usage-promo":
+        case "01e-usage-promo", "01k-sign-in-again":
             return FleetSectionRow.id(group: .ungrouped, accountID: "bob@example.com")
         case "02c-mixed-thirteen-hover-lower":
             return FleetSectionRow.id(group: .ungrouped, accountID: "spent-5@example.com")
@@ -813,6 +816,10 @@ enum RenderStates {
         switch sceneName {
         case "02e-mixed-thirteen-kept-open":
             return KeptOpenCards(["ok-2@example.com", "spent-2@example.com"])
+        case "01k-sign-in-again-cards":
+            return KeptOpenCards([
+                "bob@example.com", "henry.fitzgerald.the.third@example.com", "dave@example.com",
+            ])
         case "01h-access-pills":
             return KeptOpenCards(["alice@example.com", "bob@example.com", "carol@example.com"])
         // The Codex card scenes keep their accounts' cards open, so each state
@@ -4928,6 +4935,29 @@ enum RenderStates {
             account(
                 "henry.fitzgerald.the.third@example.com", quota: "0.44", state: "ok",
                 plan: "Team Standard", extra: promo),
+        ]
+        return "[\(rows.joined(separator: ","))]"
+    }
+
+    /// Accounts in the last week of their login: a live line, one with a long name, a waiting
+    /// line, and one that needs a re-login already and says that. With `ending` false the same
+    /// fleet a day before, whose every line must be where it is here.
+    private static func signInAgainJSON(ending: Bool) -> String {
+        let soon: [String: Any] = ending ? ["signInAgainByMs": 1_801_353_600_000] : [:]
+        let rows = [
+            account("alice@example.com", quota: "0.12", state: "ok", plan: "Max 20x"),
+            account("bob@example.com", quota: "0.31", state: "ok", plan: "Max 5x", extra: soon),
+            account(
+                "henry.fitzgerald.the.third@example.com", quota: "0.44", state: "ok",
+                plan: "Team Standard", extra: soon),
+            account(
+                "carol@example.com", quota: "0.44", state: "ok", status: "error",
+                plan: "Enterprise", extra: soon),
+            account(
+                "dave@example.com", quota: "1.0", state: "spent", plan: "Pro", extra: soon),
+            account(
+                "maximilian.worthington.the.younger@example.com", quota: "1.0", state: "spent",
+                plan: "Pro", extra: soon),
         ]
         return "[\(rows.joined(separator: ","))]"
     }

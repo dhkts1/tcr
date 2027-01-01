@@ -1058,6 +1058,19 @@ pub struct AccountStatusRow {
     /// on an older server, and on a Codex row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<AccountAccess>,
+    /// When this account's login ends for good, unix milliseconds, in its last week only
+    /// ([`sign_in_again_by`]). Signing it in again is all that helps, so a client says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sign_in_again_by_ms: Option<i64>,
+}
+
+/// How long before a login ends every surface asks for a new one: a week.
+pub const SIGN_IN_AGAIN_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// `ends_at_ms`, the end of a login, while it is at most [`SIGN_IN_AGAIN_MS`] away. `None` before
+/// that, and after the end, when the account reads as signed out.
+pub fn sign_in_again_by(ends_at_ms: Option<i64>, now_ms: i64) -> Option<i64> {
+    ends_at_ms.filter(|ends| (1..=SIGN_IN_AGAIN_MS).contains(&(ends - now_ms)))
 }
 
 /// What Anthropic's model selector says one account has access to: its verification
