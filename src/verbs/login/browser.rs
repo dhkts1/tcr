@@ -16,6 +16,30 @@ pub const AUTHORIZE_URL: &str = "https://claude.ai/oauth/authorize";
 /// is not in the token response, so `fetch_profile` still needs it.
 pub const OAUTH_SCOPES: &str = "user:inference user:profile user:file_upload";
 
+/// What one browser login asks for: the scopes on the authorize URL, and the token lifetime in
+/// the exchange body. The two travel together because the token endpoint accepts a custom
+/// lifetime only beside some scopes (see [`OAUTH_SCOPES`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LoginGrant {
+    pub(super) scopes: &'static str,
+    /// `None` leaves `expires_in` out of the body, and the server picks (8 hours, measured).
+    pub(super) expires_in: Option<u64>,
+}
+
+/// The pool login, `tcr login`: a year-long token.
+pub(super) const POOL_GRANT: LoginGrant = LoginGrant {
+    scopes: OAUTH_SCOPES,
+    expires_in: Some(LOGIN_TOKEN_LIFETIME_SECS),
+};
+
+/// The cloud login, `tcr cloud login`. The launcher routes refuse a pool login (401
+/// `oauth_scope_insufficient`): they need `user:sessions:claude_code`, which the token endpoint
+/// grants only without a custom `expires_in`. Measured 2027-01-01.
+pub(super) const CLOUD_GRANT: LoginGrant = LoginGrant {
+    scopes: "user:inference user:profile user:file_upload user:sessions:claude_code",
+    expires_in: None,
+};
+
 /// Overall login timeout: the callback server waits two minutes.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -46,6 +70,7 @@ pub(super) struct LoginFlow {
 /// correctness; the identity assertion after `fetch_profile` returns is what
 /// actually enforces the requested account, and depends on nothing external.
 pub(super) fn build_login_flow(
+    grant: LoginGrant,
     redirect_uri: &str,
     login_hint: Option<&str>,
 ) -> anyhow::Result<LoginFlow> {
@@ -66,7 +91,7 @@ pub(super) fn build_login_flow(
         // request. 32 bytes (43 base64url chars) matches the working JS
         // reference (`randomBytes(32).toString('base64url')`).
         .authorize_url(|| CsrfToken::new_random_len(32))
-        .add_scope(Scope::new(OAUTH_SCOPES.to_string()))
+        .add_scope(Scope::new(grant.scopes.to_string()))
         .set_pkce_challenge(challenge)
         // Claude's authorize endpoint requires this non-standard flag.
         .add_extra_param("code", "true");
@@ -288,20 +313,24 @@ pub const LOGIN_TOKEN_LIFETIME_SECS: u64 = 31_536_000;
 /// pure function so the request shape can be asserted without the network —
 /// mirrors `warm_request_spec` in `src/clients/warmer.rs`.
 pub(super) fn exchange_request_body(
+    grant: LoginGrant,
     code: &str,
     verifier: &str,
     state: &str,
     redirect_uri: &str,
 ) -> serde_json::Value {
-    serde_json::json!({
+    let mut body = serde_json::json!({
         "code": code,
         "state": state,
         "grant_type": "authorization_code",
         "client_id": CLIENT_ID,
         "redirect_uri": redirect_uri,
         "code_verifier": verifier,
-        "expires_in": LOGIN_TOKEN_LIFETIME_SECS,
-    })
+    });
+    if let Some(expires_in) = grant.expires_in {
+        body["expires_in"] = expires_in.into();
+    }
+    body
 }
 
 /// Exchange the authorization code for tokens (`POST {TOKEN_ENDPOINT}`).
@@ -311,12 +340,13 @@ pub(super) fn exchange_request_body(
 /// a JSON body with `Content-Type: application/json`, not the RFC 6749 form-encoding oauth2 emits, and it echoes `state`
 /// in the body. Uses a `.no_proxy()` client so an ambient `HTTPS_PROXY` cannot
 /// swallow the request.
-async fn exchange_code(
-    code: &str,
-    verifier: &str,
-    state: &str,
-    redirect_uri: &str,
-) -> anyhow::Result<Exchanged> {
+async fn exchange_code(grant: LoginGrant, authorized: &Authorized) -> anyhow::Result<Exchanged> {
+    let Authorized {
+        flow,
+        redirect_uri,
+        code,
+    } = authorized;
+
     let client = crate::base::http_client::builder()
         .no_proxy()
         .build()
@@ -327,7 +357,13 @@ async fn exchange_code(
         .header("Content-Type", "application/json")
         .header("Accept", OAUTH_ACCEPT)
         .header("User-Agent", OAUTH_USER_AGENT)
-        .json(&exchange_request_body(code, verifier, state, redirect_uri))
+        .json(&exchange_request_body(
+            grant,
+            code,
+            &flow.verifier,
+            &flow.state,
+            redirect_uri,
+        ))
         .send()
         .await
         .context("token exchange request failed")?;
@@ -437,6 +473,7 @@ pub(super) struct Authorized {
 /// The two modes differ in exactly two places, both here: who opens the
 /// browser, and whether the progress is prose or JSON.
 pub(super) async fn authorize_and_wait(
+    grant: LoginGrant,
     hint: Option<&str>,
     ui: LoginUi,
     emit: &mut dyn FnMut(LoginEvent<'_>),
@@ -449,7 +486,7 @@ pub(super) async fn authorize_and_wait(
     let redirect_uri = format!("http://localhost:{callback_port}/callback");
 
     // PKCE + CSRF state + authorize URL, built by the oauth2 crate.
-    let flow = build_login_flow(&redirect_uri, hint)?;
+    let flow = build_login_flow(grant, &redirect_uri, hint)?;
     match ui {
         LoginUi::Terminal => {
             println!("Opening browser for authentication...");
@@ -468,6 +505,23 @@ pub(super) async fn authorize_and_wait(
         redirect_uri,
         code,
     })
+}
+
+/// The browser sign-in and the code exchange, for either grant. Nothing is saved here.
+async fn sign_in(grant: LoginGrant, hint: Option<&str>, ui: LoginUi) -> anyhow::Result<Exchanged> {
+    let authorized = authorize_and_wait(grant, hint, ui, &mut |event| ui.emit(event)).await?;
+    ui.say("Exchanging authorization code for tokens...");
+    exchange_code(grant, &authorized).await
+}
+
+/// The sign-in behind `tcr cloud login`: the credential, and whose it is. The caller
+/// ([`crate::verbs::cloud`]) saves it in its own file, never in the config.
+pub(crate) async fn cloud_sign_in() -> anyhow::Result<(Tokens, Profile)> {
+    let Exchanged { tokens, identity } = sign_in(CLOUD_GRANT, None, LoginUi::Terminal).await?;
+    let profile = fetch_profile(&tokens.access_token)
+        .await
+        .or_exchange_identity(identity);
+    Ok((tokens, profile))
 }
 
 /// Run the full browser OAuth login and persist the account. Returns the
@@ -523,16 +577,7 @@ pub async fn login(
         None => None,
     };
 
-    let authorized = authorize_and_wait(hint.as_deref(), ui, &mut |event| ui.emit(event)).await?;
-    let Authorized {
-        flow,
-        redirect_uri,
-        code,
-    } = authorized;
-
-    ui.say("Exchanging authorization code for tokens...");
-    let Exchanged { tokens, identity } =
-        exchange_code(&code, &flow.verifier, &flow.state, &redirect_uri).await?;
+    let Exchanged { tokens, identity } = sign_in(POOL_GRANT, hint.as_deref(), ui).await?;
 
     // Load the existing config once (missing file → empty default; a corrupt
     // file surfaces as an error so login never clobbers it with defaults).

@@ -4,6 +4,7 @@
 pub mod affinity;
 pub mod bound_tokens;
 pub(crate) mod cache_file;
+pub mod cloud;
 pub mod fan;
 pub mod file_log;
 pub mod heat;

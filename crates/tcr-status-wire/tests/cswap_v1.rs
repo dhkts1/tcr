@@ -207,6 +207,7 @@ fn base(name: &str) -> AccountStatusRow {
         token_sync_pending: false,
         codex_route: None,
         codex_traffic: None,
+        cloud: None,
         organization_type: None,
         rate_limit_tier: None,
         seat_tier: None,

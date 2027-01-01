@@ -2,6 +2,7 @@
 
 pub mod cache;
 pub mod cli;
+pub mod cloud;
 pub mod codex_route;
 pub mod demo;
 pub mod doctor;

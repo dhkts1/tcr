@@ -398,6 +398,24 @@ impl CodexRefusalKind {
     }
 }
 
+/// The cloud machines on the `tcr cloud` logins, as `tcr status` counted them within the last
+/// minute ([`AccountStatusRow::cloud`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudUse {
+    pub working: u64,
+    /// Every machine that is not closed, the working ones included.
+    pub open: u64,
+    /// How many logins answered. The counts cover these only.
+    pub accounts: u64,
+    /// Whether `open` is the least there can be: machines quiet for days were not counted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+    /// Why the other logins are not counted. With `accounts` at 0, nothing is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// What tcr did with Codex requests in the last ten minutes: how many it refused itself,
 /// the latest refusal's error `type` and when, and how many it relayed on the client's
 /// own credential instead of a pooled one.
@@ -978,6 +996,10 @@ pub struct AccountStatusRow {
     /// Codex row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_traffic: Option<CodexTraffic>,
+    /// The cloud machines of the `tcr cloud` logins, the same on every row. Filled by the CLI,
+    /// never by the server, and absent with no cloud login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud: Option<CloudUse>,
     /// The organization's plan as the profile endpoint reported it, VERBATIM
     /// (`claude_max`, `claude_team`, `claude_pro`, `claude_enterprise`) — for a
     /// script that wants the provider's own word rather than our label. `None`

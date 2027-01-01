@@ -23,6 +23,7 @@ use tcr::verbs::cli::{self, PriorityArg};
 use tcr::{proxy::server, verbs::demo, verbs::login, verbs::mint, verbs::update};
 
 use cmd::ConfigFile;
+use cmd::cloud::{CloudArgs, run_cloud};
 use cmd::peer::{peer_cli, run_peer};
 use cmd::run::{RunArgs, run_harness};
 use cmd::server::{ServerArgs, run_server};
@@ -94,6 +95,10 @@ enum Command {
     /// The LAN peer mesh: find your other Macs, trust one, share accounts with
     /// it, or reach the internet through it.
     Peer(peer_cli::PeerArgs),
+    /// Claude cloud machines (claude.ai/code sessions) on any account signed in for
+    /// them: list them, start one, read, send to, stop or close it. They run at
+    /// Anthropic, on the account that started them, and not through the proxy.
+    Cloud(CloudArgs),
     /// Probe every account's live quota and print the fleet status.
     Status(StatusArgs),
     /// Print the live sessions the running proxy has seen in the last hour.
@@ -940,6 +945,7 @@ async fn run_main() -> anyhow::Result<()> {
         Some(Command::Group(args)) => run_group(args),
         Some(Command::Config(args)) => run_config(args).await,
         Some(Command::Peer(args)) => run_peer(args).await,
+        Some(Command::Cloud(args)) => run_cloud(args).await,
         Some(Command::Status(args)) => run_status(args).await,
         Some(Command::Sessions(args)) => run_sessions(args).await,
         Some(Command::Routing(args)) => run_routing(args).await,
