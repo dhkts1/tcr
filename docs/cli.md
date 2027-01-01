@@ -1499,13 +1499,13 @@ tcr cloud close ID...
 |---|---|
 | `login` | sign an account in through the browser. Separate from `tcr login`: these calls need a scope a pool login does not have. Signing in again replaces that account's sign-in, and its pool login keeps working |
 | `accounts` | each account's machines: working (main thread), with helpers running, and open; its starts in the past hour, and when its start limit ends. `?` is not known, and `3+` starts are those tcr recorded while the account does not answer. The last column says where the login comes from |
-| `machines` | the open machines of every account, newest activity first, each with its state. `--all` adds the closed ones and the old ones, below. An account that does not answer is named under the table and the exit code is not 0, and so it is with this Mac's login when it has run out or could not be read |
+| `machines` | the open machines of every account, newest activity first, each with its state. `--launcher` or `--repo` limits it, below. `--all` adds the closed ones and the old ones, below. An account that does not answer is named under the table and the exit code is not 0, and so it is with this Mac's login when it has run out or could not be read |
 | `start "task"` (or `run`) | start a machine, with the repositories of each `--repo`. `--wait` waits when every account is at its limit, for at most `--max-wait` (2h), `--launcher ID` uses that launcher |
 | `log ID` | one line an event, then the final answer. `--follow` prints until the turn ends or the machine is closed or fails, `--limit N` reads that many events (100) |
 | `send ID "text"` | give a machine a message; an idle one wakes with its files and history. `--file F` sends one message a line, each an id, a tab and the text (`-` is standard input), and prints one result a line. It looks up to 10 seconds whether the message was dropped (exit code 12) |
-| `wait ID...` | block until all of them, or with `--any` the first, are finished, helpers included, then print what each said last. `--timeout` takes `90s` or `1h30m` (30m). One that fails, is closed, needs an answer or had its message dropped ends its own wait too |
+| `wait ID...` | block until all of them, or with `--any` the first, are finished, helpers included, then print what each said last. `--timeout` takes `90s` or `1h30m` (30m). One that fails, is closed, needs an answer or had its message dropped ends its own wait too. With `--launcher` or `--repo` in place of the IDs, it waits for their machines that are at work as it begins; when none is, the exit code is 10 |
 | `stop ID` | interrupt the current work. It says stopped only when the machine confirms it, within 30 seconds |
-| `close ID...`, `close --idle` | close machines. `--idle` takes every finished one, shows them and asks; `--yes` does not ask. Each is looked at again just before it is closed, and left open when it has woken |
+| `close ID...`, `close --idle` | close machines. `--idle` takes every finished one, shows them by launcher with a count each, and asks; `--yes` does not ask. `--launcher` or `--repo` limits it. Each is looked at again just before it is closed, and left open when it has woken |
 | `environments` | the environments an account can start machines in |
 | `launcher list\|create\|get\|update` | the launchers, below. `update ID --body JSON` sends Anthropic's API that change |
 
@@ -1533,6 +1533,12 @@ sessions, newest activity first, so it is read only back to those quiet for 3 da
 machine that wakes meanwhile moves there. An older machine that no launcher started, which means one from the website, is then missing, and a line
 under the output says that the list was cut. `machines --all` reads the whole list, up to 2,000
 sessions.
+
+**One project.** An account can hold the machines of several people and projects. `--launcher ID` limits
+`machines`, `wait` and `close --idle` to what that launcher started, and `--repo OWNER/REPO` to the
+machines that have that repository, alone or beside others. Look at the list `close --idle` shows before
+you say yes. A machine from the website whose list entry names no repository is left out of `--repo`, and
+a line under the output says how many.
 
 **States**, and how to learn whether helpers run:
 

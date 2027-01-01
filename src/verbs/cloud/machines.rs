@@ -6,7 +6,7 @@
 //! computer under Remote Control. Only a row whose `environment_kind` is [`CLOUD_KIND`] is a
 //! machine: the table leaves the others out, and `send`, `stop` and `close` refuse them.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -15,7 +15,7 @@ use futures::future::{join, join_all, try_join};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use super::launchers::Repo;
+use super::launchers::{Launcher, Repo, repos_in};
 use super::log::not_run;
 use super::look::{AT_ONCE, GLANCE, Look, THOROUGH, Turn, next_page};
 use super::{
@@ -231,6 +231,8 @@ pub(super) struct Machine {
     /// The last text it wrote, when its events were read.
     pub(super) said: Option<String>,
     launcher: Option<String>,
+    /// What its own row says; its launcher can say more.
+    repos: Option<BTreeSet<Repo>>,
     raw: Value,
 }
 
@@ -263,6 +265,7 @@ impl Machine {
                 .as_str()
                 .map(str::to_string)
                 .or_else(|| started.map(|machine| machine.launcher.clone())),
+            repos: repos_in(&raw["config"]["sources"]),
             raw: raw.clone(),
         })
     }
@@ -298,6 +301,24 @@ impl Machine {
             self.last_ms = Some(ms);
             self.raw["last_event_at"] = json!(at);
         }
+    }
+
+    /// Whether it is a cloud machine at work.
+    pub(super) const fn is_at_work(&self) -> bool {
+        self.is_cloud && self.state.is_at_work()
+    }
+
+    /// Its repositories: its own word, and where that names none the word of its launcher.
+    fn repos<'a>(&'a self, launchers: &'a [(String, Launcher)]) -> Option<&'a BTreeSet<Repo>> {
+        let own = self.repos.as_ref();
+        own.filter(|repos| !repos.is_empty())
+            .or_else(|| {
+                let (_, launcher) = launchers.iter().find(|(login, launcher)| {
+                    *login == self.login && self.launcher.as_deref() == Some(launcher.id.as_str())
+                })?;
+                launcher.repos.as_ref()
+            })
+            .or(own)
     }
 
     /// Whether the title says nothing of its task: it is the name of the launcher.
@@ -431,6 +452,7 @@ impl Cut {
 #[derive(Default)]
 pub(super) struct Listing {
     pub(super) sessions: Vec<Value>,
+    launchers: Vec<Launcher>,
     cuts: Vec<Cut>,
 }
 
@@ -438,6 +460,10 @@ pub(super) struct Listing {
 #[derive(Default)]
 pub(super) struct Fleet {
     pub(super) machines: Vec<Machine>,
+    /// The launchers of each login.
+    launchers: Vec<(String, Launcher)>,
+    /// Open machines that [`Self::keep_only`] left out because their repositories are not known.
+    unsaid: usize,
     /// Logins that did not answer, with the reason.
     pub(super) failures: Vec<(String, anyhow::Error)>,
     /// Machines whose events could not be read, as [`Machine::named`] names them.
@@ -471,7 +497,7 @@ impl Fleet {
     pub(super) fn at_work(&self, login: &str) -> impl Iterator<Item = String> {
         self.machines
             .iter()
-            .filter(move |m| m.login == login && m.is_cloud && m.state.is_at_work())
+            .filter(move |m| m.login == login && m.is_at_work())
             .map(|m| m.id.to_string())
     }
 
@@ -547,6 +573,66 @@ impl Fleet {
         }
     }
 
+    /// Drop every machine that is not one `only` means. A launcher that no account has is an
+    /// error: a mistyped id would else read as one with no machines.
+    pub(super) fn keep_only(&mut self, only: &Only) -> anyhow::Result<()> {
+        match only {
+            Only::Launcher(id) => {
+                // The rest of the plain list was started by no launcher.
+                self.cuts.retain(|(_, cut)| cut.launchers);
+                let is_there = self.launchers.iter().any(|(_, one)| one.id == *id);
+                let all_answered =
+                    self.failures.is_empty() && self.no_mac.is_none() && self.cuts.is_empty();
+                if !is_there && all_answered {
+                    bail!("no cloud account that was asked has a launcher {id}");
+                }
+                self.machines
+                    .retain(|m| m.launcher.as_deref() == Some(id.as_str()));
+            }
+            Only::Repo(repo) => {
+                let (launchers, unsaid) = (&self.launchers, &mut self.unsaid);
+                self.machines.retain(|m| {
+                    let repos = m.repos(launchers);
+                    let open = m.is_cloud && m.state != State::Closed;
+                    *unsaid += usize::from(repos.is_none() && open);
+                    repos.is_some_and(|repos| repos.contains(repo))
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// `machines` under the launcher that started each, with a count each.
+    fn by_launcher(&self, machines: &[&Machine]) -> String {
+        let mut groups: BTreeMap<(&str, Option<&str>), Vec<&Machine>> = BTreeMap::new();
+        for &machine in machines {
+            let key = (machine.login.as_str(), machine.launcher.as_deref());
+            groups.entry(key).or_default().push(machine);
+        }
+        let mut lines = Vec::new();
+        for ((login, launcher), machines) in &groups {
+            let head = launcher.map_or_else(
+                || "no launcher".to_string(),
+                |id| {
+                    let mut known = self.launchers.iter();
+                    let known = known.find(|(whose, one)| whose == login && one.id.as_str() == id);
+                    known.map_or_else(
+                        || id.to_string(),
+                        |(_, one)| format!("{} ({id})", one_line(&blank_keys(&one.name), 60)),
+                    )
+                },
+            );
+            lines.push(format!("  {head} on {login}: {}", machines.len()));
+            lines.extend(machines.iter().map(|m| format!("    {}", m.named())));
+        }
+        if groups.len() > 1 {
+            lines.push(
+                "`--launcher ID` or `--repo OWNER/REPO` limits this to one of them.".to_string(),
+            );
+        }
+        lines.join("\n")
+    }
+
     /// Whether `login` did not answer.
     pub(super) fn failed(&self, login: &str) -> bool {
         self.failures.iter().any(|(silent, _)| silent == login)
@@ -583,7 +669,16 @@ impl Fleet {
             .no_mac
             .iter()
             .map(|why| format!("{why}; its machines are not shown"));
-        failed.chain(unread).chain(cut).chain(no_mac).collect()
+        let unsaid = (self.unsaid > 0).then(|| {
+            let machines = counted(self.unsaid, "open machine");
+            format!("left out: {machines} with no repository known")
+        });
+        failed
+            .chain(unread)
+            .chain(cut)
+            .chain(no_mac)
+            .chain(unsaid)
+            .collect()
     }
 }
 
@@ -634,6 +729,10 @@ impl Cloud {
                         .extend(machines.filter_map(|raw| Machine::read(&login, &file, raw)));
                     let cuts = listing.cuts.into_iter().map(|cut| (login.clone(), cut));
                     fleet.cuts.extend(cuts);
+                    let launchers = listing.launchers.into_iter();
+                    fleet
+                        .launchers
+                        .extend(launchers.map(|one| (login.clone(), one)));
                 }
                 Err(why) => fleet.failures.push((login, why)),
             }
@@ -742,7 +841,7 @@ impl Cloud {
     pub async fn machines(
         &self,
         account: Option<&str>,
-        _only: Option<&Only>,
+        only: Option<&Only>,
         all: bool,
         json: bool,
     ) -> anyhow::Result<Reply> {
@@ -753,6 +852,9 @@ impl Cloud {
             .iter()
             .map(|m| bare(m.id.as_str()).to_string())
             .collect();
+        if let Some(only) = only {
+            fleet.keep_only(only)?;
+        }
         fleet
             .machines
             .retain(|m| m.is_cloud && (all || m.state != State::Closed));
@@ -768,7 +870,7 @@ impl Cloud {
             serde_json::to_string_pretty(&rows)?
         } else if fleet.machines.is_empty() {
             let open = if all { "" } else { "open " };
-            format!("No {open}cloud machines.")
+            format!("No {open}cloud machines{}.", of_only(only))
         } else {
             let now = crate::now_ms();
             let mut rows = vec![row([
@@ -1124,14 +1226,18 @@ impl Cloud {
     }
 
     /// `tcr cloud close --idle`: the finished machines. One whose helpers run, or may, is left
-    /// open. `confirm` is shown the list.
+    /// open. `confirm` is shown the list, by launcher: an account can hold the machines of several
+    /// people and projects.
     pub async fn close_idle(
         &self,
         account: Option<&str>,
-        _only: Option<&Only>,
+        only: Option<&Only>,
         confirm: impl FnOnce(&str) -> anyhow::Result<bool>,
     ) -> anyhow::Result<Reply> {
         let mut fleet = self.fleet(account, Reach::Sure).await?;
+        if let Some(only) = only {
+            fleet.keep_only(only)?;
+        }
         self.look_at(&mut fleet, THOROUGH, |m| {
             m.is_cloud && matches!(m.state, State::Idle | State::Finished)
         })
@@ -1142,13 +1248,12 @@ impl Cloud {
             .filter(|m| m.is_cloud && m.state == State::Finished)
             .collect();
         let mut reply = if idle.is_empty() {
-            Reply::of("No finished cloud machines.")
+            Reply::of(format!("No finished cloud machines{}.", of_only(only)))
         } else {
-            let lines: Vec<String> = idle.iter().map(|m| format!("  {}", m.named())).collect();
             if confirm(&format!(
                 "Finished machines to close: {}\n{}",
                 idle.len(),
-                lines.join("\n")
+                fleet.by_launcher(&idle)
             ))? {
                 self.archive_finished(&idle).await
             } else {
@@ -1270,6 +1375,17 @@ fn read_messages(lines: &str) -> anyhow::Result<Vec<(MachineId, &str)>> {
     Ok(messages)
 }
 
+/// ` of …` for what `only` limits a verb to, and nothing without it.
+fn of_only(only: Option<&Only>) -> String {
+    only.map_or_default(|only| format!(" of {only}"))
+}
+
+/// `1 machine` or `2 machines`.
+fn counted(count: usize, what: &str) -> String {
+    let s = if count == 1 { "" } else { "s" };
+    format!("{count} {what}{s}")
+}
+
 /// Who started `machine`, as the table says it.
 const fn started_by(machine: &Machine) -> &'static str {
     if machine.ours { "tcr" } else { "elsewhere" }
@@ -1321,7 +1437,7 @@ async fn launched_sessions(
     reach: Reach,
 ) -> Result<Listing, CloudError> {
     let mut listing = Listing::default();
-    let (launchers, whole) = launcher_ids(client).await?;
+    let (launchers, whole) = all_launchers(client).await?;
     if !whole {
         listing.cuts.push(Cut {
             what: "the list of launchers is longer than was read, and the machines of the others \
@@ -1331,7 +1447,10 @@ async fn launched_sessions(
         });
     }
     for some in launchers.chunks(LISTS_AT_ONCE) {
-        let queries: Vec<String> = some.iter().map(|id| format!("&trigger_id={id}")).collect();
+        let queries: Vec<String> = some
+            .iter()
+            .map(|launcher| format!("&trigger_id={}", launcher.id))
+            .collect();
         let lists = join_all(
             queries
                 .iter()
@@ -1341,26 +1460,27 @@ async fn launched_sessions(
         for (launcher, answer) in some.iter().zip(lists) {
             let (sessions, end) = answer?;
             listing.sessions.extend(sessions);
-            listing.cuts.extend(Cut::of_launcher(&end, launcher));
+            listing.cuts.extend(Cut::of_launcher(&end, &launcher.id));
         }
     }
+    listing.launchers = launchers;
     Ok(listing)
 }
 
 /// The account's launchers, and whether those are all.
-async fn launcher_ids(client: &CloudClient) -> Result<(Vec<CloudId>, bool), CloudError> {
-    let mut ids = Vec::new();
+async fn all_launchers(client: &CloudClient) -> Result<(Vec<Launcher>, bool), CloudError> {
+    let mut launchers = Vec::new();
     let mut cursor = String::new();
     for _ in 0..MAX_PAGES {
         let path = format!("/v1/code/triggers?limit=100{cursor}");
         let body = client.get(&path).await?;
-        ids.extend(list(&body, "data").iter().filter_map(|l| id_at(l, "id")));
+        launchers.extend(list(&body, "data").iter().filter_map(Launcher::read));
         match next_page(&body) {
             Some(next) => cursor = next,
-            None => return Ok((ids, body["has_more"] != true)),
+            None => return Ok((launchers, body["has_more"] != true)),
         }
     }
-    Ok((ids, false))
+    Ok((launchers, false))
 }
 
 /// Where the reading of a list ended.

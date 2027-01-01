@@ -58,24 +58,24 @@ pub struct NewLauncher {
 /// The part of a launcher tcr reads.
 pub(super) struct Launcher {
     pub(super) id: CloudId,
-    name: String,
+    pub(super) name: String,
     enabled: bool,
     /// `None` when the answer does not say.
-    repos: Option<BTreeSet<Repo>>,
+    pub(super) repos: Option<BTreeSet<Repo>>,
     /// How many connectors it has; `None` when the answer does not say.
     connectors: Option<usize>,
 }
 
 impl Launcher {
-    fn read(body: &Value) -> Option<Self> {
+    pub(super) fn read(body: &Value) -> Option<Self> {
         // One launcher comes bare from a list and under `trigger` from some answers.
         let body = body.get("trigger").unwrap_or(body);
-        let sources = body["session_request"]["config"]["sources"].as_array();
         Some(Self {
             id: id_at(body, "id")?,
             name: body["name"].as_str().unwrap_or_default().to_string(),
             enabled: body["enabled"] == true,
-            repos: sources.map(|sources| sources.iter().filter_map(repo_of).collect()),
+            repos: repos_in(&body["session_request"]["config"]["sources"])
+                .or_else(|| repos_in(&body["job_config"]["ccr"]["session_context"]["sources"])),
             connectors: body["mcp_connections"].as_array().map(Vec::len),
         })
     }
@@ -124,9 +124,16 @@ impl Launcher {
     }
 }
 
-/// The repository of one entry of a launcher's `sources`.
+/// The repositories of a `sources` list, or `None` when there is no list.
+pub(super) fn repos_in(sources: &Value) -> Option<BTreeSet<Repo>> {
+    Some(sources.as_array()?.iter().filter_map(repo_of).collect())
+}
+
+/// The repository of one entry of `sources`.
 fn repo_of(source: &Value) -> Option<Repo> {
-    let url = source["url"].as_str()?;
+    let url = source["url"]
+        .as_str()
+        .or_else(|| source["git_repository"]["url"].as_str())?;
     let path = url.strip_prefix("https://github.com/")?;
     path.strip_suffix(".git").unwrap_or(path).parse().ok()
 }

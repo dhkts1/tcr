@@ -7,7 +7,7 @@ use std::time::Duration;
 use anyhow::{Context as _, bail};
 use clap::Subcommand;
 use tcr::clients::cloud::CloudId;
-use tcr::verbs::cloud::{Cloud, MachineId, NewLauncher, Reply, Repo, parse_length};
+use tcr::verbs::cloud::{Cloud, MachineId, NewLauncher, Only, Reply, Repo, parse_length};
 
 use super::ConfigFile;
 
@@ -84,8 +84,28 @@ struct ReadArgs {
     json: bool,
 }
 
+/// The flags of the verbs that can be limited to one launcher or repository.
+#[derive(clap::Args)]
+struct OnlyArgs {
+    /// Only the machines this launcher started.
+    #[arg(long, conflicts_with = "repo")]
+    launcher: Option<CloudId>,
+    /// Only the machines that have this GitHub repository, as OWNER/REPO.
+    #[arg(long)]
+    repo: Option<Repo>,
+}
+
+impl OnlyArgs {
+    fn only(self) -> Option<Only> {
+        let launcher = self.launcher.map(Only::Launcher);
+        launcher.or_else(|| self.repo.map(Only::Repo))
+    }
+}
+
 #[derive(clap::Args)]
 struct MachinesArgs {
+    #[command(flatten)]
+    only: OnlyArgs,
     #[command(flatten)]
     read: ReadArgs,
     /// Show closed machines too, and read all of the list of sessions that no
@@ -147,9 +167,15 @@ struct SendArgs {
 
 #[derive(clap::Args)]
 struct WaitArgs {
-    /// Machine ids, the starts of some, or their claude.ai/code links.
-    #[arg(required = true)]
+    /// Machine ids, the starts of some, or their claude.ai/code links. With
+    /// `--launcher` or `--repo` none: then it is their machines at work now.
+    #[arg(
+        required_unless_present_any = ["launcher", "repo"],
+        conflicts_with_all = ["launcher", "repo"]
+    )]
     ids: Vec<MachineId>,
+    #[command(flatten)]
+    only: OnlyArgs,
     /// Return when the first of them is finished, not all.
     #[arg(long)]
     any: bool,
@@ -174,12 +200,17 @@ struct StopArgs {
 #[derive(clap::Args)]
 struct CloseArgs {
     /// Machine ids, the starts of some, or their claude.ai/code links.
-    #[arg(required_unless_present = "idle", conflicts_with = "idle")]
+    #[arg(
+        required_unless_present = "idle",
+        conflicts_with_all = ["idle", "launcher", "repo"]
+    )]
     ids: Vec<MachineId>,
-    /// Close every finished machine, after showing them and asking. One whose helpers
-    /// still run, or may, stays open.
+    /// Close every finished machine, after showing them by launcher and asking. One
+    /// whose helpers still run, or may, stays open. `--launcher` or `--repo` limits it.
     #[arg(long)]
     idle: bool,
+    #[command(flatten)]
+    only: OnlyArgs,
     /// With `--idle`, do not ask.
     // Not `requires = "idle"`: clap waives that when `idle` conflicts with an argument given.
     #[arg(long, conflicts_with = "ids")]
@@ -261,8 +292,9 @@ async fn act(args: CloudArgs) -> anyhow::Result<()> {
     let cloud = |config: &ConfigFile| Cloud::new(&config.path());
     let reply = match args.action {
         CloudAction::Machines(a) => {
+            let only = a.only.only();
             cloud(&a.read.config)?
-                .machines(a.read.account.as_deref(), None, a.all, a.read.json)
+                .machines(a.read.account.as_deref(), only.as_ref(), a.all, a.read.json)
                 .await?
         }
         CloudAction::Start(a) => {
@@ -302,10 +334,11 @@ async fn act(args: CloudArgs) -> anyhow::Result<()> {
             }
         }
         CloudAction::Wait(a) => {
+            let only = a.only.only();
             cloud(&a.read.config)?
                 .wait(
                     &a.ids,
-                    None,
+                    only.as_ref(),
                     a.read.account.as_deref(),
                     a.any,
                     a.timeout.unwrap_or(DEFAULT_WAIT),
@@ -315,8 +348,9 @@ async fn act(args: CloudArgs) -> anyhow::Result<()> {
         }
         CloudAction::Stop(a) => cloud(&a.config)?.stop(&a.id, a.account.as_deref()).await?,
         CloudAction::Close(a) if a.idle => {
+            let only = a.only.only();
             cloud(&a.config)?
-                .close_idle(a.account.as_deref(), None, |list| {
+                .close_idle(a.account.as_deref(), only.as_ref(), |list| {
                     confirm_close(list, a.yes)
                 })
                 .await?

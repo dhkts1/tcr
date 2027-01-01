@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 
 use super::look::THOROUGH;
-use super::machines::{Fleet, Machine, MachineId, Only, State, TOO_MANY_HELP};
+use super::machines::{Fleet, Machine, MachineId, Only, Reach, State, TOO_MANY_HELP};
 use super::{AT_LIMIT, BUSY, Cloud, GONE, LOGIN, Reply, coded, exit_code, printable, shared_code};
 use crate::clients::cloud::CloudId;
 
@@ -16,20 +16,31 @@ impl Cloud {
     /// do by itself: finished, failed, closed, stopped for an answer, or with its message dropped.
     /// Prints each one that has, with the last thing it said.
     ///
+    /// With `only` it is the machines that are at work as this begins. What the same launcher
+    /// finished before is no news.
+    ///
     /// Each look is one call a machine. The events of one that is not at work are read as well:
     /// they have to bear out that no helper runs, and only they tell of a dropped message.
     pub async fn wait(
         &self,
         ids: &[MachineId],
-        _only: Option<&Only>,
+        only: Option<&Only>,
         account: Option<&str>,
         any: bool,
         timeout: Duration,
         json: bool,
     ) -> anyhow::Result<Reply> {
         let deadline = Instant::now() + timeout;
-        let fleet = self.fleet_for(ids, account).await?;
         let mut watched: BTreeMap<CloudId, String> = BTreeMap::new();
+        let fleet = match only {
+            Some(only) => {
+                let fleet = self.at_work_of(only, account).await?;
+                let machines = fleet.machines.iter();
+                watched.extend(machines.map(|m| (m.id.clone(), m.login.clone())));
+                fleet
+            }
+            None => self.fleet_for(ids, account).await?,
+        };
         for id in ids {
             let machine = fleet.pick(id)?;
             machine.cloud("wait for")?;
@@ -108,6 +119,33 @@ impl Cloud {
             self.mac.look_again().await;
             self.look_up(&asked, &mut fleet).await;
         }
+    }
+
+    /// The machines of `only` that are at work, at least one. What could not be read of the others
+    /// is said at once: the looks that follow ask for these machines alone.
+    async fn at_work_of(&self, only: &Only, account: Option<&str>) -> anyhow::Result<Fleet> {
+        let mut fleet = self.fleet(account, Reach::Sure).await?;
+        fleet.keep_only(only)?;
+        fleet.machines.retain(Machine::is_at_work);
+        let notes = fleet.notes();
+        if fleet.machines.is_empty() {
+            let code = match fleet.code() {
+                0 => GONE,
+                code => code,
+            };
+            let notes: String = notes.iter().map(|note| format!("\n  {note}")).collect();
+            return Err(coded(
+                code,
+                format!("no cloud machine of {only} is at work{notes}"),
+            ));
+        }
+        for note in notes {
+            eprintln!("[tcr] warning: {note}");
+        }
+        Ok(Fleet {
+            machines: fleet.machines,
+            ..Fleet::default()
+        })
     }
 }
 
