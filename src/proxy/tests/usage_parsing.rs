@@ -200,6 +200,47 @@ async fn sse_stream_with_malformed_utf8_after_message_start_records_truncation()
     );
 }
 
+/// A stream may open with a UTF-8 byte order mark, and `eventsource-stream` 0.2.3 panics on one
+/// (RUSTSEC-2026-0733). Whole, split across chunks or doubled, the mark must cost nothing: the
+/// first event is still read. Bytes that only begin like a mark stay in the stream.
+#[tokio::test]
+async fn sse_stream_opening_with_a_byte_order_mark_is_read_whole() {
+    let body = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\
+             \"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let openings: [&[&[u8]]; 5] = [
+        &[],
+        &[b"\xEF\xBB\xBF"],
+        &[b"\xEF", b"", b"\xBB\xBF"],
+        &[b"\xEF\xBB\xBF\xEF\xBB", b"\xBF"],
+        // U+FEC0 shares the mark's first two bytes; the blank line ends its own field.
+        &[b"\xEF\xBB", b"\x80\n\n"],
+    ];
+    for opening in openings {
+        let chunks: Vec<Result<Bytes, Infallible>> = opening
+            .iter()
+            .map(|bytes| Ok(Bytes::copy_from_slice(bytes)))
+            .chain([Ok(Bytes::from_static(body.as_bytes()))])
+            .collect();
+        let SseParse {
+            usage: parsed,
+            stream_error,
+            ..
+        } = parse_sse_usage(
+            futures::stream::iter(chunks),
+            Provider::Anthropic,
+            crate::base::provider::CODEX_RESPONSES_PATH,
+        )
+        .await;
+        assert_eq!(parsed.input_total, 5, "opening {opening:?}");
+        assert_eq!(stream_error, None, "opening {opening:?}");
+    }
+}
+
 /// RUNNING NOW's source: a `tool_use` block streamed across three
 /// `input_json_delta` fragments is reassembled and normalized exactly as the
 /// request-side parse would have done it (`cd <dir> && timeout 15 rg ...`
