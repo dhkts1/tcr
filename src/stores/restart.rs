@@ -32,22 +32,32 @@ pub const DRAIN_CEILING_TEST_ENV: &str = "TCR_TEST_DRAIN_CEILING_MS";
 pub const DIR_TEST_ENV: &str = "TCR_TEST_RESTART_DIR";
 
 /// How often a serving proxy checks that its socket file is still there. One
-/// `lstat` each time.
-const CHECK_EVERY: Duration = Duration::from_secs(5);
+/// `lstat` each time. An idle proxy wakes for it, so it is a minute and not
+/// seconds. A handoff refused in the minute after a cleaner came by works when it
+/// is tried again.
+const CHECK_EVERY: Duration = Duration::from_secs(60);
+
+/// Milliseconds that replace [`CHECK_EVERY`] for one process. For tests only.
+pub const CHECK_EVERY_TEST_ENV: &str = "TCR_TEST_RESTART_CHECK_MS";
 
 /// The drain ceiling this process uses: [`DRAIN_CEILING`], unless
-/// [`DRAIN_CEILING_TEST_ENV`] holds a whole number of milliseconds. A value that
-/// does not parse is reported and ignored.
+/// [`DRAIN_CEILING_TEST_ENV`] holds a whole number of milliseconds.
 pub fn drain_ceiling() -> Duration {
-    let Some(value) = std::env::var_os(DRAIN_CEILING_TEST_ENV) else {
-        return DRAIN_CEILING;
+    test_duration(DRAIN_CEILING_TEST_ENV, DRAIN_CEILING)
+}
+
+/// The whole number of milliseconds in the test variable `name`, or `default`
+/// when it is unset. A value that does not parse is reported and ignored.
+fn test_duration(name: &str, default: Duration) -> Duration {
+    let Some(value) = std::env::var_os(name) else {
+        return default;
     };
     let Some(Ok(ms)) = value.to_str().map(str::parse::<u64>) else {
         tracing::warn!(
             value = %value.to_string_lossy(),
-            "{DRAIN_CEILING_TEST_ENV} is not a whole number of milliseconds; using the default drain ceiling"
+            "{name} is not a whole number of milliseconds; using the default"
         );
-        return DRAIN_CEILING;
+        return default;
     };
     Duration::from_millis(ms)
 }
@@ -144,7 +154,7 @@ impl Endpoint {
             listener,
             file: file_id(&path)?,
             path,
-            check_every: CHECK_EVERY,
+            check_every: test_duration(CHECK_EVERY_TEST_ENV, CHECK_EVERY),
             repair_failing: false,
         };
         std::fs::set_permissions(&endpoint.path, std::fs::Permissions::from_mode(0o600))?;

@@ -179,6 +179,8 @@ E2E_HOME="$(mktemp -d "${TMP_ROOT%/}/tcr-e2e-codex.XXXXXX")"
 echo "scratch HOME: $E2E_HOME (deleted on exit, though not after a SIGKILL)"
 
 export HOME="$E2E_HOME"
+# The handoff sockets' directory is per user, not per HOME, and holds the real proxies' sockets.
+export TCR_TEST_RESTART_DIR="$E2E_HOME/restart"
 # Nothing of the caller's steers the scratch run: not their config or cache dir, not
 # TCR_CODEX_AUTH (beside --codex-home it makes both imports refuse to run), not their Claude Code
 # login, which a scratch HOME does not hide (it is in the login Keychain), and not a proxy

@@ -490,7 +490,12 @@ fn wait_exit(proxy: &mut Proxy, seconds: u64) {
 #[test]
 fn a_proxy_whose_handoff_directory_was_deleted_still_hands_over() {
     let home = scratch_home();
-    let mut old = Proxy::spawn(home.path(), 0, false);
+    let mut old = Proxy::spawn_with_env(
+        home.path(),
+        0,
+        false,
+        &[(tcr::stores::restart::CHECK_EVERY_TEST_ENV, "200")],
+    );
     let addr = old.ready();
     let socket = restart_socket(home.path(), old.child.id());
     std::fs::remove_dir_all(restart_dir(home.path())).unwrap();
