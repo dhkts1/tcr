@@ -783,7 +783,7 @@ fn a_load_settles_when_each_login_ends() {
     let path = tmp_path("login-terms-settled");
     let row = |name: &str, hours: i64, extra: &str| {
         format!(
-            r#"{{ "name": "{name}", "accessToken": "at", "refreshToken": "rt",
+            r#"{{ "name": "{name}", "accessToken": "at-{name}", "refreshToken": "rt",
                  "expiresAt": {}{extra} }}"#,
             now + hours * HOUR_MS
         )
@@ -860,7 +860,7 @@ fn the_ends_are_written_into_the_file_as_it_is_now() {
     let wrote = save_login_terms(&path, &config.settled_login_terms).unwrap();
     assert_eq!(wrote, DocEdit::Updated);
     doc["accounts"][0]["loginTerms"] = serde_json::json!({ "endsAt": ends });
-    let now: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let now: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert_eq!(now, doc);
 
     let bytes = fs::read(&path).unwrap();

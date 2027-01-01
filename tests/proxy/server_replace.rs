@@ -886,10 +886,10 @@ fn stood_down(home: &Path, replace: bool) -> std::process::Output {
 }
 
 /// A config with a login whose end the file does not say, a row that is set aside, and keys no
-/// build knows. The accounts are disabled and nothing is probed, so nothing is asked of Anthropic.
+/// build knows. It has a request key, which a first start makes. The accounts are disabled and nothing is probed, so nothing is asked of Anthropic.
 fn config_without_ends(ends: i64) -> serde_json::Value {
     serde_json::json!({
-        "proxy": { "port": 0 }, "claudeCodeImport": false,
+        "proxy": { "port": 0, "requestKey": "3".repeat(64) }, "claudeCodeImport": false,
         "quotaProbeSeconds": 0, "warmupSeconds": 0,
         "pacing": { "unknown": 1 }, "accountThrottle": { "minSpacingMs": 5, "unknown": 2 },
         "fleetThrottle": { "unknown": 3 }, "unknown": { "a": [1, null] },
