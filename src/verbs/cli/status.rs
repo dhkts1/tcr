@@ -206,22 +206,24 @@ pub async fn status(config_path: &Path, json: bool, check: bool) -> anyhow::Resu
         eprintln!("{line}");
     }
 
+    let cloud = crate::verbs::cloud::in_use(config_path).await;
     if json {
-        println!(
-            "{}",
-            status_rows_json(account_status_rows_at(
-                OffsetDateTime::now_utc(),
-                &snapshot,
-                &thresholds,
-                source,
-                server_build.as_ref(),
-                http1_only,
-                control.as_deref(),
-                &group_colors,
-                wire_route.as_ref(),
-                wire_traffic.as_ref(),
-            ))
+        let mut rows = account_status_rows_at(
+            OffsetDateTime::now_utc(),
+            &snapshot,
+            &thresholds,
+            source,
+            server_build.as_ref(),
+            http1_only,
+            control.as_deref(),
+            &group_colors,
+            wire_route.as_ref(),
+            wire_traffic.as_ref(),
         );
+        for row in &mut rows {
+            row.cloud.clone_from(&cloud);
+        }
+        println!("{}", status_rows_json(rows));
     } else {
         // The route problem goes ABOVE the fleet, because it outranks it: a
         // glance at `tcr status` that shows healthy accounts while Claude Code
@@ -248,6 +250,9 @@ pub async fn status(config_path: &Path, json: bool, check: bool) -> anyhow::Resu
                 spend_limits_error: spend_limits_error.as_deref(),
             })
         );
+        if let Some(cloud) = &cloud {
+            println!("{}", cloud_line(cloud));
+        }
         // A signed-out Codex row's remedy goes to stderr, below the account lines that name
         // it. It is not a probe verdict, so it never changes `--check`'s exit code.
         let home = std::env::var_os("HOME")
@@ -270,6 +275,20 @@ pub async fn status(config_path: &Path, json: bool, check: bool) -> anyhow::Resu
         return Ok(0);
     }
     Ok(StatusCheck::of(&snapshot).exit_code())
+}
+
+/// `tcr status`'s line for cloud machines, printed only when a cloud login exists.
+pub(super) fn cloud_line(cloud: &tcr_status_wire::CloudUse) -> String {
+    let why = cloud.error.as_deref();
+    if cloud.accounts == 0 {
+        return format!("cloud  unknown ({})", why.unwrap_or("no account answered"));
+    }
+    let plural = if cloud.accounts == 1 { "" } else { "s" };
+    let missing = why.map_or_default(|why| format!("; not counted: {why}"));
+    format!(
+        "cloud  {} working, {} open on {} account{plural}{missing}",
+        cloud.working, cloud.open, cloud.accounts
+    )
 }
 
 pub(super) fn status_holds_provider(

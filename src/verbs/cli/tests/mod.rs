@@ -28,7 +28,7 @@ use super::render::{
     render_accounts_json, status_rows_json,
 };
 use super::status::{
-    StatusText, build_fields, codex_traffic_notes, codex_wire_facts, eligible_token,
+    StatusText, build_fields, cloud_line, codex_traffic_notes, codex_wire_facts, eligible_token,
     holds_provider, relogin_hint_lines, render_status_text, skew_report, status_holds_provider,
 };
 use crate::base::build_info::{self, BuildInfo};

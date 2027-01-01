@@ -451,6 +451,29 @@ fn the_claude_verdict_is_skipped_in_a_codex_only_fleet() {
 
 /// **The stderr notes say what tcr did with codex in the last ten minutes**, each only
 /// when its count is above zero.
+/// The cloud line says what was counted and, apart from it, what was not.
+#[test]
+fn the_cloud_line_never_passes_a_failure_off_as_zero() {
+    let cloud = |accounts, error: Option<&str>| tcr_status_wire::CloudUse {
+        working: 3,
+        open: 5,
+        accounts,
+        error: error.map(str::to_string),
+    };
+    assert_eq!(
+        cloud_line(&cloud(2, None)),
+        "cloud  3 working, 5 open on 2 accounts"
+    );
+    assert_eq!(
+        cloud_line(&cloud(1, Some("bob@example.com: no answer"))),
+        "cloud  3 working, 5 open on 1 account; not counted: bob@example.com: no answer"
+    );
+    assert_eq!(
+        cloud_line(&cloud(0, Some("bob@example.com: no answer"))),
+        "cloud  unknown (bob@example.com: no answer)"
+    );
+}
+
 #[test]
 fn status_prints_the_codex_traffic_notes_on_stderr() {
     let traffic = tcr_status_wire::CodexTraffic {
