@@ -61,7 +61,25 @@ impl World {
             .collect()
     }
 
-    fn answer(&mut self, token: &str, method: &str, path: &str, body: &Value) -> (u16, Value) {
+    /// The sessions a list gives. As Anthropic does: the plain list leaves out every session that
+    /// a launcher started, and `trigger_id` gives that launcher's alone. Newest activity first.
+    fn listed(&self, token: &str, query: &str) -> Vec<Value> {
+        let launcher = form_urlencoded::parse(query.as_bytes())
+            .find(|(key, _)| key == "trigger_id")
+            .map(|(_, id)| json!(id));
+        let mut rows = self.sessions.get(token).cloned().unwrap_or_default();
+        rows.retain(|row| row.get("trigger_id") == launcher.as_ref());
+        rows.sort_by_key(|row| std::cmp::Reverse(row["last_event_at"].to_string()));
+        rows
+    }
+
+    fn answer(
+        &mut self,
+        token: &str,
+        method: &str,
+        (path, query): (&str, &str),
+        body: &Value,
+    ) -> (u16, Value) {
         if self.broken.contains(token) {
             let message = format!("bad day for Bearer {token}");
             return (
@@ -79,7 +97,7 @@ impl World {
                 ]}),
             ),
             ("GET", ["code", "sessions"]) => {
-                let data = self.sessions.get(token).cloned().unwrap_or_default();
+                let data = self.listed(token, query);
                 let next = self.many_sessions.then_some("older");
                 (200, json!({ "data": data, "next_cursor": next }))
             }
@@ -181,6 +199,7 @@ async fn serve(State(world): State<Arc<Mutex<World>>>, request: Request) -> Resp
         .to_string();
     let method = request.method().to_string();
     let path = request.uri().path().to_string();
+    let query = request.uri().query().unwrap_or_default().to_string();
     let bytes = axum::body::to_bytes(request.into_body(), 1 << 20)
         .await
         .unwrap();
@@ -201,7 +220,7 @@ async fn serve(State(world): State<Arc<Mutex<World>>>, request: Request) -> Resp
         if path == "/token" {
             world.refresh(&body)
         } else {
-            world.answer(&token, &method, &path, &body)
+            world.answer(&token, &method, (&path, &query), &body)
         }
     };
     (
@@ -272,10 +291,17 @@ impl Bench {
         self.world.lock().unwrap()
     }
 
+    /// Give `login` these sessions, and the launcher [`session`] says started the machines.
     fn give(&self, login: &str, sessions: Vec<Value>) {
-        self.world()
-            .sessions
-            .insert(format!("at-{login}"), sessions);
+        let token = format!("at-{login}");
+        let mut world = self.world();
+        let launchers = world.launchers.entry(token.clone()).or_default();
+        if !launchers.iter().any(|launcher| launcher["id"] == NIGHTLY) {
+            launchers.push(json!({
+                "id": NIGHTLY, "name": "nightly", "enabled": true, "mcp_connections": [],
+            }));
+        }
+        world.sessions.insert(token, sessions);
     }
 
     /// The action record as `account action outcome`.
@@ -293,12 +319,20 @@ impl Bench {
     }
 }
 
-/// A session as the list gives it. `worker` is its `worker_status`.
+/// The launcher that started every machine [`session`] makes.
+const NIGHTLY: &str = "trig_nightly";
+
+/// A session as the list gives it. `worker` is its `worker_status`. A machine is one that a
+/// launcher started; a Remote Control session has no launcher.
 fn session(id: &str, kind: &str, worker: &str, last: &str) -> Value {
-    json!({
+    let mut row = json!({
         "id": id, "title": format!("task of {id}"), "status": "active", "worker_status": worker,
         "environment_kind": kind, "created_at": "2026-01-01T00:00:00Z", "last_event_at": last,
-    })
+    });
+    if kind == "anthropic_cloud" {
+        row["trigger_id"] = json!(NIGHTLY);
+    }
+    row
 }
 
 /// The events of a finished turn that said `text`.
