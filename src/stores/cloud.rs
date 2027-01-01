@@ -96,6 +96,9 @@ pub struct StartedMachine {
     /// to a second organization of the same person. Not in rows of an older tcr.
     #[serde(default)]
     pub org_uuid: Option<String>,
+    /// Its repositories, each as `owner/repo`. `None` when they are not known.
+    #[serde(default)]
+    pub repos: Option<Vec<String>>,
 }
 
 /// The task of a machine something else started, as its log said.
@@ -104,6 +107,10 @@ pub struct StartedMachine {
 pub struct SeenTask {
     pub task: String,
     pub at_ms: i64,
+    /// Whether `task` was read without the launcher's own prompt. Not in rows of an older tcr, which
+    /// could take that prompt for the task; those are read again once.
+    #[serde(default)]
+    pub without_prompt: bool,
 }
 
 /// What tcr did to a machine.
@@ -153,6 +160,11 @@ pub struct CloudFile {
     /// its limit ends.
     #[serde(default)]
     pub benched_until: BTreeMap<String, i64>,
+    /// The environment chosen for new launchers, by id. Not in the login's own row, which a new
+    /// sign-in replaces and the login of this Mac does not have. The key is the person's with the
+    /// organization's, because an environment belongs to one member.
+    #[serde(default)]
+    pub environments: BTreeMap<String, String>,
     /// By full session id.
     #[serde(default)]
     pub machines: BTreeMap<String, StartedMachine>,
@@ -168,6 +180,7 @@ impl Default for CloudFile {
             logins: Vec::new(),
             starts: Vec::new(),
             benched_until: BTreeMap::new(),
+            environments: BTreeMap::new(),
             machines: BTreeMap::new(),
             tasks: BTreeMap::new(),
         }
@@ -402,6 +415,21 @@ impl CloudStore {
             .open(path)
             .and_then(|mut file| file.write_all(format!("{new}\n").as_bytes()))
             .with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// The lines of the action record from `since_ms` on.
+    pub fn recent_actions(&self, since_ms: i64) -> anyhow::Result<Vec<ActionLine>> {
+        let text = match fs::read_to_string(&self.record_path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(err).with_context(|| format!("reading {}", self.record_path.display()));
+            }
+        };
+        let lines = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<ActionLine>(line).ok());
+        Ok(lines.filter(|line| line.t >= since_ms).collect())
     }
 
     /// Held while a launcher is created, so starts running at once do not each create one: a

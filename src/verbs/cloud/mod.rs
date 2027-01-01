@@ -6,7 +6,7 @@
 //!
 //! The work is split by what it acts on: [`machines`] lists, sends to, stops and closes machines,
 //! [`log`] reads one, [`start`] starts one on the account with the most room, and [`launchers`]
-//! holds the launchers a start fires.
+//! holds the launchers a start fires, made in one of the [`environments`].
 //!
 //! Every verb returns a [`Reply`] and prints nothing, except `log`, which hands over its text as
 //! it arrives because `--follow` runs for as long as the machine does.
@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail};
-use futures::future::join_all;
+use futures::future::{join, join_all};
 use serde_json::Value;
 use tcr_status_wire::CloudUse;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -37,6 +37,7 @@ use crate::stores::cloud::{
     StartedMachine, places_key,
 };
 
+mod environments;
 mod launchers;
 mod log;
 mod look;
@@ -46,8 +47,9 @@ mod start;
 mod tests;
 mod wait;
 
+pub use environments::{BaseUrl, NewEnvironment, SecretHeader};
 pub use launchers::{NewLauncher, Repo};
-pub use machines::MachineId;
+pub use machines::{MachineId, Only};
 
 /// The longest between a start and the time its machine was created, clocks apart included.
 const START_TAKES_MS: i64 = 2 * 60 * 1000;
@@ -215,6 +217,11 @@ impl Account {
         }
     }
 
+    /// What is kept for this person in this organization.
+    fn member_key(&self) -> String {
+        format!("{} {}", self.account_uuid, self.places_key)
+    }
+
     /// Whether `started` was made with this login. A name can pass to another organization.
     fn has_started(&self, started: &StartedMachine) -> bool {
         self.name == started.login
@@ -306,9 +313,11 @@ impl Cloud {
         self.store.update(|file| file.save_login(login)).await
     }
 
-    /// Every login, its machines, its starts in the past hour, and its limit if it is at one.
+    /// Every login, its machines, its starts in the past hour, its limit if it is at one, and how it
+    /// is set up.
     pub async fn accounts(&self) -> anyhow::Result<Reply> {
-        let fleet = self.fleet(None, Reach::Recent).await?;
+        let (fleet, mut setups) = join(self.fleet(None, Reach::Recent), self.setups()).await;
+        let fleet = fleet?;
         let file = self.store.read()?;
         let now = crate::now_ms();
         let accounts = self.accounts_in(&file);
@@ -320,6 +329,8 @@ impl Cloud {
             "OPEN",
             "STARTS (1H)",
             "AT ITS LIMIT UNTIL",
+            "GITHUB",
+            "NEW LAUNCHERS IN",
             "LOGIN",
         ])];
         for login in &accounts {
@@ -342,6 +353,8 @@ impl Cloud {
                 (true, _) => format!("{known}+"),
                 (false, _) => known.to_string(),
             };
+            let setup = setups.remove(&login.name);
+            let [github, environment] = setup.unwrap_or_default().cells();
             rows.push(vec![
                 login.name.clone(),
                 shown(count.working),
@@ -350,6 +363,8 @@ impl Cloud {
                 starts,
                 file.benched(&login.account_uuid, now)
                     .map_or_else(|| "-".to_string(), |until| clock(until, now)),
+                github,
+                environment,
                 login.source.words().to_string(),
             ]);
         }
@@ -388,7 +403,12 @@ impl Cloud {
             .store
             .update(|file| {
                 for (id, task) in tasks {
-                    file.tasks.insert(id, SeenTask { task, at_ms: now });
+                    let seen = SeenTask {
+                        task,
+                        at_ms: now,
+                        without_prompt: true,
+                    };
+                    file.tasks.insert(id, seen);
                 }
                 for (login, until) in full {
                     let Ok(key) = self.account_in(file, &login).map(|one| one.places_key) else {
@@ -471,21 +491,6 @@ impl Cloud {
             .await
             .map_err(|_| anyhow!("no answer within {limit:?}"))?
             .map_err(anyhow::Error::from)
-    }
-
-    /// The environments a machine can start in.
-    pub async fn environments(&self, account: Option<&str>, json: bool) -> anyhow::Result<Reply> {
-        let client = self.client_for(&self.one_login(account).await?).await?;
-        let body = client.get("/v1/environment_providers").await?;
-        if json {
-            return Reply::json(&body);
-        }
-        let mut rows = vec![row(["ID", "NAME", "KIND", "STATE"])];
-        for environment in list(&body, "environments") {
-            rows.push(row(["environment_id", "name", "kind", "state"]
-                .map(|key| environment[key].as_str().unwrap_or("-"))));
-        }
-        Ok(Reply::of(table(&rows)))
     }
 
     /// The login `account` names, or the only one there is.

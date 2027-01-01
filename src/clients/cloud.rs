@@ -3,7 +3,8 @@
 //!
 //! Measured 2027-01-01 with a real login. The token names the organization, so no organization
 //! header is sent. The `anthropic-beta` values decide the route: without them, or with
-//! `oauth-2025-04-20` beside them, the launcher routes answer 404.
+//! `oauth-2025-04-20` beside them, the launcher routes answer 404. What an account has linked is
+//! asked under `oauth-2025-04-20` alone, and an environment was made under the one of its own.
 
 use std::fmt;
 use std::str::FromStr;
@@ -19,6 +20,17 @@ use super::mac_login::{MacLogin, MacLoginError};
 pub const API_BASE: &str = "https://api.anthropic.com";
 
 const BETA: &str = "ccr-triggers-2026-01-30,ccr-byoc-2025-07-29";
+
+/// The `anthropic-beta` value the route at `path` was measured with.
+fn beta(path: &str) -> &'static str {
+    if path.starts_with("/api/oauth/") {
+        "oauth-2025-04-20"
+    } else if path.starts_with("/v1/environment_providers/cloud/") {
+        "ccr-byoc-2025-07-29"
+    } else {
+        BETA
+    }
+}
 
 /// No call here streams, so one that takes this long has stalled.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -123,11 +135,24 @@ fn plain(text: &str) -> String {
         .collect()
 }
 
+/// As many characters of a secret as an error may repeat.
+const ECHO_CHARS: usize = 8;
+
+/// Whether `text` repeats a piece of `secret`, which is ASCII. An error can quote it cut or escaped,
+/// so a piece is enough.
+fn echoes(text: &str, secret: &str) -> bool {
+    let piece = ECHO_CHARS.min(secret.len()).max(1);
+    let mut pieces = secret.as_bytes().windows(piece);
+    pieces.any(|piece| std::str::from_utf8(piece).is_ok_and(|piece| text.contains(piece)))
+}
+
 /// One account's view of the API. No `Debug`: it holds the access token.
 pub struct CloudClient {
     http: reqwest::Client,
     base: String,
     token: String,
+    /// What is sent in a body and must not come back in an error.
+    hidden: Option<String>,
     /// Where `token` came from, when it is the login Claude Code holds on this Mac.
     mac: Option<Arc<MacLogin>>,
 }
@@ -139,6 +164,7 @@ impl CloudClient {
             http: http.clone(),
             base: base.to_string(),
             token: token.to_string(),
+            hidden: None,
             mac: None,
         }
     }
@@ -149,6 +175,20 @@ impl CloudClient {
             mac: Some(Arc::clone(mac)),
             ..Self::new(http, base, token)
         }
+    }
+
+    /// This client, which keeps back the message of an error that repeats a piece of `secret`.
+    pub fn hiding(self, secret: &str) -> Self {
+        Self {
+            hidden: Some(secret.to_string()),
+            ..self
+        }
+    }
+
+    /// This client, which takes a 401 as it is. Otherwise one to the login of this Mac can mean
+    /// for every other call that the login has run out.
+    pub fn without_second_try(self) -> Self {
+        Self { mac: None, ..self }
     }
 
     pub async fn get(&self, path: &str) -> Result<Value, CloudError> {
@@ -201,7 +241,7 @@ impl CloudClient {
             .request(method, format!("{}{path}", self.base))
             .header("Authorization", format!("Bearer {token}"))
             .header("anthropic-version", "2023-06-01")
-            .header("anthropic-beta", BETA)
+            .header("anthropic-beta", beta(path))
             .timeout(TIMEOUT);
         if let Some(body) = body {
             request = request.json(body);
@@ -222,6 +262,12 @@ impl CloudClient {
         let message = body["error"]["message"].as_str().unwrap_or(&text);
         // Before the cut, so a token the error echoes cannot survive it in part.
         let message = plain(&message.replace(token, "[token]"));
+        let message = match &self.hidden {
+            Some(secret) if echoes(&message, secret) => {
+                "its message repeats the secret that was sent, so it is not shown".to_string()
+            }
+            _ => message,
+        };
         Err(CloudError::Refused {
             status: status.as_u16(),
             message: message.chars().take(ERROR_TEXT_CHARS).collect(),

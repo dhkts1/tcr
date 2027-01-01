@@ -1481,8 +1481,9 @@ a failed mint, so it does not change the exit code.
 
 Claude cloud machines: the sessions of [claude.ai/code](https://claude.ai/code), each on a
 computer at Anthropic. `tcr cloud` lists, starts, reads and ends them on any account signed in
-for it, and on the one Claude Code is signed in with on this Mac. A machine is paid by the account that started it and does not go through the proxy, so
-none of this needs a running server.
+for it, and on the one Claude Code is signed in with on this Mac. None of this needs a running server.
+A machine is paid by the account that started it and does not go through the proxy, unless you
+[set the account up for that](#machines-on-other-accounts-paid-by-this-pool).
 
 ```
 tcr cloud login
@@ -1493,30 +1494,33 @@ tcr cloud send ID "now open a pull request"
 tcr cloud wait ID... --any
 tcr cloud stop ID
 tcr cloud close ID...
+tcr cloud environment create --name pool --base-url https://relay.example.com --header-file FILE
 ```
 
 | command | what it does |
 |---|---|
 | `login` | sign an account in through the browser. Separate from `tcr login`: these calls need a scope a pool login does not have. Signing in again replaces that account's sign-in, and its pool login keeps working |
-| `accounts` | each account's machines: working (main thread), with helpers running, and open; its starts in the past hour, and when its start limit ends. `?` is not known, and `3+` starts are those tcr recorded while the account does not answer. The last column says where the login comes from |
-| `machines` | the open machines of every account, newest activity first, each with its state. `--all` adds the closed ones and the old ones, below. An account that does not answer is named under the table and the exit code is not 0, and so it is with this Mac's login when it has run out or could not be read |
-| `start "task"` (or `run`) | start a machine, with the repositories of each `--repo`. `--wait` waits when every account is at its limit, for at most `--max-wait` (2h), `--launcher ID` uses that launcher |
-| `log ID` | one line an event, then the final answer. `--follow` prints until the turn ends or the machine is closed or fails, `--limit N` reads that many events (100) |
+| `accounts` | each account's machines: working (main thread), with helpers running, and open; its starts in the past hour, and when its start limit ends. `?` is not known, and `3+` starts are those tcr recorded while the account does not answer. GITHUB says whether GitHub is linked to the account, and NEW LAUNCHERS IN names the environment `start` makes launchers in, or `none chosen` when there are several. Both cost one request an account beside the lists below, and `?` there does not change the exit code. The last column says where the login comes from |
+| `machines` | the open machines of every account, newest activity first, each with its state. `--launcher` or `--repo` limits it, below. `--all` adds the closed ones and the old ones, below. An account that does not answer is named under the table and the exit code is not 0, and so it is with this Mac's login when it has run out or could not be read. A line says so when tcr started machines in the last 3 days with a login that is not here now |
+| `start "task"` (or `run`) | start a machine, with the repositories of each `--repo`. `--wait` waits when every account is at its limit, for at most `--max-wait` (2h), `--launcher ID` uses that launcher. It prints the environment the machine runs in and whether that is the chosen one |
+| `log ID` | one line an event, then the final answer. `--follow` prints until the turn ends or the machine is closed or fails; helpers may go on after that, and `wait` waits for them too, `--limit N` reads that many events (100) |
 | `send ID "text"` | give a machine a message; an idle one wakes with its files and history. `--file F` sends one message a line, each an id, a tab and the text (`-` is standard input), and prints one result a line. It looks up to 10 seconds whether the message was dropped (exit code 12) |
-| `wait ID...` | block until all of them, or with `--any` the first, are finished, helpers included, then print what each said last. `--timeout` takes `90s` or `1h30m` (30m). One that fails, is closed, needs an answer or had its message dropped ends its own wait too |
+| `wait ID...` | block until all of them, or with `--any` the first, are finished, helpers included, then print what each said last. `--timeout` takes `90s` or `1h30m` (30m). One that fails, is closed, needs an answer or had its message dropped ends its own wait too. With `--launcher` or `--repo` in place of the IDs, it waits for their machines that are at work as it begins. When none is, it says so and ends with 0, or with 11 when one needs an answer, 12 when one's message did not run, and 1 when some were left out or it is not known whether they work. Such a code also stands when others were at work and have finished, but not with `--any`. Right after a `start` or `send` wait by ID: the list can lag behind, so for two minutes a machine tcr gave work that it does not show at work makes this end with 1 |
 | `stop ID` | interrupt the current work. It says stopped only when the machine confirms it, within 30 seconds |
-| `close ID...`, `close --idle` | close machines. `--idle` takes every finished one, shows them and asks; `--yes` does not ask. Each is looked at again just before it is closed, and left open when it has woken |
-| `environments` | the environments an account can start machines in |
-| `launcher list\|create\|get\|update` | the launchers, below. `update ID --body JSON` sends Anthropic's API that change |
+| `close ID...`, `close --idle` | close machines. `--idle` takes every finished one, shows them by launcher with a count each, and asks; `--yes` does not ask. `--launcher` or `--repo` limits it. Each is looked at again just before it is closed, and left open when it has woken |
+| `environments` | the environments an account can start machines in; `here` marks the one its new launchers use. `--json` shows `[hidden]` for the values of variables and for the setup script, which can hold keys |
+| `environment create\|use` | make an environment whose machines send their model calls to an address of yours, or choose the one an account's new launchers use, [below](#machines-on-other-accounts-paid-by-this-pool) |
+| `launcher list\|create\|get\|update` | the launchers, below. `update ID --body JSON` sends Anthropic's API that change. `--json` hides what `environments --json` hides |
 
 `--account NAME` picks an account, by the name `tcr cloud accounts` shows. Every command but
-`login`, `accounts`, `stop` and `close` takes `--json`.
+`login`, `accounts`, `stop`, `close` and `environment` takes `--json`.
 
 **This Mac's login.** The account Claude Code is signed in with needs no `tcr cloud login`. tcr reads
 that login from the Keychain at each run (or from the file `TCR_CLAUDE_CODE_CREDENTIALS` names, and
 elsewhere than on a Mac only from there), asks Anthropic whose it is, and never saves or renews it: a
-renewal would sign Claude Code out. When it has run out, open Claude Code once; `wait` goes on and
-finds the renewed login by itself. A login that cannot be read or used is named on standard error and
+renewal would sign Claude Code out. When it has run out, open Claude Code once. A `wait` under way goes on
+and finds the renewed login by itself; one that begins with a login that has run out ends with exit
+code 13. A login that cannot be read or used is named on standard error and
 the other accounts go on. When the same account was also saved with `tcr cloud login`, the saved login
 is used, and this Mac's only once Anthropic no longer takes that one.
 
@@ -1534,6 +1538,12 @@ machine that wakes meanwhile moves there. An older machine that no launcher star
 under the output says that the list was cut. `machines --all` reads the whole list, up to 2,000
 sessions.
 
+**One project.** An account can hold the machines of several people and projects. `--launcher ID` limits
+`machines`, `wait` and `close --idle` to what that launcher started, and `--repo OWNER/REPO` to the
+machines that have that repository, alone or beside others. Look at the list `close --idle` shows before
+you say yes. What counts is what the machine was started with, also when its launcher was edited since.
+A machine whose list entry does not say is left out, and a line under the output says how many.
+
 **States**, and how to learn whether helpers run:
 
 | state | meaning |
@@ -1548,7 +1558,8 @@ sessions.
 
 TASK is the first words of the task. The list has only the launcher's name, so tcr reads the last
 1,000 events of a machine at work once for it and remembers it. A machine with a longer log, or one
-that finished before tcr saw it, keeps the launcher's name. A word that looks like a key is shown and
+that finished before tcr saw it, keeps the launcher's name. When the launcher has a prompt of its own,
+TASK is the text that came with the run. A word that looks like a key is shown and
 kept as `[key]`. LAST ACTIVITY counts the helpers' too.
 
 An account with 9 launchers and 28 machines at work, 8 of them with helpers running, costs 39 requests
@@ -1586,9 +1597,43 @@ An account that does not answer, or cannot start one, is passed over and named; 
 answers with a 5xx or not at all may have gone through, so it is not tried again.
 
 A machine starts from a **launcher**, which holds its repositories, model and standing prompt. tcr
-keeps one for each account and set of repositories and creates it on first use, with no schedule.
+keeps one for each account and set of repositories and creates it on first use, with no schedule, in
+the account's only environment or in the one you chose. Once you have chosen one, a launcher tcr keeps
+in another is no longer used, and a new one is made. `start` refuses when the chosen environment is not
+active any more, or when the launcher does not say that it is in it. With several environments and no choice, `start`
+makes no launcher and lists them.
 Anthropic attaches every connector of the account (mail, chat) to a new launcher; tcr clears them,
 and never starts a launcher that has one.
+
+### Machines on other accounts, paid by this pool
+
+An account gives the machine, and by default it also pays for the model calls. In an environment made
+here, the machines send those calls to an address of yours instead: a relay that Anthropic's machines
+can reach and that passes them on to your tcr. tcr then picks who pays, as for any other client.
+
+1. `tcr cloud login`, once for each account.
+2. Link GitHub at [claude.ai/code](https://claude.ai/code) as that account, with the login's
+   organization chosen there. Only `start --repo` needs it. `tcr cloud accounts` shows `linked`.
+3. Put the header your relay asks for in a file, one line, and make the environment with it. Give each
+   account a key of its own, so that one can be taken back.
+
+   ```
+   $ chmod 600 alice.header
+   $ cat alice.header
+   X-Relay-Key: KEY
+   $ tcr cloud environment create --account alice@example.com --name pool \
+       --base-url https://relay.example.com --header-file alice.header
+   ```
+
+4. `tcr cloud start "fix the flaky test" --account alice@example.com` makes its launcher there, and so
+   does every later start on that account. `tcr cloud accounts` names the environment.
+
+The machines may reach the host of `--base-url` beside Anthropic's default ones. The header goes to
+Anthropic, which keeps it in the environment, and tcr does not print, log or save it. The
+machine has it too: `tcr cloud log` can show what a machine printed, its variables included. The address must
+be https, and a second environment with the name of an active one is refused. To go back, choose the
+account's first environment: `tcr cloud environments` lists them, and `tcr cloud environment use ID`
+chooses. A launcher named with `--launcher` stays in the environment it has.
 
 ### Exit codes
 
@@ -1597,7 +1642,7 @@ and never starts a launcher that has one.
 | 0 | done |
 | 1 | any other failure, or several different ones. Also when this Mac's login could not be read, was changed to another account meanwhile, or Anthropic did not say whose it is: that can pass by itself |
 | 2 | the command line does not parse |
-| 10 | the machine is closed, or there is none |
+| 10 | the machine is closed, or there is none. With `wait --launcher` or `--repo` only when a machine it waited for was closed meanwhile |
 | 11 | the machine is busy: `wait` ran out of time or it needs an answer, or a `stop` was not confirmed |
 | 12 | every account is at its start limit, or a message did not run because the organization has too many machines at work (`send`, `wait`, `log --follow`): try again later |
 | 13 | no such cloud login, or Anthropic refuses it: run `tcr cloud login`, or for this Mac's login open Claude Code once. Also a machine that was started on an account not signed in now, or not the one `--account` names: it may still run, so do not start its task again |
@@ -1607,7 +1652,8 @@ and never starts a launcher that has one.
 
 All sit beside the config, readable by their owner only, and move with `--config`.
 `tcr-cloud.json` holds the sign-ins, the starts and the limits, and for 90 days the first 80
-characters of the task of each machine tcr started or read the log of. It is not part of `tcr.json`.
+characters of the task of each machine tcr started or read the log of, and the id of the environment
+chosen for an account. It is not part of `tcr.json`.
 `tcr-cloud-actions.jsonl` gets one line for each start, send, stop and close (`t`, `account`,
 `machine`, `action`, `outcome`), never the text, and keeps 90 days. `tcr-cloud-use.json` is the count
 `tcr status` shows.
