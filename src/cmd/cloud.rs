@@ -55,7 +55,8 @@ enum CloudAction {
     /// Sign an account in through the browser for cloud machines. Separate from
     /// `tcr login`, and signing in again replaces that account's sign-in.
     Login(LoginArgs),
-    /// List the accounts signed in for cloud machines, with their machines and limits.
+    /// List the accounts signed in for cloud machines, with their machines and limits. The
+    /// one Claude Code is signed in with on this Mac is among them without a sign-in here.
     Accounts(LoginArgs),
     /// List the environments an account can start machines in.
     Environments(ReadArgs),

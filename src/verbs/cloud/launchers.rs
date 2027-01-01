@@ -149,7 +149,7 @@ fn kept_name(repos: &BTreeSet<Repo>) -> String {
 impl Cloud {
     /// `tcr cloud launcher list`.
     pub async fn launchers(&self, account: Option<&str>, json: bool) -> anyhow::Result<Reply> {
-        let client = self.client_for(&self.one_login(account)?).await?;
+        let client = self.client_for(&self.one_login(account).await?).await?;
         let body = client.get("/v1/code/triggers").await?;
         if json {
             return Reply::json(&body);
@@ -203,7 +203,7 @@ impl Cloud {
         account: Option<&str>,
         json: bool,
     ) -> anyhow::Result<Reply> {
-        let client = self.client_for(&self.one_login(account)?).await?;
+        let client = self.client_for(&self.one_login(account).await?).await?;
         if new.name.is_some() {
             return launcher_reply(&self.create_on(&client, new).await?, json);
         }
@@ -305,7 +305,7 @@ impl Cloud {
     ) -> anyhow::Result<(String, Value)> {
         let path = format!("/v1/code/triggers/{id}");
         let mut silent = Vec::new();
-        for login in self.logins(account)? {
+        for login in self.logins(account).await? {
             let answer = match self.client_for(&login).await {
                 Ok(client) => client.get(&path).await.map_err(anyhow::Error::from),
                 Err(why) => Err(why),

@@ -15,11 +15,11 @@ use serde_json::{Value, json};
 use super::launchers::{Repo, read_launcher};
 use super::machines::{Fleet, Reach};
 use super::{
-    Cloud, Listed, Reply, START_TAKES_MS, about_launcher, clock, coded, exit_code, id_at,
+    Account, Cloud, Listed, Reply, START_TAKES_MS, about_launcher, clock, coded, exit_code, id_at,
     leading_length, listed_starts, machines, one_line, shared_code, starts, task_words,
 };
 use crate::clients::cloud::{CloudError, CloudId};
-use crate::stores::cloud::{Action, CloudFile, CloudLogin, Outcome, Start, StartedMachine};
+use crate::stores::cloud::{Action, CloudFile, Outcome, Start, StartedMachine};
 
 /// Added to the time a 429 names, which was about a minute too short in practice.
 const SPARE_WAIT_MS: i64 = 90 * 1000;
@@ -47,23 +47,23 @@ const MACHINES_AT_ONCE: usize = 28;
 struct Room {
     /// Starts in the past hour, by person.
     listed: Listed,
-    /// Machines at work, helpers' included, by [`CloudLogin::places_key`].
+    /// Machines at work, helpers' included, by [`Account::places_key`].
     at_work: HashMap<String, BTreeSet<String>>,
     /// Every machine on the lists.
     seen: HashSet<String>,
 }
 
 impl Room {
-    fn read(file: &CloudFile, fleet: &Fleet, now_ms: i64) -> Self {
+    fn read(accounts: &[Account], fleet: &Fleet, now_ms: i64) -> Self {
         let mut at_work: HashMap<String, BTreeSet<String>> = HashMap::new();
-        for login in &file.logins {
+        for login in accounts {
             at_work
-                .entry(login.places_key())
+                .entry(login.places_key.clone())
                 .or_default()
                 .extend(fleet.at_work(&login.name));
         }
         Self {
-            listed: listed_starts(file, fleet, now_ms),
+            listed: listed_starts(accounts, fleet, now_ms),
             at_work,
             seen: fleet.machines.iter().map(|m| m.id.to_string()).collect(),
         }
@@ -71,8 +71,13 @@ impl Room {
 
     /// How close `login` is to a limit: the larger of its two shares, then both together. Both are
     /// over the product of the limits, so they compare as whole numbers.
-    fn used(&self, file: &CloudFile, login: &CloudLogin, now_ms: i64) -> (usize, usize) {
-        let places = login.places_key();
+    fn used(
+        &self,
+        file: &CloudFile,
+        accounts: &[Account],
+        login: &Account,
+        now_ms: i64,
+    ) -> (usize, usize) {
         // Starts made since the lists were read, or that they do not show yet.
         let fresh = file
             .starts
@@ -83,11 +88,12 @@ impl Room {
                 start.machine.as_ref().is_none_or(unseen)
             })
             .filter(|start| {
-                file.login(&start.login)
-                    .is_ok_and(|made_with| made_with.places_key() == places)
+                accounts
+                    .iter()
+                    .any(|one| one.name == start.login && one.places_key == login.places_key)
             })
             .count();
-        let at_work = self.at_work.get(&places).map_or(0, BTreeSet::len) + fresh;
+        let at_work = self.at_work.get(&login.places_key).map_or(0, BTreeSet::len) + fresh;
         let started = starts(file, &self.listed, &login.account_uuid, now_ms);
         let (machines, starts) = (at_work * STARTS_AN_HOUR, started * MACHINES_AT_ONCE);
         (machines.max(starts), machines + starts)
@@ -169,19 +175,35 @@ impl Cloud {
         json: bool,
     ) -> anyhow::Result<Reply> {
         let repos: BTreeSet<Repo> = repos.iter().cloned().collect();
+        let mut fleet = None;
         let mut candidates = match launcher {
             Some(id) => vec![self.launcher_owner(id, account).await?.0],
-            None => self.logins(account)?,
+            // Several to choose from, whatever the login of this Mac turns out to be.
+            None if account.is_none() && self.store.read()?.logins.len() > 1 => {
+                let listed = self.fleet(None, Reach::Recent).await?;
+                if let Some(why) = &listed.no_mac {
+                    self.tell(why);
+                }
+                fleet.insert(listed).logins.clone()
+            }
+            None => self.logins(account).await?,
         };
         // Accounts passed over, with the reason.
         let mut errors: Vec<(String, anyhow::Error)> = Vec::new();
         // With one login there is nothing to choose between.
         let room = if candidates.len() > 1 {
-            let mut fleet = self.fleet(candidates.clone(), Reach::Recent).await?;
+            let mut fleet = match fleet {
+                Some(fleet) => fleet,
+                None => self.fleet(None, Reach::Recent).await?,
+            };
             // An account that does not answer has an unknown number of starts, not none.
             errors.append(&mut fleet.failures);
             candidates.retain(|login| !errors.iter().any(|(failed, _)| failed == login));
-            Room::read(&self.store.read()?, &fleet, crate::now_ms())
+            Room::read(
+                &self.accounts_in(&self.store.read()?),
+                &fleet,
+                crate::now_ms(),
+            )
         } else {
             Room::default()
         };
@@ -289,16 +311,17 @@ impl Cloud {
         }
         let now = crate::now_ms();
         let mut locked = self.store.lock().await?;
+        let accounts = self.accounts_in(&locked.file);
         let mut best: Option<(Rank, Reserved)> = None;
         for login in std::mem::take(left) {
-            let saved = locked.file.login(&login)?.clone();
-            let account_uuid = saved.account_uuid.clone();
+            let account = self.account_in(&locked.file, &login)?;
+            let account_uuid = account.account_uuid.clone();
             if let Some(until) = locked.file.benched(&account_uuid, now) {
                 waits.push((login, until));
                 continue;
             }
-            let full = locked.file.benched(&saved.places_key(), now).is_some();
-            let rank = (full, room.used(&locked.file, &saved, now));
+            let full = locked.file.benched(&account.places_key, now).is_some();
+            let rank = (full, room.used(&locked.file, &accounts, &account, now));
             let start = Start {
                 account_uuid,
                 login: login.clone(),
@@ -352,6 +375,7 @@ impl Cloud {
             });
         }
         launcher.ready()?;
+        let org_uuid = self.account_in(&file, login)?.org_uuid;
         let path = format!("/v1/code/triggers/{}/run", launcher.id);
         match client.post(&path, &json!({ "text": task })).await {
             Ok(body) => {
@@ -366,6 +390,7 @@ impl Cloud {
                     launcher: launcher.id.to_string(),
                     task: task_words(task),
                     at_ms: crate::now_ms(),
+                    org_uuid,
                 };
                 let saved = self
                     .store
@@ -398,7 +423,7 @@ impl Cloud {
                 let key = if names_the_launcher(&message) {
                     launcher.id.to_string()
                 } else {
-                    file.login(login)?.account_uuid.clone()
+                    reserved.start.account_uuid.clone()
                 };
                 self.store
                     .update(|file| file.benched_until.insert(key, until_ms))

@@ -7,10 +7,13 @@
 
 use std::fmt;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::Method;
 use serde_json::Value;
+
+use super::mac_login::{MacLogin, MacLoginError};
 
 /// Where the API answers.
 pub const API_BASE: &str = "https://api.anthropic.com";
@@ -72,6 +75,46 @@ pub enum CloudError {
     NotJson(#[source] serde_json::Error),
 }
 
+impl CloudError {
+    /// Whether it says that the account has no GitHub connection. Anthropic answers 401 to that as
+    /// to a refused login. Only the words of the answer tell the two apart, and they or the status
+    /// can change.
+    pub fn is_github_missing(&self) -> bool {
+        let Self::Refused {
+            status: 400..500,
+            message,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let words = message.to_lowercase();
+        words.contains("github") && words.contains("connect")
+    }
+
+    fn is_login_refused(&self) -> bool {
+        matches!(self, Self::Refused { status: 401, .. }) && !self.is_github_missing()
+    }
+
+    /// A 401 to the login of this Mac, with `why` nothing more can be done about it here.
+    fn of_mac(self, why: &MacLoginError) -> Self {
+        match self {
+            Self::Refused {
+                status: 401,
+                message,
+                request_id,
+                retry_after,
+            } => Self::Refused {
+                status: 401,
+                message: format!("{message}; {why}"),
+                request_id,
+                retry_after,
+            },
+            other => other,
+        }
+    }
+}
+
 /// `text` with a space for each control character: an error is printed to a terminal, and a code in
 /// it would act there.
 fn plain(text: &str) -> String {
@@ -85,6 +128,8 @@ pub struct CloudClient {
     http: reqwest::Client,
     base: String,
     token: String,
+    /// Where `token` came from, when it is the login Claude Code holds on this Mac.
+    mac: Option<Arc<MacLogin>>,
 }
 
 impl CloudClient {
@@ -94,6 +139,15 @@ impl CloudClient {
             http: http.clone(),
             base: base.to_string(),
             token: token.to_string(),
+            mac: None,
+        }
+    }
+
+    /// The API as Claude Code's login on this Mac, whose token `token` is.
+    pub fn as_mac(http: &reqwest::Client, base: &str, token: &str, mac: &Arc<MacLogin>) -> Self {
+        Self {
+            mac: Some(Arc::clone(mac)),
+            ..Self::new(http, base, token)
         }
     }
 
@@ -105,16 +159,47 @@ impl CloudClient {
         self.call(Method::POST, path, Some(body)).await
     }
 
+    /// One call. tcr does not renew the login of this Mac, so when Anthropic refuses its token the
+    /// login is read again, and the call is made once more if Claude Code has renewed it. A 401
+    /// did nothing, so that holds for a `POST` too.
     async fn call(
         &self,
         method: Method,
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, CloudError> {
+        let first = self.send(method.clone(), path, body, &self.token).await;
+        let refused = first.as_ref().is_err_and(CloudError::is_login_refused);
+        let Some(mac) = self.mac.as_ref().filter(|_| refused) else {
+            return first;
+        };
+        let (answer, why) = match mac.token(Some(&self.token)).await {
+            Ok(token) => (
+                self.send(method, path, body, &token).await,
+                MacLoginError::Stale,
+            ),
+            Err(why) => (first, why),
+        };
+        answer.map_err(|error| {
+            if error.is_login_refused() {
+                error.of_mac(&why)
+            } else {
+                error
+            }
+        })
+    }
+
+    async fn send(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        token: &str,
+    ) -> Result<Value, CloudError> {
         let mut request = self
             .http
             .request(method, format!("{}{path}", self.base))
-            .header("Authorization", format!("Bearer {}", self.token))
+            .header("Authorization", format!("Bearer {token}"))
             .header("anthropic-version", "2023-06-01")
             .header("anthropic-beta", BETA)
             .timeout(TIMEOUT);
@@ -136,7 +221,7 @@ impl CloudClient {
         let body: Value = serde_json::from_str(&text).unwrap_or_default();
         let message = body["error"]["message"].as_str().unwrap_or(&text);
         // Before the cut, so a token the error echoes cannot survive it in part.
-        let message = plain(&message.replace(&self.token, "[token]"));
+        let message = plain(&message.replace(token, "[token]"));
         Err(CloudError::Refused {
             status: status.as_u16(),
             message: message.chars().take(ERROR_TEXT_CHARS).collect(),

@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::str::FromStr;
 
 use anyhow::{anyhow, bail};
-use futures::future::{join_all, try_join};
+use futures::future::{join, join_all, try_join};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
@@ -18,9 +18,10 @@ use super::log::not_run;
 use super::look::{AT_ONCE, GLANCE, Look, THOROUGH, Turn, next_page};
 use super::{
     AT_LIMIT, BUSY, Cloud, GONE, Reply, about_machine, blank_keys, coded, exit_code, id_at, length,
-    list, one_line, row, shared_code, table, time_at,
+    list, mac_code, one_line, row, shared_code, table, time_at,
 };
 use crate::clients::cloud::{CloudClient, CloudError, CloudId};
+use crate::clients::mac_login::MacLoginError;
 use crate::stores::cloud::{Action, CloudFile, Outcome, START_WINDOW_MS};
 
 /// `environment_kind` of a session on Anthropic's machines. Remote Control says `bridge`.
@@ -83,6 +84,11 @@ impl MachineId {
     /// The id as the API spells it, if this is the whole of it.
     pub(super) fn as_api_id(&self) -> String {
         format!("cse_{}", self.0)
+    }
+
+    /// Whether the session `full` has this id, or one that starts with it.
+    pub(super) fn begins(&self, full: &str) -> bool {
+        bare(full).starts_with(&self.0)
     }
 
     const fn is_whole(&self) -> bool {
@@ -418,6 +424,12 @@ pub(super) struct Fleet {
     pub(super) unread: Vec<(String, anyhow::Error)>,
     /// What was not read, by login.
     cuts: Vec<(String, Cut)>,
+    /// Ids that an account not asked may have, with the exit code and the reason to think so.
+    hidden: Vec<(MachineId, (i32, String))>,
+    /// The logins asked for their lists.
+    pub(super) logins: Vec<String>,
+    /// Why the lists of this Mac's account are missing, when its login could not be used.
+    pub(super) no_mac: Option<MacLoginError>,
 }
 
 impl Fleet {
@@ -458,7 +470,7 @@ impl Fleet {
         let starting: Vec<&Machine> = self
             .machines
             .iter()
-            .filter(|m| bare(m.id.as_str()).starts_with(&id.0))
+            .filter(|m| id.begins(m.id.as_str()))
             .collect();
         if let Some(whole) = starting
             .iter()
@@ -491,13 +503,18 @@ impl Fleet {
                 cut.what
             );
         }
-        match starting.as_slice() {
-            [] => Err(coded(
+        let hidden = self.hidden.iter().find(|(hidden, _)| hidden == id);
+        match (starting.as_slice(), hidden) {
+            ([], Some((_, (code, why)))) => Err(coded(
+                *code,
+                format!("no account that was asked has '{}': {why}", id.0),
+            )),
+            ([], None) => Err(coded(
                 GONE,
                 format!("no machine has an id that starts with '{}'", id.0),
             )),
-            [one] => Ok(one),
-            several => {
+            ([one], _) => Ok(one),
+            (several, _) => {
                 let lines: Vec<String> =
                     several.iter().map(|m| format!("  {}", m.named())).collect();
                 Err(anyhow!(
@@ -518,7 +535,14 @@ impl Fleet {
     /// The exit code the failures come to.
     pub(super) fn code(&self) -> i32 {
         let failed = self.failures.iter().chain(&self.unread);
-        shared_code(failed.map(|(_, why)| exit_code(why)))
+        // A login that was never one for cloud machines has none that could be missing.
+        let no_mac = self.no_mac.iter();
+        let no_mac = no_mac.filter(|why| **why != MacLoginError::NoScope);
+        shared_code(
+            failed
+                .map(|(_, why)| exit_code(why))
+                .chain(no_mac.map(mac_code)),
+        )
     }
 
     /// The failures and cuts, as notes.
@@ -535,17 +559,53 @@ impl Fleet {
             .cuts
             .iter()
             .map(|(login, cut)| format!("{login}: {}", cut.what));
-        failed.chain(unread).chain(cut).collect()
+        let no_mac = self
+            .no_mac
+            .iter()
+            .map(|why| format!("{why}; its machines are not shown"));
+        failed.chain(unread).chain(cut).chain(no_mac).collect()
     }
 }
 
 impl Cloud {
-    /// The sessions of `logins`, fetched at the same time, as far as `reach` says.
-    pub(super) async fn fleet(&self, logins: Vec<String>, reach: Reach) -> anyhow::Result<Fleet> {
+    /// The sessions of the login `account` names, or of all, fetched at the same time, as far as
+    /// `reach` says. Whose the login of this Mac is gets asked meanwhile, and then for its lists.
+    pub(super) async fn fleet(&self, account: Option<&str>, reach: Reach) -> anyhow::Result<Fleet> {
         let file = self.store.read()?;
-        let answers = join_all(logins.iter().map(|login| self.sessions_of(login, reach))).await;
-        let mut fleet = Fleet::default();
-        for (login, answer) in logins.into_iter().zip(answers) {
+        let (logins, all) = if account.is_some() || file.logins.is_empty() {
+            (self.logins(account).await?, false)
+        } else {
+            (
+                file.logins.iter().map(|one| one.name.clone()).collect(),
+                true,
+            )
+        };
+        let lists = join_all(logins.iter().map(|login| self.sessions_of(login, reach)));
+        let (answers, mac) = join(lists, async {
+            if !all {
+                return Ok(None);
+            }
+            let Some(login) = self.find_mac(&file).await? else {
+                return Ok(None);
+            };
+            let answer = self.sessions_of(&login, reach).await;
+            Ok::<_, MacLoginError>(Some((login, answer)))
+        })
+        .await;
+        let mut fleet = Fleet {
+            logins: logins.clone(),
+            ..Fleet::default()
+        };
+        let mut answers: Vec<_> = logins.into_iter().zip(answers).collect();
+        match mac {
+            Ok(Some((login, answer))) => {
+                fleet.logins.push(login.clone());
+                answers.push((login, answer));
+            }
+            Ok(None) | Err(MacLoginError::Absent) => {}
+            Err(why) => fleet.no_mac = Some(why),
+        }
+        for (login, answer) in answers {
             match answer {
                 Ok(listing) => {
                     let machines = listing.sessions.iter();
@@ -616,31 +676,42 @@ impl Cloud {
         account: Option<&str>,
     ) -> anyhow::Result<Fleet> {
         let file = self.store.read()?;
-        let logins = self.logins(account)?;
+        let mut logins = Vec::new();
         let mut asked = Vec::new();
         let mut needs_lists = false;
         for id in ids {
             let full = id.as_api_id();
             let started = file.machines.get(&full);
+            let owner = match started.filter(|_| account.is_none()) {
+                Some(started) => self.owner(&file, started).await,
+                None => None,
+            };
             if started.is_none() && !id.is_whole() {
                 needs_lists = true;
                 continue;
             }
+            if owner.is_none() && logins.is_empty() {
+                logins = self.logins(account).await?;
+            }
             let full: CloudId = full.parse().map_err(|why: String| anyhow!(why))?;
-            let owner = started
-                .filter(|_| account.is_none())
-                .and_then(|started| file.login(&started.login).ok());
             match owner {
-                Some(owner) => asked.push((owner.name.clone(), full)),
+                Some(owner) => asked.push((owner, full)),
                 None => asked.extend(logins.iter().map(|login| (login.clone(), full.clone()))),
             }
         }
         let mut fleet = if needs_lists {
-            self.fleet(logins, Reach::Sure).await?
+            self.fleet(account, Reach::Sure).await?
         } else {
             Fleet::default()
         };
         self.look_up(&asked, &mut fleet).await;
+        for id in ids {
+            if fleet.machines.iter().any(|m| id.begins(m.id.as_str())) {
+                continue;
+            }
+            let why = self.may_be_hidden(&file, id, account).await;
+            fleet.hidden.extend(why.map(|why| (id.clone(), why)));
+        }
         Ok(fleet)
     }
 
@@ -655,7 +726,7 @@ impl Cloud {
         json: bool,
     ) -> anyhow::Result<Reply> {
         let reach = if all { Reach::All } else { Reach::Recent };
-        let mut fleet = self.fleet(self.logins(account)?, reach).await?;
+        let mut fleet = self.fleet(account, reach).await?;
         let ids: Vec<String> = fleet
             .machines
             .iter()
@@ -1038,7 +1109,7 @@ impl Cloud {
         account: Option<&str>,
         confirm: impl FnOnce(&str) -> anyhow::Result<bool>,
     ) -> anyhow::Result<Reply> {
-        let mut fleet = self.fleet(self.logins(account)?, Reach::Sure).await?;
+        let mut fleet = self.fleet(account, Reach::Sure).await?;
         self.look_at(&mut fleet, THOROUGH, |m| {
             m.is_cloud && matches!(m.state, State::Idle | State::Finished)
         })

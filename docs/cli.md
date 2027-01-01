@@ -1481,7 +1481,7 @@ a failed mint, so it does not change the exit code.
 
 Claude cloud machines: the sessions of [claude.ai/code](https://claude.ai/code), each on a
 computer at Anthropic. `tcr cloud` lists, starts, reads and ends them on any account signed in
-for it. A machine is paid by the account that started it and does not go through the proxy, so
+for it, and on the one Claude Code is signed in with on this Mac. A machine is paid by the account that started it and does not go through the proxy, so
 none of this needs a running server.
 
 ```
@@ -1498,8 +1498,8 @@ tcr cloud close ID...
 | command | what it does |
 |---|---|
 | `login` | sign an account in through the browser. Separate from `tcr login`: these calls need a scope a pool login does not have. Signing in again replaces that account's sign-in, and its pool login keeps working |
-| `accounts` | each account's machines: working (main thread), with helpers running, and open; its starts in the past hour, and when its start limit ends. `?` is not known, and `3+` starts are those tcr recorded while the account does not answer |
-| `machines` | the open machines of every account, newest activity first, each with its state. `--all` adds the closed ones and the old ones, below. An account that does not answer is named under the table and the exit code is not 0 |
+| `accounts` | each account's machines: working (main thread), with helpers running, and open; its starts in the past hour, and when its start limit ends. `?` is not known, and `3+` starts are those tcr recorded while the account does not answer. The last column says where the login comes from |
+| `machines` | the open machines of every account, newest activity first, each with its state. `--all` adds the closed ones and the old ones, below. An account that does not answer is named under the table and the exit code is not 0, and so it is with this Mac's login when it has run out or could not be read |
 | `start "task"` (or `run`) | start a machine, with the repositories of each `--repo`. `--wait` waits when every account is at its limit, for at most `--max-wait` (2h), `--launcher ID` uses that launcher |
 | `log ID` | one line an event, then the final answer. `--follow` prints until the turn ends or the machine is closed or fails, `--limit N` reads that many events (100) |
 | `send ID "text"` | give a machine a message; an idle one wakes with its files and history. `--file F` sends one message a line, each an id, a tab and the text (`-` is standard input), and prints one result a line. It looks up to 10 seconds whether the message was dropped (exit code 12) |
@@ -1511,6 +1511,14 @@ tcr cloud close ID...
 
 `--account NAME` picks an account, by the name `tcr cloud accounts` shows. Every command but
 `login`, `accounts`, `stop` and `close` takes `--json`.
+
+**This Mac's login.** The account Claude Code is signed in with needs no `tcr cloud login`. tcr reads
+that login from the Keychain at each run (or from the file `TCR_CLAUDE_CODE_CREDENTIALS` names, and
+elsewhere than on a Mac only from there), asks Anthropic whose it is, and never saves or renews it: a
+renewal would sign Claude Code out. When it has run out, open Claude Code once; `wait` goes on and
+finds the renewed login by itself. A login that cannot be read or used is named on standard error and
+the other accounts go on. When the same account was also saved with `tcr cloud login`, the saved login
+is used, and this Mac's only once Anthropic no longer takes that one.
 
 **An ID** is a whole one (`cse_…` or `session_…`), a claude.ai/code link, or the start of one. A
 start that fits several machines is refused with the list. A whole id is asked for by itself; the
@@ -1570,7 +1578,8 @@ tcr takes each account's share of both and compares the larger. Starts are the m
 launchers' lists show, whoever fired them, and the starts tcr recorded, each once. Past the start
 limit Anthropic answers 429. Past the other it accepts the start and lets the machine wait, and it
 drops a message to a machine at rest. An organization seen to do that in the last 5 minutes comes
-after every other account, and a start there says that it may wait.
+after every other account, and a start there says that it may wait. Among equals
+a saved login comes before this Mac's.
 
 An account that answers 429 is left alone until the time it names plus 90 seconds, and the next one is tried.
 An account that does not answer, or cannot start one, is passed over and named; so is one without a GitHub connection when the start has a repository. A start that Anthropic
@@ -1586,12 +1595,12 @@ and never starts a launcher that has one.
 | code | meaning |
 |---|---|
 | 0 | done |
-| 1 | any other failure, or several different ones |
+| 1 | any other failure, or several different ones. Also when this Mac's login could not be read, was changed to another account meanwhile, or Anthropic did not say whose it is: that can pass by itself |
 | 2 | the command line does not parse |
 | 10 | the machine is closed, or there is none |
 | 11 | the machine is busy: `wait` ran out of time or it needs an answer, or a `stop` was not confirmed |
 | 12 | every account is at its start limit, or a message did not run because the organization has too many machines at work (`send`, `wait`, `log --follow`): try again later |
-| 13 | no such cloud login, or Anthropic refuses it: run `tcr cloud login` |
+| 13 | no such cloud login, or Anthropic refuses it: run `tcr cloud login`, or for this Mac's login open Claude Code once. Also a machine that was started on an account not signed in now, or not the one `--account` names: it may still run, so do not start its task again |
 | 14 | the account has no GitHub connection, which a start with `--repo` needs: connect it at claude.ai/code as that account, with the login's organization chosen there. The login is fine |
 
 ### Files
@@ -1871,7 +1880,7 @@ probe, not forever.
 
 ### The cloud line, and the `cloud` key on `--json`
 
-With at least one [`tcr cloud`](#tcr-cloud) login, the text form ends in one more line:
+With at least one login saved by [`tcr cloud login`](#tcr-cloud), the text form ends in one more line:
 
 ```
 cloud  3 working, 5 open on 2 accounts
@@ -1885,7 +1894,9 @@ TcrBar asks every few seconds. `status` does not renew a sign-in that has run ou
 8 hours); any other `tcr cloud` command does.
 
 `--json` repeats it on every row as `cloud`: `{working, open, accounts}`, `partial` when `open` is
-the least there can be, and `error` when a login was not counted. With no cloud login there is no line and no key, and nothing is asked.
+the least there can be, and `error` when a login was not counted. With no saved login there is
+no line and no key, and nothing is asked. The machines of this Mac's own Claude Code login are not in
+the count, because `status` does not read the Keychain for it; `tcr cloud accounts` shows them.
 
 ### The `access` key on `--json`: verification programs and Mythos
 
