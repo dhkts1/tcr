@@ -3348,8 +3348,8 @@ struct FleetView: View {
         }
     }
 
-    /// The account list, cut into sections: a state band heading, then a group
-    /// heading inside it, then the rows.
+    /// The account list, cut into sections: one per named group, and one per
+    /// state for the accounts in no group.
     ///
     /// This comment used to say a flat list was "the only shape this panel draws
     /// now", and cited `docs/plans/account-groups-plan.md:44-55` (decision \#4)
@@ -3387,10 +3387,9 @@ struct FleetView: View {
         // which is that same value under the tokens lane's own name.
         // `Tok.rowSpacing` (8) is the gap between lines INSIDE a card.
         return VStack(alignment: .leading, spacing: Tok.cardGap) {
-            // Identified by `FleetSection.id` (band + group), not by group
-            // alone: a group whose accounts differ in state appears in more
-            // than one band, and two sections sharing a SwiftUI identity paint
-            // one section's rows into the other's slot.
+            // Identified by `FleetSection.id`, not by group alone: the accounts
+            // in no group draw one section per state, and two sections sharing
+            // a SwiftUI identity paint one section's rows into the other's slot.
             ForEach(Array(sections.enumerated()), id: \.element.id) { index, section in
                 if drawsBandHeading(sections, at: index) {
                     bandHeading(section.band, soleGroupInBand: sections.soleGroupInBand(at: index))
@@ -3427,7 +3426,7 @@ struct FleetView: View {
         // more accounts" button, `docs/design/panel-tabs-mockup.html`'s own
         // HENRY-TOKEN shape (3 of 5 visible).
         //
-        // A LIVE group of four or more whose rows all still serve traffic
+        // Any other group of four or more with no account to act on
         // (``FleetSection/collapsesByDefault``) renders NO cards at all: one
         // summary line, its state tally, and a button. That is the mockup's
         // ORCHARD group, and it is a real state rather than a clipped list —
@@ -3463,7 +3462,7 @@ struct FleetView: View {
                 }
             } else {
                 ForEach(section.rows) { row in
-                    accountRow(row, fleet: fleet)
+                    accountRow(row, in: section, fleet: fleet)
                 }
             }
         }
@@ -3490,25 +3489,26 @@ struct FleetView: View {
     /// group cannot push the live ones off the panel.
     static let parkedVisibleRows = 3
 
-    /// The whole of a collapsed LIVE group: "6 accounts · $8.42 today", its
+    /// The whole of a collapsed group: "6 accounts · $8.42 today", its
     /// state tally, and the button that opens it.
     ///
     /// Everything drawn here is a ``FleetSection`` property — the line, the
     /// tally and the button's wording — so what an operator reads is testable
     /// without SwiftUI and cannot drift from what the section actually holds.
     private func collapsedGroupSummary(_ section: FleetSection) -> some View {
-        VStack(alignment: .leading, spacing: Tok.space1) {
+        let line = section.closedLine(Self.closedLineMetrics)
+        return VStack(alignment: .leading, spacing: Tok.space1) {
             HStack(spacing: Tok.tightSpacing) {
                 // v4-spec: the dim line is 13pt/400. Tabular, like every
                 // other changing number on this panel.
-                Text(section.collapsedSummaryLine)
+                Text(line.text)
                     .font(Tok.dimLineFont)
                     .monospacedDigit()
                     .foregroundStyle(Tok.inkDim)
                     .lineLimit(1)
                 Spacer(minLength: Tok.tightSpacing)
-                ForEach(section.breakdown, id: \.kind.token) { tally in
-                    StatusPill(tally.label, tint: tallyTint(tally.kind))
+                ForEach(line.tallies, id: \.kind.token) { tally in
+                    StatusPill(section.tallyLabel(tally), tint: tallyTint(tally.kind))
                 }
             }
             disclosureButton(
@@ -3517,6 +3517,13 @@ struct FleetView: View {
             ) { toggleGroupExpansion(section.group.token) }
         }
     }
+
+    /// ``collapsedGroupSummary(_:)``'s line: the panel less its gutters and the
+    /// group's inset, and the gaps around and inside its `Spacer`.
+    private static let closedLineMetrics = ClosedGroupLine.Metrics(
+        room: Tok.panelWidth - 2 * Tok.gutter - 2 * Tok.groupOutlineInset,
+        textSize: Tok.dimLineSize, pillsGap: 3 * Tok.tightSpacing, pillGap: Tok.tightSpacing,
+        pillSize: Tok.pillFontSize, pillTracking: Tok.pillTracking, pillPaddingH: Tok.pillPaddingH)
 
     /// The tint for one ``FleetTally/Kind``. `.needsRelogin` shares `spent`'s
     /// red because both mean the account serves nothing right now; the pill's
@@ -3734,10 +3741,9 @@ struct FleetView: View {
     ///   name so on the side not some header" (Gil, 2026-09-12). This is
     ///   what replaces the old stacked band-heading-over-group-heading pair;
     ///   `sectionBody` draws it in an `.overlay`, never alongside the plain
-    ///   text form. Reads " · PARKED" for a wholly-parked group — the one
-    ///   place that word still survives once the per-row pill is dropped
-    ///   (see `AccountRow.suppressParkedPill`) — and always " · N" for the
-    ///   row count.
+    ///   text form. Its words are ``FleetSection/legendText``. In a
+    ///   wholly parked group it is the one place PARKED is said, because the
+    ///   per-row pill is dropped there (`AccountRow.suppressParkedPill`).
     ///
     ///   A wholly-parked group's legend is a real `Button`, not decorative
     ///   text with a tap gesture bolted on — `docs/design/panel-tabs-
@@ -3910,8 +3916,7 @@ struct FleetView: View {
     /// typing entirely.
     private func bandHeightKey(_ band: FleetBand) -> String { "b:\(band.rawValue)" }
 
-    /// Height key for a group heading, built on ``FleetSection/id`` so a group
-    /// split across two bands gets two keys, exactly as it gets two headings.
+    /// Height key for a group heading, built on ``FleetSection/id``.
     private func groupHeightKey(_ section: FleetSection) -> String { "h:\(section.id)" }
 
     /// Publish a list child's measured height under `key`.
@@ -3931,7 +3936,9 @@ struct FleetView: View {
         )
     }
 
-    private func accountRow(_ row: FleetSectionRow, fleet: Fleet) -> some View {
+    private func accountRow(
+        _ row: FleetSectionRow, in section: FleetSection, fleet: Fleet
+    ) -> some View {
         let account = row.account
         // The group name this row is drawn under, if any — so the row can
         // suppress the one tag that would only restate the heading directly
@@ -3957,13 +3964,10 @@ struct FleetView: View {
             codexNotes: codexNotes,
             allAccounts: fleet.accounts,
             enclosingGroupName: enclosingGroupName,
-            // Every row reaching this section is parked BECAUSE this named
-            // group is parked (`FleetSection.isWhollyParked`) — the group's
-            // own legend already says so once, in text that survives without
-            // colour, so restating it on every card under it is the same
-            // fact twice in one glance. `false` (unchanged) for the
-            // ungrouped pile and every live section.
-            suppressParkedPill: row.band == .parked && row.group != .ungrouped,
+            // The legend of a wholly parked group says PARKED once for every
+            // card under it, in text that survives without colour. The legend
+            // of a mixed group does not, so there a parked card keeps its pill.
+            suppressParkedPill: section.isWhollyParked,
             snapshotMode: snapshotMode
         )
         .background(

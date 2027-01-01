@@ -47,23 +47,20 @@ final class FleetSectionKeyNamespaceTests: XCTestCase {
         }
     }
 
-    /// A section id opens with its band's raw value, so `"h:" + id` is likewise
-    /// out of reach of every row key and of the `b:` band keys.
+    /// A named group's id opens with `group` and a loose section's with its band's
+    /// raw value, so `"h:" + id` is likewise out of reach of every row key and of
+    /// the `b:` band keys.
     func testSectionIdentitiesStayOutOfTheRowAndBandNamespaces() {
         let fleet = Fleet(accounts: [
             sectionAccount("live@example.com", groups: ["dev"]),
             sectionAccount("spent@example.com", groups: ["dev"], quotaState: .spent),
-            sectionAccount("parked@example.com", groups: ["dev"], disabled: true),
+            sectionAccount("solo@example.com", groups: nil),
+            sectionAccount("parked@example.com", groups: nil, disabled: true),
         ])
 
-        let sectionIds = fleet.sectionsInDisplayOrder().map(\.id)
-        XCTAssertEqual(sectionIds.count, 3, "positive control: dev is split across all three bands")
-        for id in sectionIds {
-            XCTAssertTrue(
-                id.first.map { $0.isNumber } == true,
-                "section id \(id) no longer starts with its band's raw value")
-            XCTAssertFalse(id.hasPrefix("g:") || id.hasPrefix("u:"))
-        }
+        XCTAssertEqual(
+            fleet.sectionsInDisplayOrder().map(\.id),
+            ["group\u{1F}g:dev", "0\u{1F}u:", "2\u{1F}u:"])
     }
 
     /// The whole drawn list, keyed the way `FleetView` keys it: one key per
@@ -74,6 +71,7 @@ final class FleetSectionKeyNamespaceTests: XCTestCase {
             sectionAccount("both@example.com", groups: ["dev", "ops"]),
             sectionAccount("spent@example.com", groups: ["dev", "ops"], quotaState: .spent),
             sectionAccount("plain@example.com", groups: nil),
+            sectionAccount("waiting@example.com", groups: nil, quotaState: .spent),
         ])
         let sections = fleet.sectionsInDisplayOrder()
 
@@ -84,9 +82,9 @@ final class FleetSectionKeyNamespaceTests: XCTestCase {
             keys.append(contentsOf: section.rows.map(\.id))
         }
 
-        // 2 band headings (live, out of tokens) + 5 group headings (dev, ops
-        // and ungrouped in the live band; dev and ops in the spent one)
-        // + 5 rows: `both` and `spent` are each drawn twice, `plain` once.
+        // 2 band headings (live, out of tokens) + 4 section headings (dev, ops
+        // and the live loose one; the spent loose one)
+        // + 6 rows: `both` and `spent` are each drawn twice, the others once.
         XCTAssertEqual(keys.count, 12)
         XCTAssertEqual(Set(keys).count, keys.count, "two list children share a measured-height key")
     }
@@ -111,15 +109,15 @@ final class FleetSectionKeyNamespaceTests: XCTestCase {
         }
     }
 
-    /// A Claude box keeps the key and the identity it always had, so a group an operator left
-    /// open is still open once the fleet holds a Codex account.
+    /// A Claude box keeps the key it always had, so a group an operator left open is still
+    /// open once the fleet holds a Codex account.
     func testTheClaudeBoxKeepsTodaysKey() throws {
         let lists = try XCTUnwrap(try canonicalFleet().accountsTabSectionsByProvider(expandedGroups: []))
         let claude = try XCTUnwrap(lists.first { $0.provider == .anthropic }).sections
         let orchard = try XCTUnwrap(claude.first { $0.group == .named("orchard") })
 
         XCTAssertEqual(orchard.expansionKey, "g:orchard")
-        XCTAssertEqual(orchard.id, "0\u{1F}g:orchard")
+        XCTAssertEqual(orchard.id, "group\u{1F}g:orchard")
     }
 
     /// The two places the tab reads an open group, pinned by what they do: whether a group is
