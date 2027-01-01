@@ -2,13 +2,13 @@ import XCTest
 
 @testable import TcrBarCore
 
-/// `Fleet.sectionsInDisplayOrder(pinning:)` — the panel's list cut into state
-/// bands, then group sections, then rows.
+/// `Fleet.sectionsInDisplayOrder(pinning:)` — the panel's list cut into one
+/// section per named group, and one per state for the accounts in no group.
 ///
 /// The two decisions under test are Gil's overrides of
 /// `docs/plans/account-groups-plan.md:44-55`: real sections with DUPLICATED
-/// rows (no primary group, no de-duplication), and state as the outer level so
-/// a group split across states appears in two bands. Both are asserted here
+/// rows (no primary group, no de-duplication), and one section per named group
+/// whatever state its accounts are in (2027-01-01). Both are asserted here
 /// rather than described, because both are the kind of rule a later "cleanup"
 /// deletes as an apparent bug.
 ///
@@ -57,33 +57,109 @@ final class FleetSectionsTests: XCTestCase {
 
     // MARK: - Bands
 
-    /// Band order is live, then out of tokens, then parked — and a group whose
-    /// accounts differ in state is SPLIT, appearing once per band.
-    func testGroupSplitAcrossBandsAppearsInEachBandInBandOrder() {
-        let fleet = Fleet(accounts: [
-            sectionAccount("live@example.com", groups: ["dev"]),
-            sectionAccount("spent@example.com", groups: ["dev"], quotaState: .spent),
-            sectionAccount("off@example.com", groups: ["dev"], disabled: true),
-        ])
-        let sections = fleet.sectionsInDisplayOrder()
+    /// A named group is one section holding all its accounts: live first, then
+    /// out of tokens, then parked, by name within each. The wire order and the
+    /// names both run against that, so neither can pass for it.
+    func testAMixedGroupIsOneSectionLiveThenSpentThenParked() {
+        let sections = mixedGroup().sectionsInDisplayOrder()
 
-        XCTAssertEqual(sections.map(\.band), [.live, .outOfTokens, .parked])
-        XCTAssertEqual(sections.map(\.group), [.named("dev"), .named("dev"), .named("dev")])
+        XCTAssertEqual(sections.map(\.group), [.named("dev")])
         XCTAssertEqual(
-            sections.map { $0.rows.map(\.account.name) },
-            [["live@example.com"], ["spent@example.com"], ["off@example.com"]])
+            sections.flatMap { $0.rows.map(\.account.name) },
+            [
+                "x@example.com", "y@example.com", "z@example.com", "m@example.com",
+                "a@example.com", "b@example.com",
+            ])
+        XCTAssertEqual(
+            sections.flatMap { $0.rows.map(\.band) },
+            [.live, .live, .live, .outOfTokens, .parked, .parked])
     }
 
-    /// The three sections of one split group have distinct identities too —
-    /// band is part of a SECTION's id even though it is not part of a row's.
-    func testSplitGroupSectionsHaveDistinctIdentities() {
+    /// A group sits where its best state puts it: `zoo` holds one live account,
+    /// so it comes before the wholly spent and the wholly parked group though
+    /// its name sorts last.
+    func testAGroupSitsWhereItsBestStatePutsIt() {
         let fleet = Fleet(accounts: [
-            sectionAccount("live@example.com", groups: ["dev"]),
-            sectionAccount("spent@example.com", groups: ["dev"], quotaState: .spent),
-            sectionAccount("off@example.com", groups: ["dev"], disabled: true),
+            sectionAccount("p@example.com", groups: ["attic"], disabled: true),
+            sectionAccount("s@example.com", groups: ["barn"], quotaState: .spent),
+            sectionAccount("off@example.com", groups: ["zoo"], disabled: true),
+            sectionAccount("on@example.com", groups: ["zoo"]),
         ])
-        let ids = fleet.sectionsInDisplayOrder().map(\.id)
-        XCTAssertEqual(Set(ids).count, 3)
+        XCTAssertEqual(
+            fleet.sectionsInDisplayOrder().map(SectionOutline.init),
+            [
+                SectionOutline(.live, .named("zoo"), ["on@example.com", "off@example.com"]),
+                SectionOutline(.outOfTokens, .named("barn"), ["s@example.com"]),
+                SectionOutline(.parked, .named("attic"), ["p@example.com"]),
+            ])
+    }
+
+    /// A box keeps its identity and its open/closed key when its accounts change
+    /// state, one of them or all: otherwise SwiftUI would drop the box and build
+    /// another.
+    func testAGroupsIdentityDoesNotChangeWhenAccountsChangeState() {
+        func dev(parked: Int) -> [FleetSection] {
+            Fleet(
+                accounts: (1...3).map {
+                    sectionAccount("m\($0)@example.com", groups: ["dev"], disabled: $0 <= parked)
+                }
+            ).sectionsInDisplayOrder()
+        }
+        let live = dev(parked: 0)
+        XCTAssertEqual(live.map(\.expansionKey), ["g:dev"])
+        for parked in 1...3 {
+            XCTAssertEqual(dev(parked: parked).map(\.id), live.map(\.id), "\(parked) parked")
+            XCTAssertEqual(dev(parked: parked).map(\.expansionKey), ["g:dev"], "\(parked) parked")
+        }
+    }
+
+    /// A parked account in a mixed group still says so itself, because the legend
+    /// speaks for the whole box: its line reads `parked` in the v4 panel, and the
+    /// older panel drops the card's pill only in a wholly parked group.
+    func testAParkedRowInAMixedGroupStillSaysParked() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let section = try XCTUnwrap(mixedGroup().sectionsInDisplayOrder().last)
+        let parked = try XCTUnwrap(section.rows.first { $0.account.name == "a@example.com" })
+
+        XCTAssertEqual(parked.form(carriesLease: false, carriesExit: false), .waitingLine)
+        XCTAssertEqual(parked.account.waitingLineSignal(in: parked.band, now: now)?.text, "parked")
+        XCTAssertFalse(section.isWhollyParked, "the box would drop this row's parked pill")
+        XCTAssertTrue(
+            try viewCode("FleetView.swift").contains(
+                squashed("suppressParkedPill: section.isWhollyParked")),
+            "the older panel decides the parked pill by something other than the whole box")
+    }
+
+    /// The accounts in no group keep one section per state, each with an identity
+    /// of its own.
+    func testAccountsInNoGroupAreStillOneSectionPerState() {
+        let sections = Fleet(accounts: [
+            sectionAccount("off@example.com", groups: nil, disabled: true),
+            sectionAccount("spent@example.com", groups: nil, quotaState: .spent),
+            sectionAccount("live@example.com", groups: nil),
+        ]).sectionsInDisplayOrder()
+
+        XCTAssertEqual(
+            sections.map(SectionOutline.init),
+            [
+                SectionOutline(.live, .ungrouped, ["live@example.com"]),
+                SectionOutline(.outOfTokens, .ungrouped, ["spent@example.com"]),
+                SectionOutline(.parked, .ungrouped, ["off@example.com"]),
+            ])
+        XCTAssertEqual(Set(sections.map(\.id)).count, 3)
+    }
+
+    /// Three live accounts, one out of tokens and two parked by hand, in one
+    /// group.
+    private func mixedGroup() -> Fleet {
+        Fleet(accounts: [
+            sectionAccount("b@example.com", groups: ["dev"], disabled: true),
+            sectionAccount("m@example.com", groups: ["dev"], quotaState: .spent),
+            sectionAccount("z@example.com", groups: ["dev"]),
+            sectionAccount("x@example.com", groups: ["dev"]),
+            sectionAccount("a@example.com", groups: ["dev"], disabled: true),
+            sectionAccount("y@example.com", groups: ["dev"]),
+        ])
     }
 
     /// A wholly-parked group — `tcr group park`, which is the live fleet's
@@ -221,18 +297,20 @@ final class FleetSectionsTests: XCTestCase {
         XCTAssertEqual(sections.map(\.containsControl), [true, true])
     }
 
-    /// A control account that is spent stays in its own band — the pin is
-    /// within a section, never across one. State wins, which is decision two.
-    func testControlAccountIsNotHoistedOutOfItsBand() {
+    /// A control account that is spent leads its own state, not the box: the pin
+    /// never lifts it above a live account.
+    func testControlAccountIsNotHoistedOutOfItsState() {
         let fleet = Fleet(accounts: [
             sectionAccount("live@example.com", groups: ["dev"]),
+            sectionAccount("also-spent@example.com", groups: ["dev"], quotaState: .spent),
             sectionAccount("ctl@example.com", groups: ["dev"], quotaState: .spent),
         ])
         let sections = fleet.sectionsInDisplayOrder(pinning: "ctl@example.com")
 
-        XCTAssertEqual(sections.map(\.band), [.live, .outOfTokens])
-        XCTAssertEqual(sections.first?.rows.map(\.account.name), ["live@example.com"])
-        XCTAssertEqual(sections.last?.rows.map(\.isControl), [true])
+        XCTAssertEqual(
+            sections.map { $0.rows.map(\.account.name) },
+            [["live@example.com", "ctl@example.com", "also-spent@example.com"]])
+        XCTAssertEqual(sections.first?.rows.map(\.isControl), [false, true, false])
     }
 
     /// A `nil` control name — none set, or a build that cannot ask — leaves
@@ -304,16 +382,18 @@ final class FleetSectionsTests: XCTestCase {
 
     // MARK: - What the row and the view need
 
-    /// A row's band matches the section it is in — the carried copy cannot
-    /// disagree with the heading above it.
-    func testRowBandMatchesItsSection() {
+    /// A row carries its own state and its section the best one among its rows,
+    /// so the box's place and the row's words each read the right one.
+    func testASectionsBandIsTheBestOfItsRows() {
         let fleet = Fleet(accounts: [
             sectionAccount("a@example.com", groups: ["dev"]),
-            sectionAccount("s@example.com", groups: ["dev"], quotaState: .spent),
+            sectionAccount("s@example.com", groups: ["dev", "ops"], quotaState: .spent),
+            sectionAccount("p@example.com", groups: ["ops"], disabled: true),
         ])
-        for section in fleet.sectionsInDisplayOrder() {
-            XCTAssertTrue(section.rows.allSatisfy { $0.band == section.band && $0.group == section.group })
-        }
+        let sections = fleet.sectionsInDisplayOrder()
+        XCTAssertEqual(sections.map(\.band), [.live, .outOfTokens])
+        XCTAssertEqual(
+            sections.map { $0.rows.map(\.band) }, [[.live, .outOfTokens], [.outOfTokens, .parked]])
     }
 
     /// `isFirstOfBand` marks exactly the sections that open a band, so the view
@@ -322,7 +402,7 @@ final class FleetSectionsTests: XCTestCase {
         let fleet = Fleet(accounts: [
             sectionAccount("a@example.com", groups: ["dev"]),
             sectionAccount("b@example.com", groups: ["ops"]),
-            sectionAccount("s@example.com", groups: ["dev"], quotaState: .spent),
+            sectionAccount("s@example.com", groups: ["spare"], quotaState: .spent),
         ])
         let sections = fleet.sectionsInDisplayOrder()
 
@@ -425,20 +505,18 @@ final class FleetSectionsTests: XCTestCase {
         XCTAssertEqual(section.legendText, "UNGROUPED · 1")
     }
 
-    /// A group split across bands (some rows parked, some not) is wholly
-    /// parked only in the section that actually landed in the parked band —
-    /// the live half of the same group must not borrow the word.
-    func testLegendTextForSplitGroupDiffersPerBand() {
-        let fleet = Fleet(accounts: [
-            sectionAccount("live@example.com", groups: ["dev"]),
-            sectionAccount("off@example.com", groups: ["dev"], disabled: true),
-        ])
-        let sections = fleet.sectionsInDisplayOrder()
-        let live = try! XCTUnwrap(sections.first { $0.band == .live })
-        let parked = try! XCTUnwrap(sections.first { $0.band == .parked })
+    /// A mixed group's legend counts its active accounts out of all of them, in
+    /// the same words whatever the others are.
+    func testLegendTextForAMixedGroupCountsTheActiveOnes() {
+        XCTAssertEqual(
+            mixedGroup().sectionsInDisplayOrder().map(\.legendText), ["DEV · 3 OF 6 ACTIVE"])
 
-        XCTAssertEqual(live.legendText, "DEV · ACTIVE · 1")
-        XCTAssertEqual(parked.legendText, "DEV · PARKED · 1")
+        let noneLive = Fleet(accounts: [
+            sectionAccount("s@example.com", groups: ["dev"], quotaState: .spent),
+            sectionAccount("p@example.com", groups: ["dev"], disabled: true),
+        ])
+        XCTAssertEqual(
+            noneLive.sectionsInDisplayOrder().map(\.legendText), ["DEV · 0 OF 2 ACTIVE"])
     }
 
     // MARK: - Sole group in band
@@ -522,26 +600,36 @@ extension FleetSectionsTests {
         XCTAssertFalse(section.collapsesByDefault)
     }
 
-    /// A SPENT account never reaches the live section in the first place —
-    /// `FleetBand` puts it under "Out of tokens", where it keeps its own card,
-    /// its reset countdown and its menu. The five that are left still
-    /// collapse, and that is correct: nothing is hidden by it.
-    ///
-    /// Written after the first draft of this test asserted the opposite and
-    /// failed. `collapsesByDefault`'s own `.spent` clause is therefore
-    /// unreachable through today's banding, and kept as a guard rather than
-    /// deleted: it costs nothing and it is what makes the rule true on its
-    /// own terms rather than by a second file's behaviour.
-    func testSpentRowLeavesTheLiveSectionEntirely() {
-        var accounts = (1...5).map { sectionAccount("m\($0)@example.com", groups: ["orchard"]) }
-        accounts.append(
-            sectionAccount("m6@example.com", groups: ["orchard"], quotaState: .spent, quota: 1))
-        let sections = Fleet(accounts: accounts).sectionsInDisplayOrder()
-        let live = try! XCTUnwrap(sections.first { $0.band == .live })
+    /// An account running out of tokens or being parked leaves a closed group
+    /// closed, and the line it is closed to names it. Opening the box would move
+    /// everything under it each time an account ran out (Gil's rule: nothing in
+    /// the panel moves when a state changes).
+    func testSpentAndParkedRowsDoNotOpenAClosedGroup() throws {
+        func orchard(spent: Int, parked: Int) throws -> FleetSection {
+            let accounts = (1...6).map {
+                sectionAccount(
+                    "m\($0)@example.com", groups: ["orchard"],
+                    quotaState: $0 <= spent ? .spent : .ok, quota: $0 <= spent ? 1 : 0,
+                    disabled: $0 > 6 - parked)
+            }
+            let sections = Fleet(accounts: accounts).sectionsInDisplayOrder()
+            XCTAssertEqual(sections.count, 1)
+            return try XCTUnwrap(sections.first)
+        }
+        for (spent, parked) in [(0, 0), (1, 0), (0, 1), (1, 2), (6, 0), (3, 3)] {
+            let box = try orchard(spent: spent, parked: parked)
+            XCTAssertEqual(box.rows.count, 6)
+            XCTAssertTrue(box.collapsesByDefault, "\(spent) spent, \(parked) parked")
+        }
+        XCTAssertFalse(try orchard(spent: 0, parked: 6).collapsesByDefault)
 
-        XCTAssertEqual(live.rows.count, 5)
-        XCTAssertTrue(live.collapsesByDefault)
-        XCTAssertTrue(sections.contains { $0.band == .outOfTokens })
+        func tallies(_ box: FleetSection) -> [String] {
+            box.collapsedTallies.map { box.tallyLabel($0) }
+        }
+        XCTAssertEqual(tallies(try orchard(spent: 0, parked: 0)), ["6 ok"])
+        XCTAssertEqual(
+            tallies(try orchard(spent: 1, parked: 2)), ["1 spent", "2 parked"],
+            "the legend already counts the three active ones")
     }
 
     /// Three accounts is under the threshold: the cards cost less height than
@@ -612,6 +700,94 @@ extension FleetSectionsTests {
         let section = try! XCTUnwrap(Fleet(accounts: accounts).sectionsInDisplayOrder().first)
 
         XCTAssertEqual(section.collapsedSummaryLine, "6 accounts · $2.50 today")
+    }
+
+    // MARK: - The width of a closed group's line
+
+    /// A closed group's sizes: the v4 panel's at its two densities and the older
+    /// panel's, each with what it draws after the tallies for the control account.
+    private var closedLines: [(name: String, metrics: ClosedGroupLine.Metrics, control: [String])] {
+        func metrics(text: CGFloat, pillsGap: CGFloat, pillGap: CGFloat) -> ClosedGroupLine.Metrics {
+            ClosedGroupLine.Metrics(
+                room: 336, textSize: text, pillsGap: pillsGap, pillGap: pillGap, pillSize: 10.5,
+                pillTracking: 0.63, pillPaddingH: 7)
+        }
+        return [
+            ("compact", metrics(text: 12, pillsGap: 12, pillGap: 6), ["Control"]),
+            ("comfortable", metrics(text: 13, pillsGap: 16, pillGap: 6), ["Control"]),
+            ("older", metrics(text: 13, pillsGap: 12, pillGap: 4), []),
+        ]
+    }
+
+    /// `ok`, `near`, `spent` and `parked` accounts in one group, which spent `cost`
+    /// between them today.
+    private func closedGroup(
+        ok: Int, near: Int = 0, spent: Int = 0, parked: Int = 0, cost: Double?
+    ) throws -> FleetSection {
+        let total = ok + near + spent + parked
+        let accounts = (0..<total).map { i -> Account in
+            let state: QuotaState = i < ok ? .ok : i < ok + near ? .near : .spent
+            return sectionAccount(
+                "m\(i)@example.com", groups: ["orchard"],
+                quotaState: i < total - parked ? state : .ok, disabled: i >= total - parked,
+                todayCost: i == 0 ? cost : nil)
+        }
+        let section = try XCTUnwrap(Fleet(accounts: accounts).sectionsInDisplayOrder().first)
+        XCTAssertTrue(section.collapsesByDefault)
+        return section
+    }
+
+    /// Six accounts with 1 near, 1 spent and 1 parked cut the money to `$85.0…`. The
+    /// line drops the count the legend gives and keeps all three pills; beside the
+    /// Control pill there is no room for the near one.
+    func testAMixedClosedLineKeepsItsMoney() throws {
+        let box = try closedGroup(ok: 3, near: 1, spent: 1, parked: 1, cost: 85)
+        for (name, metrics, control) in closedLines {
+            let line = box.closedLine(metrics)
+            XCTAssertEqual(line.text, "$85.0 today", name)
+            XCTAssertEqual(
+                line.tallies.map(box.tallyLabel), ["1 near", "1 spent", "1 parked"], name)
+            guard !control.isEmpty else { continue }
+            let beside = box.closedLine(metrics, pillsAfter: control)
+            XCTAssertEqual(beside.text, "$85.0 today", name)
+            XCTAssertEqual(beside.tallies.map(box.tallyLabel), ["1 spent", "1 parked"], name)
+        }
+        let unpriced = try closedGroup(ok: 3, near: 1, spent: 1, parked: 1, cost: nil)
+        XCTAssertEqual(unpriced.collapsedSummaryLine, "6 accounts")
+    }
+
+    /// Three pills with two-digit counts and the Control pill leave too little room
+    /// even for the money alone, so the near count gives way, and only that one.
+    func testTheNearCountGivesWayBeforeTheMoneyIsCut() throws {
+        let box = try closedGroup(ok: 10, near: 10, spent: 10, parked: 10, cost: 1_190)
+        for (name, metrics, control) in closedLines where !control.isEmpty {
+            XCTAssertGreaterThan(
+                metrics.width(
+                    text: box.collapsedSummaryLine,
+                    pills: box.collapsedTallies.map(box.tallyLabel) + control), metrics.room, name)
+            let line = box.closedLine(metrics, pillsAfter: control)
+            XCTAssertEqual(line.text, "$1,190 today", name)
+            XCTAssertEqual(line.tallies.map(box.tallyLabel), ["10 spent", "10 parked"], name)
+        }
+    }
+
+    /// Whatever the counts and the spend, the line fits and its text is whole.
+    func testAClosedLineAlwaysFits() throws {
+        for (ok, near, spent, parked) in [
+            (6, 0, 0, 0), (5, 1, 0, 0), (40, 40, 0, 0), (1, 1, 1, 1), (22, 22, 22, 22), (0, 0, 44, 44),
+        ] {
+            for cost in [8.42, 85, 1_190, 88_888, 888_888] {
+                let box = try closedGroup(ok: ok, near: near, spent: spent, parked: parked, cost: cost)
+                for (name, metrics, control) in closedLines {
+                    let line = box.closedLine(metrics, pillsAfter: control)
+                    XCTAssertLessThanOrEqual(
+                        metrics.width(
+                            text: line.text, pills: line.tallies.map(box.tallyLabel) + control),
+                        metrics.room, "\(name): \(line)")
+                    XCTAssertTrue(line.text.hasSuffix("\(QuotaFormat.usd(cost)) today"), line.text)
+                }
+            }
+        }
     }
 
     // MARK: parkedStatsLine — worst-of and per-segment nil omission
@@ -733,15 +909,14 @@ extension FleetSectionsTests {
         XCTAssertEqual(sections.map(\.id), displayed.map(\.id))
         XCTAssertTrue(sections.allSatisfy { $0.provider == .anthropic })
 
-        // Henry keeps alice's orchard, so he is a wholly-parked orchard of his own, after
-        // the live one: the loose section leads, then the named groups in display order.
+        // Henry keeps alice's orchard, so he is parked in the one orchard, after her: the
+        // loose section leads, then the named groups in display order.
         XCTAssertEqual(
             fleet.accountsTabSections(pinning: "alice@example.com", expandedGroups: [])
                 .map(SectionOutline.init),
             [
                 SectionOutline(.live, .ungrouped, ["nina@example.com"]),
-                SectionOutline(.live, .named("orchard"), ["alice@example.com"]),
-                SectionOutline(.parked, .named("orchard"), ["henry@example.com"]),
+                SectionOutline(.live, .named("orchard"), ["alice@example.com", "henry@example.com"]),
             ])
     }
 
@@ -776,18 +951,32 @@ extension FleetSectionsTests {
             "expandedGroups.contains(section.expansionKey)",
             "onToggleGroup(section.expansionKey)",
             "section.tallyLabel(tally)",
+            "visible.inDrawOrder { form($0) == .card }, waiting: section.isWhollyParked,",
+            "section.rows.inDrawOrder { form($0) == .card }, waiting: section.band != .live,",
+            "liveNameWidth: waiting ? nil : nameWidth",
+            "section.closedLine(V4.closedLineMetrics, pillsAfter: control)",
+            "DimText(text: line.text)",
+            "ForEach(line.tallies,",
             "AccountLineFit.lineNames(lists.flatMap(\\.sections))",
         ] {
             XCTAssertTrue(
                 tab.contains(squashed(anchor)), "AccountsTabV4.swift no longer contains \(anchor)")
         }
         XCTAssertGreaterThanOrEqual(
-            occurrences(of: "RowNotices(notices: notices(row.account))", in: tab), 5,
+            occurrences(of: "RowNotices(notices: notices(row.account))", in: tab), 4,
             "a row form lost the notices drawn under it")
         for stale in ["section.group.token", "text: tally.label"] {
             XCTAssertFalse(
                 tab.contains(squashed(stale)),
                 "AccountsTabV4.swift reads \(stale) again, which is the same for a Codex box")
+        }
+
+        let older = try viewCode("FleetView.swift")
+        for anchor in [
+            "section.closedLine(Self.closedLineMetrics)", "Text(line.text)", "ForEach(line.tallies,",
+        ] {
+            XCTAssertTrue(
+                older.contains(squashed(anchor)), "FleetView.swift no longer contains \(anchor)")
         }
 
         let header = try viewCode("PanelV4/FleetStripHeader.swift")
@@ -810,6 +999,36 @@ extension FleetSectionsTests {
         XCTAssertLessThan(
             tabs.lowerBound, summary.lowerBound,
             "the summary is drawn above the tabs again, so they move with its height")
+    }
+
+    /// The widest legend fits the box it is drawn on: a 17-letter name and two-digit
+    /// counts, in the legend's own 11 pt bold and tracking (`V4.legendFontSize`,
+    /// `V4.legendTracking`), between its start on the stroke and the far corner. The
+    /// legend never wraps and is never cut, so past that it would run off the box.
+    func testTheWidestLegendFitsItsBox() throws {
+        let group = "warehouse-workers"
+        XCTAssertEqual(group.count, 17)
+        let accounts = (1...99).map {
+            sectionAccount(
+                "m\($0)@example.com", groups: [group], quotaState: $0 <= 20 ? .spent : .ok,
+                disabled: $0 > 88)
+        }
+        let legend = try XCTUnwrap(
+            Fleet(accounts: accounts).sectionsInDisplayOrder().first
+        ).legendText
+        XCTAssertEqual(legend, "WAREHOUSE-WORKERS · 68 OF 99 ACTIVE")
+
+        func width(_ text: String) -> CGFloat {
+            AccountLineFit.textWidth(text, size: 11, weight: .bold)
+                + 0.08 * 11 * CGFloat(text.count)
+        }
+        // The panel's 372 less its 10 each side, less the legend's start (14), its
+        // swatch and gap (18) and the box's corner radius (16).
+        let room: CGFloat = 372 - 2 * 10 - 14 - 18 - 16
+        XCTAssertLessThanOrEqual(width(legend), room)
+        XCTAssertGreaterThan(
+            width("WAREHOUSE-WORKERS · 99 · 20 SPENT · 11 PARKED"), room,
+            "counting the spent and the parked apart fits now, and says more")
     }
 
     /// The code of `relative`, under apps/macos/Sources/TcrBar: comment lines dropped, then

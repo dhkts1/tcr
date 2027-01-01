@@ -24,7 +24,8 @@ use crate::stores::cache_file::{CacheRead, Layout, read_cache, write_cache};
 const VERSION: u32 = 1;
 
 /// How long `tcr status` shows one count. TcrBar runs `tcr status --json` every three seconds,
-/// and each count is a request to Anthropic for every login.
+/// and each count asks Anthropic, for every login, for its launchers, for the list of each of them
+/// and for the plain list: a dozen requests or more.
 const USE_FRESH_MS: i64 = 60 * 1000;
 
 /// Anthropic counts machine starts over the past hour.
@@ -74,6 +75,9 @@ impl CloudLogin {
 #[serde(rename_all = "camelCase")]
 pub struct Start {
     pub account_uuid: String,
+    /// The login it was made with. Machines at work count by its organization.
+    #[serde(default)]
+    pub login: String,
     pub at_ms: i64,
     /// The machine it brought. `None` while it is being made, and when its answer was lost.
     #[serde(default)]
@@ -92,6 +96,14 @@ pub struct StartedMachine {
     /// to a second organization of the same person. Not in rows of an older tcr.
     #[serde(default)]
     pub org_uuid: Option<String>,
+}
+
+/// The task of a machine something else started, as its log said.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeenTask {
+    pub task: String,
+    pub at_ms: i64,
 }
 
 /// What tcr did to a machine.
@@ -137,12 +149,16 @@ pub struct CloudFile {
     pub logins: Vec<CloudLogin>,
     #[serde(default)]
     pub starts: Vec<Start>,
-    /// An account UUID or a launcher id, and the epoch millisecond its limit ends.
+    /// An account UUID, a launcher id or a [`places_key`], and the epoch millisecond
+    /// its limit ends.
     #[serde(default)]
     pub benched_until: BTreeMap<String, i64>,
     /// By full session id.
     #[serde(default)]
     pub machines: BTreeMap<String, StartedMachine>,
+    /// By full session id, for machines that are not in `machines`.
+    #[serde(default)]
+    pub tasks: BTreeMap<String, SeenTask>,
 }
 
 impl Default for CloudFile {
@@ -153,8 +169,18 @@ impl Default for CloudFile {
             starts: Vec::new(),
             benched_until: BTreeMap::new(),
             machines: BTreeMap::new(),
+            tasks: BTreeMap::new(),
         }
     }
+}
+
+/// What machines at work are counted by, and what is benched when there is no place for one: the
+/// organization. Without one, which no sign-in has shown yet, the person.
+pub fn places_key(account_uuid: &str, org_uuid: Option<&str>, org_name: Option<&str>) -> String {
+    format!(
+        "places:{}",
+        org_key_of(org_uuid, org_name).unwrap_or(account_uuid)
+    )
 }
 
 impl CloudFile {
@@ -220,6 +246,8 @@ impl CloudFile {
         self.benched_until.retain(|_, until| *until > now_ms);
         self.machines
             .retain(|_, machine| machine.at_ms > now_ms - SESSION_KEPT_MS);
+        self.tasks
+            .retain(|_, seen| seen.at_ms > now_ms - SESSION_KEPT_MS);
     }
 }
 

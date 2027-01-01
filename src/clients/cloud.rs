@@ -99,6 +99,14 @@ const fn is_unauthorized(answer: &Result<Value, CloudError>) -> bool {
     matches!(answer, Err(CloudError::Refused { status: 401, .. }))
 }
 
+/// `text` with a space for each control character: an error is printed to a terminal, and a code in
+/// it would act there.
+fn plain(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
 /// One account's view of the API. No `Debug`: it holds the access token.
 pub struct CloudClient {
     http: reqwest::Client,
@@ -190,12 +198,12 @@ impl CloudClient {
         let body: Value = serde_json::from_str(&text).unwrap_or_default();
         let message = body["error"]["message"].as_str().unwrap_or(&text);
         // Before the cut, so a token the error echoes cannot survive it in part.
-        let message = message.replace(token, "[token]");
+        let message = plain(&message.replace(token, "[token]"));
         Err(CloudError::Refused {
             status: status.as_u16(),
             message: message.chars().take(ERROR_TEXT_CHARS).collect(),
             request_id: header_id
-                .or_else(|| body["request_id"].as_str().map(str::to_string))
+                .or_else(|| body["request_id"].as_str().map(plain))
                 .unwrap_or_else(|| "none given".to_string()),
             retry_after,
         })

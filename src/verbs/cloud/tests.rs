@@ -33,8 +33,13 @@ struct World {
     many_sessions: bool,
     /// Whether every page of a launcher's list does.
     many_launched: bool,
+    /// Whether every list has one older page, by login. Reading a launcher's puts this session,
+    /// which was on neither page, at the top of its first.
+    moves_up: HashMap<String, Value>,
     /// Whether a message is accepted and then dropped, for want of a place.
     drops_messages: bool,
+    /// What a broken token's calls say instead of echoing it.
+    complaint: Option<&'static str>,
     /// Whether every page of events says that there is an older one.
     endless: bool,
     /// Tokens whose every call answers 500 with the token in the message.
@@ -91,7 +96,10 @@ impl World {
         body: &Value,
     ) -> (u16, Value) {
         if self.broken.contains(token) {
-            let message = format!("bad day for Bearer {token}");
+            let message = self.complaint.map_or_else(
+                || format!("bad day for Bearer {token}"),
+                ToString::to_string,
+            );
             return (
                 500,
                 json!({ "error": { "message": message }, "request_id": "req_1" }),
@@ -128,7 +136,18 @@ impl World {
                 } else {
                     self.many_sessions
                 };
-                let next = many.then_some("older");
+                let first = !query.contains("cursor=");
+                let next =
+                    (many || (first && self.moves_up.contains_key(token))).then_some("older");
+                if !first
+                    && query.contains("trigger_id=")
+                    && let Some(moved) = self.moves_up.remove(token)
+                {
+                    self.sessions
+                        .entry(token.to_string())
+                        .or_default()
+                        .push(moved);
+                }
                 (200, json!({ "data": data, "next_cursor": next }))
             }
             // One session is not the row a list gives: that lies a level down.
@@ -165,13 +184,7 @@ impl World {
                         "event_id": "evt_sent", "event_type": "user", "sequence_num": "10",
                         "payload": payload,
                     }));
-                    self.events.push(json!({
-                        "event_id": "evt_dropped", "event_type": "env_manager_log",
-                        "sequence_num": "11",
-                        "payload": { "data": {
-                            "content": "Too many tasks at once. Try again in a few minutes.",
-                        }},
-                    }));
+                    self.events.push(no_place("Too many tasks at once."));
                 }
                 (
                     200,
@@ -473,6 +486,37 @@ fn ended(text: &str) -> Vec<Value> {
     vec![json!({ "event_id": "end", "event_type": "result", "payload": { "result": text } })]
 }
 
+/// What a machine logs when its organization has no place for it, as it was seen live.
+fn no_place(words: &str) -> Value {
+    json!({
+        "event_id": "evt_dropped", "event_type": "env_manager_log", "sequence_num": "11",
+        "payload": { "type": "env_manager_log", "data": {
+            "category": "init", "level": "error", "content": words,
+            "extra": {
+                "provision_error_category": "rate_limited",
+                "provision_limit_category": "org_container_limit",
+                "step_id": "provision", "step_status": "failed",
+            },
+        }},
+    })
+}
+
+/// A message, as a log holds it.
+fn message(text: &str) -> Value {
+    json!({
+        "event_type": "user",
+        "payload": { "parent_tool_use_id": null, "message": { "role": "user", "content": text } },
+    })
+}
+
+/// Something the model wrote before its turn ended.
+fn writing(text: &str) -> Value {
+    json!({
+        "event_type": "assistant",
+        "payload": { "message": { "content": [{ "type": "text", "text": text }] } },
+    })
+}
+
 /// A `system` event about the helper `task`.
 fn helper(subtype: &str, task: &str) -> Value {
     json!({
@@ -757,6 +801,8 @@ async fn close_idle_closes_only_ended_turns_and_only_after_a_yes() {
             assert!(!list.contains("cse_odd00001"), "{list}");
             assert!(list.contains("cse_done0001"), "{list}");
             assert!(!list.contains("cse_busy0001"), "{list}");
+            assert!(!list.contains("cse_help0001"), "{list}");
+            assert!(!list.contains("cse_sent0001"), "{list}");
             Ok(true)
         })
         .await
@@ -956,7 +1002,11 @@ async fn a_plain_list_ends_at_old_sessions_says_so_and_hides_no_launchers_machin
     assert_eq!(lists(), 2, "one page of each list");
 
     cloud.machines(None, true, false).await.unwrap();
-    assert_eq!(lists(), 21, "all of the plain list that is ever read");
+    assert_eq!(
+        lists(),
+        22,
+        "twenty plain pages, the first again, and the launcher's"
+    );
 
     // `Machine` holds no `Debug`, so the one that must not be there is mapped away.
     let fleet = cloud.fleet_for(&[id("one")], None).await.unwrap();
@@ -995,11 +1045,192 @@ async fn an_account_with_nine_launchers_is_listed_whole_in_eleven_requests() {
             .insert("at-alice".to_string(), launchers.collect());
         world.sessions.insert("at-alice".to_string(), sessions);
     }
+    bench.world().events = vec![message("the task"), writing("so far")];
+    let requests = async || {
+        bench.world().calls.clear();
+        let reply = bench.cloud().machines(None, false, false).await.unwrap();
+        assert_eq!(reply.out.lines().count(), 11, "{}", reply.out);
+        assert!(reply.out.contains("helpers running"), "{}", reply.out);
+        assert_eq!(reply.notes, Vec::<String>::new());
+        let world = bench.world();
+        let logs = world
+            .calls
+            .iter()
+            .filter(|(call, _)| call.ends_with("/events"));
+        (world.calls.len() - logs.clone().count(), logs.count())
+    };
+    // Each of the nine at work is read once for its task, and the helpers' machine every time.
+    assert_eq!(requests().await, (11, 10));
+    assert_eq!(requests().await, (11, 1));
+}
+
+/// A machine that wakes while a list is read moves from a page not read yet to one that was.
+#[tokio::test]
+async fn a_machine_that_moves_up_while_the_list_is_read_is_not_missed() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.give("alice", vec![idle("cse_one00001", "review_ready")]);
+    bench
+        .world()
+        .moves_up
+        .insert("at-alice".to_string(), idle("cse_woke0001", "review_ready"));
     let reply = bench.cloud().machines(None, false, false).await.unwrap();
-    assert_eq!(reply.out.lines().count(), 11, "{}", reply.out);
-    assert!(reply.out.contains("helpers running"), "{}", reply.out);
-    assert_eq!(reply.notes, Vec::<String>::new());
-    assert_eq!(bench.world().calls.len(), 11);
+    assert!(reply.out.contains("woke0001"), "{}", reply.out);
+}
+
+/// The launcher's name is the title of everything it started.
+#[tokio::test]
+async fn the_table_shows_the_task_of_a_machine_at_work_and_reads_its_log_for_it_once() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.give(
+        "alice",
+        vec![
+            session("cse_busy0001", "anthropic_cloud", "running", LATE),
+            session("cse_done0001", "anthropic_cloud", "idle", LATE),
+        ],
+    );
+    bench.world().events = vec![
+        message("the launcher's standing prompt"),
+        message("fix the flaky test\nand then stop"),
+        writing("on it"),
+        message("a later message"),
+    ];
+    let cloud = bench.cloud();
+    let table = cloud.machines(None, false, false).await.unwrap();
+    assert!(
+        table.out.contains("fix the flaky test and then stop"),
+        "{}",
+        table.out
+    );
+    let log = |id: &str| {
+        let call = format!("at-alice GET /v1/code/sessions/{id}/events");
+        bench.world().called(&call)
+    };
+    assert_eq!(log("cse_done0001"), 0, "finished ones are too many to read");
+
+    // Once known, the task stays when the machine is done.
+    bench.give("alice", vec![idle("cse_busy0001", "review_ready")]);
+    let table = cloud.machines(None, false, false).await.unwrap();
+    assert!(table.out.contains("fix the flaky test"), "{}", table.out);
+    assert_eq!(log("cse_busy0001"), 1);
+}
+
+/// Anthropic's `last_event_at` is the main thread's alone.
+#[tokio::test]
+async fn the_last_activity_of_a_machine_is_its_helpers_too() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.give("alice", vec![idle("cse_one00001", "working")]);
+    let now = OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let mut report = helper("task_progress", "t1");
+    report["created_at"] = json!(now);
+    bench.world().events = vec![report];
+    let cloud = bench.cloud();
+    let table = cloud.machines(None, false, false).await.unwrap();
+    let line = table.out.lines().nth(1).unwrap();
+    assert!(line.ends_with("s ago"), "{line}");
+    let reply = cloud.machines(None, false, true).await.unwrap();
+    let rows: Value = serde_json::from_str(&reply.out).unwrap();
+    assert_eq!(rows[0]["last_event"], json!(now));
+}
+
+/// `send` returns on the first thing the model writes, and the list can lag behind it.
+#[tokio::test]
+async fn a_machine_that_is_still_writing_is_not_finished() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.give("alice", vec![idle("cse_one00001", "review_ready")]);
+    let mut events = ended("the answer before");
+    events.extend([message("more"), writing("half an answer")]);
+    bench.world().events = events;
+    let cloud = bench.cloud();
+    let soon = Duration::from_millis(50);
+    let wait = cloud.wait(&[id("one")], None, false, soon, false).await;
+    assert_eq!(exit_code(&wait.unwrap_err()), BUSY);
+}
+
+#[tokio::test]
+async fn close_idle_leaves_out_a_machine_that_is_still_writing() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.give("alice", vec![idle("cse_one00001", "review_ready")]);
+    let mut events = ended("the answer before");
+    events.extend([message("more"), writing("half an answer")]);
+    bench.world().events = events;
+    let closed = bench
+        .cloud()
+        .close_idle(None, |list| panic!("it still works: {list}"))
+        .await
+        .unwrap();
+    assert_eq!(closed.out, "No finished cloud machines.");
+}
+
+/// Right after a message a machine can still show the failure it is to recover from.
+#[tokio::test]
+async fn wait_takes_a_failure_only_from_two_looks_in_a_row() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.give("alice", vec![idle("cse_one00001", "failed")]);
+    let long = Duration::from_secs(20);
+    let wait = bench
+        .cloud()
+        .wait(&[id("one")], None, false, long, false)
+        .await
+        .unwrap();
+    assert_eq!(wait.code, 1);
+    // The list is the first look.
+    let look = "at-alice GET /v1/code/sessions/cse_one00001";
+    assert_eq!(bench.world().called(look), 1);
+}
+
+#[tokio::test]
+async fn a_failed_machine_whose_helpers_run_is_not_done() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.give("alice", vec![idle("cse_one00001", "failed")]);
+    bench.world().events = vec![helper("task_started", "t1")];
+    let cloud = bench.cloud();
+    let reply = cloud.machines(None, false, true).await.unwrap();
+    let rows: Value = serde_json::from_str(&reply.out).unwrap();
+    assert_eq!(rows[0]["state"], "helpers running");
+    let soon = Duration::from_millis(50);
+    let wait = cloud.wait(&[id("one")], None, false, soon, false).await;
+    assert_eq!(exit_code(&wait.unwrap_err()), BUSY);
+}
+
+/// The fields say that a message was dropped. The words can change, or be quoted.
+#[tokio::test]
+async fn a_dropped_message_is_known_by_its_fields_and_not_by_its_words() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.give("alice", vec![idle("cse_one00001", "review_ready")]);
+    let state = async |event: Value| {
+        bench.world().events = vec![message("go"), event];
+        let reply = bench.cloud().machines(None, false, true).await.unwrap();
+        let rows: Value = serde_json::from_str(&reply.out).unwrap();
+        rows[0]["state"].clone()
+    };
+    assert_eq!(state(no_place("Come back later.")).await, "message not run");
+    let quoted = json!({
+        "event_type": "env_manager_log",
+        "payload": { "data": { "level": "info", "content": "grep: Too many tasks at once" } },
+    });
+    assert_eq!(state(quoted).await, "working");
+}
+
+/// What Anthropic sends is text from outside, and an escape code in it would act on the terminal.
+#[tokio::test]
+async fn no_escape_code_from_anthropic_reaches_the_terminal() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    {
+        let mut world = bench.world();
+        world.broken.insert("at-alice".to_string());
+        world.complaint = Some("gone\u{1b}[2J\nall of it");
+    }
+    let reply = bench.cloud().machines(None, false, false).await.unwrap();
+    let notes = reply.notes.join("");
+    assert!(notes.contains("all of it"), "{notes:?}");
+    assert!(!notes.contains(char::is_control), "{notes:?}");
+
+    let odd = json!({ "status": "active", "worker_status": "dream\u{1b}[2Jing" });
+    let words = machines::State::read(&odd).words();
+    assert!(words.contains("dream"), "{words:?}");
+    assert!(!words.contains(char::is_control), "{words:?}");
 }
 
 #[tokio::test]
@@ -1105,9 +1336,7 @@ async fn a_message_dropped_for_want_of_a_place_is_reported_by_send_wait_and_log(
     {
         let mut world = bench.world();
         world.drops_messages = false;
-        world
-            .events
-            .push(json!({ "event_type": "user", "payload": {} }));
+        world.events.push(message("more"));
         world.events.extend(ended("the new answer"));
     }
     let wait = cloud.wait(&[one], None, false, long, false).await.unwrap();
@@ -1593,6 +1822,7 @@ async fn two_logins_of_one_person_share_one_limit_and_one_count() {
     let mut file = CloudFile::default();
     file.starts.push(crate::stores::cloud::Start {
         account_uuid: "a".to_string(),
+        login: "alice".to_string(),
         at_ms: 1000,
         machine: None,
     });
@@ -1730,7 +1960,10 @@ async fn a_machine_started_elsewhere_counts_in_the_table_and_in_the_choice() {
         .collect();
     assert_eq!(
         cells,
-        [["alice", "1", "1", "1", "-"], ["bob", "0", "0", "0", "-"]]
+        [
+            ["alice", "1", "0", "1", "1", "-"],
+            ["bob", "0", "0", "0", "0", "-"]
+        ]
     );
 
     let reply = bench
@@ -1755,6 +1988,129 @@ async fn a_machine_started_elsewhere_counts_in_the_table_and_in_the_choice() {
     };
     assert!(line("alice").contains("elsewhere"), "{}", table.out);
     assert!(line("bob").contains("  tcr  "), "{}", table.out);
+}
+
+/// The rows of `tcr cloud accounts`, in cells.
+async fn accounts_of(bench: &Bench) -> Vec<Vec<String>> {
+    let reply = bench.cloud().accounts().await.unwrap();
+    let rows = reply.out.lines().skip(1);
+    let rows = rows.filter_map(|line| line.strip_suffix("tcr cloud login"));
+    rows.map(|line| line.split_whitespace().map(str::to_string).collect())
+        .collect()
+}
+
+/// Machines whose helpers run fill the organization as working ones do.
+#[tokio::test]
+async fn accounts_shows_the_machines_with_helpers_beside_the_working_ones() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.give(
+        "alice",
+        vec![
+            session("cse_busy0001", "anthropic_cloud", "running", LATE),
+            idle("cse_help0001", "working"),
+            idle("cse_help0002", "working"),
+            idle("cse_done0001", "review_ready"),
+        ],
+    );
+    assert_eq!(
+        accounts_of(&bench).await,
+        [["alice", "1", "2", "4", "0", "-"]]
+    );
+}
+
+/// What tcr recorded is the least an account can have started when its list does not come.
+#[tokio::test]
+async fn the_starts_of_an_account_that_does_not_answer_are_not_given_as_known() {
+    let bench = Bench::new(&[("alice", "a"), ("bob", "b")]).await;
+    let started = bench
+        .cloud()
+        .start("x", &[], None, Some("alice"), None, false)
+        .await;
+    started.unwrap();
+    for token in ["at-alice", "at-bob"] {
+        bench.world().broken.insert(token.to_string());
+    }
+    assert_eq!(
+        accounts_of(&bench).await,
+        [
+            ["alice", "?", "?", "?", "1+", "-"],
+            ["bob", "?", "?", "?", "?", "-"]
+        ]
+    );
+}
+
+/// Where a start goes, of these accounts.
+async fn start_goes_to(bench: &Bench) -> String {
+    let reply = bench
+        .cloud()
+        .start("x", &[], None, None, None, false)
+        .await
+        .unwrap();
+    let line = reply.out.lines().next().unwrap();
+    line.trim_start_matches("Account: ").to_string()
+}
+
+/// Starts are not all that fills an account: 30 machines at work do as well.
+#[tokio::test]
+async fn a_start_goes_where_fewer_machines_are_at_work() {
+    let bench = Bench::new(&[("alice", "a"), ("bob", "b")]).await;
+    bench.give(
+        "alice",
+        vec![
+            idle("cse_help0001", "working"),
+            idle("cse_help0002", "working"),
+            idle("cse_help0003", "working"),
+        ],
+    );
+    let now = OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    let mut done = idle("cse_done0001", "review_ready");
+    done["created_at"] = json!(now);
+    bench.give("bob", vec![done]);
+    assert_eq!(start_goes_to(&bench).await, "bob");
+}
+
+#[tokio::test]
+async fn two_logins_of_one_organization_share_one_count_of_machines() {
+    let bench = Bench::new(&[("carol", "c"), ("alice", "a"), ("bob", "b")]).await;
+    bench
+        .cloud()
+        .store
+        .update(|file| {
+            for login in &mut file.logins[..2] {
+                login.org_uuid = Some("shared".to_string());
+            }
+        })
+        .await
+        .unwrap();
+    let busy = |id: &str| session(id, "anthropic_cloud", "running", LATE);
+    bench.give("alice", vec![busy("cse_busy0001"), busy("cse_busy0002")]);
+    bench.give("bob", vec![busy("cse_busy0003")]);
+    assert_eq!(start_goes_to(&bench).await, "bob");
+}
+
+/// Anthropic accepts a start there and lets it wait, so such an account is the last choice and
+/// still one.
+#[tokio::test]
+async fn an_organization_that_had_no_place_is_the_last_to_get_a_start() {
+    let bench = Bench::new(&[("alice", "a"), ("bob", "b")]).await;
+    bench.give("alice", vec![idle("cse_one00001", "review_ready")]);
+    bench.world().drops_messages = true;
+    let sent = bench.cloud().send(&id("one"), "more", None, false).await;
+    sent.unwrap_err();
+    for _ in 0..3 {
+        assert_eq!(start_goes_to(&bench).await, "bob");
+    }
+    bench.world().limited.insert("at-bob".to_string(), LIMIT);
+    let reply = bench
+        .cloud()
+        .start("x", &[], None, None, None, false)
+        .await
+        .unwrap();
+    assert!(reply.out.contains("Account: alice"), "{}", reply.out);
+    let notes = reply.notes.join("\n");
+    assert!(notes.contains("may have to wait for a place"), "{notes}");
 }
 
 // --- sign-ins and status -----------------------------------------------------------------
@@ -1844,6 +2200,21 @@ async fn status_counts_within_its_limit_and_reuses_the_count_for_a_minute() {
     let again = use_of(&store, || panic!("a recent count is enough"), limit).await;
     assert_eq!(again, Some(cloud));
     assert_eq!(bench.world().calls.len(), asked);
+}
+
+/// The status line has three seconds, so it reads no list further back than a few days.
+#[tokio::test]
+async fn status_reads_a_long_list_in_part_and_says_so() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.give("alice", vec![idle("cse_one00001", "review_ready")]);
+    bench.world().many_launched = true;
+    let store = CloudStore::beside(&bench.config());
+    let limit = Duration::from_secs(5);
+    let cloud = use_of(&store, || Ok(bench.cloud()), limit).await.unwrap();
+    assert_eq!(bench.world().called("at-alice GET /v1/code/sessions"), 2);
+    let cloud = serde_json::to_value(cloud).unwrap();
+    assert_eq!(cloud["open"], 1);
+    assert_eq!(cloud["partial"], true);
 }
 
 /// An error keeps its type through `?`, which the 404 and 429 handling rests on, and prints the

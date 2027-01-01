@@ -712,6 +712,14 @@ enum V4 {
             looseWidth: panelWidth - 2 * panelPaddingSide - 2 * liveBoxPaddingH,
             groupInset: groupPaddingSide)
     }
+    /// A closed group's one line: the box inside its padding, and ``V4Row``'s two
+    /// gaps, one each side of its spacer, between the text and the pills.
+    static var closedLineMetrics: ClosedGroupLine.Metrics {
+        ClosedGroupLine.Metrics(
+            room: panelWidth - 2 * panelPaddingSide - 2 * groupPaddingSide, textSize: dimSize,
+            pillsGap: 2 * rowGap, pillGap: pillGap, pillSize: pillFontSize,
+            pillTracking: pillTracking, pillPaddingH: pillPaddingH)
+    }
     /// The ONE bar width for every live line in the panel (lead ruling on H1b,
     /// 2026-10-14): option H's 32, or less if a grouped line could not fit both
     /// labels and "100%" twice at this density.

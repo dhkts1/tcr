@@ -167,6 +167,22 @@ final class FleetStripTests: XCTestCase {
         XCTAssertEqual(rows.map(\.account.id), ["bob@example.com", "alice@example.com"])
     }
 
+    /// In a group the card follows the lines of its own state, so a live account
+    /// drawn as a card still has its segment before a parked one's.
+    func testALiveCardSegmentStaysBeforeAParkedLine() {
+        let rows = Fleet(accounts: [
+            stripAccount("alice@example.com", groups: ["dev"]),
+            stripAccount("bob@example.com", groups: ["dev"]),
+            stripAccount("carol@example.com", disabled: true, groups: ["dev"]),
+        ]).accountsTabSections(expandedGroups: [])
+            .rowsInDrawOrder(expandedGroups: [], parkedCap: 2) {
+                $0.account.name == "alice@example.com"
+            }
+        XCTAssertEqual(
+            rows.map(\.account.id),
+            ["bob@example.com", "alice@example.com", "carol@example.com"])
+    }
+
     /// An account in two groups draws two lines and gets ONE segment, at its
     /// first line.
     func testAnAccountInTwoGroupsGetsOneSegment() {

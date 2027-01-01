@@ -7,7 +7,9 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use super::machines::{State, TOO_MANY_HELP};
-use super::{AT_LIMIT, Cloud, GONE, MachineId, about_machine, coded, list, one_line, printable};
+use super::{
+    AT_LIMIT, Cloud, GONE, MachineId, about_machine, coded, list, one_line, printable, time_at,
+};
 use crate::clients::cloud::CloudId;
 
 /// The events one look asks for, and the default of `--limit`.
@@ -21,9 +23,6 @@ const MAX_FAILED_LOOKS: u32 = 5;
 
 /// What the machine logs when it may not read the repository it was given.
 const CLONE_REFUSED: &str = "Authentication failed while accessing the repository";
-
-/// What the machine logs in place of running a message, when the account has too many at work.
-const TOO_MANY: &str = "Too many tasks at once";
 
 const CLONE_HELP: &str = "The machine could not clone the repository: connect GitHub at \
     https://claude.ai/code on that account. An organization with single sign-on needs a sign-in \
@@ -78,7 +77,8 @@ impl Cloud {
                 print(&format!("\n{CLONE_HELP}"));
                 helped = true;
             }
-            if not_run(events) {
+            if let Some(refusal) = not_run(events) {
+                self.remember(Vec::new(), vec![(login, refusal)]).await;
                 let why = format!("the newest message did not run: {TOO_MANY_HELP}");
                 if follow {
                     return Err(coded(AT_LIMIT, why));
@@ -190,15 +190,31 @@ pub(super) fn turn_end(newest_first: &[Value]) -> Option<&Value> {
         .filter(|event| event["event_type"] == "result")
 }
 
-/// Whether the newest message was dropped with [`TOO_MANY`]. Anything the model wrote after that
-/// message means that it ran. The words count only where no model and no helper wrote them.
-pub(super) fn not_run(newest_first: &[Value]) -> bool {
+/// A machine was refused a place, so its newest message did not run.
+#[derive(Clone, Copy)]
+pub(super) struct NoPlace {
+    pub(super) at_ms: Option<i64>,
+    /// Whether it is the organization that has too many machines at work.
+    pub(super) organization: bool,
+}
+
+/// That the newest message was dropped, which the machine logs in place of running it. Known by
+/// the fields of that entry: its words can change, and a log can quote them. Anything the model
+/// wrote after the message means that it ran.
+pub(super) fn not_run(newest_first: &[Value]) -> Option<NoPlace> {
     newest_first
         .iter()
-        .map(|event| (event["event_type"].as_str(), &event["payload"]))
-        .take_while(|(kind, _)| !matches!(kind, Some("user" | "assistant")))
-        .any(|(kind, payload)| {
-            !matches!(kind, Some("result" | "system")) && payload.to_string().contains(TOO_MANY)
+        .take_while(|event| !matches!(event["event_type"].as_str(), Some("user" | "assistant")))
+        .find_map(|event| {
+            let data = &event["payload"]["data"];
+            let extra = &data["extra"];
+            let refused = event["event_type"] == "env_manager_log"
+                && data["level"] == "error"
+                && extra["provision_error_category"] == "rate_limited";
+            refused.then(|| NoPlace {
+                at_ms: time_at(event, "created_at"),
+                organization: extra["provision_limit_category"] == "org_container_limit",
+            })
         })
 }
 

@@ -19,9 +19,9 @@ use std::collections::HashSet;
 use futures::future::join_all;
 use serde_json::Value;
 
-use super::log::{not_run, turn_end};
+use super::log::{NoPlace, not_run, turn_end};
 use super::machines::{Fleet, Machine};
-use super::{Cloud, list};
+use super::{Cloud, TASK_CHARS, list, one_line};
 use crate::clients::cloud::{CloudClient, CloudError, CloudId};
 
 /// Event pages read for one row of a table: one, so the table stays cheap.
@@ -30,6 +30,9 @@ pub(super) const GLANCE: usize = 1;
 /// Event pages read before a machine is called finished: 10,000 events.
 pub(super) const THOROUGH: usize = 20;
 
+/// Event pages of 1,000 read to find the task of one machine.
+const TASK_PAGES: usize = 5;
+
 /// Machines read at the same time.
 pub(super) const AT_ONCE: usize = 8;
 
@@ -37,7 +40,8 @@ pub(super) const AT_ONCE: usize = 8;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Turn {
     Ended,
-    /// A message is waiting for the machine, or it is on its way through one.
+    /// A message is waiting for the machine, or it is on its way through one: the newest thing
+    /// said is a question or an answer with no result after it.
     Asked,
     /// The events do not say.
     Unclear,
@@ -49,8 +53,12 @@ pub(super) struct Look {
     pub(super) helpers: Option<usize>,
     /// The last text the machine wrote.
     pub(super) said: Option<String>,
-    /// Whether the newest message was dropped for want of a place.
-    pub(super) not_run: bool,
+    /// That the newest message was dropped for want of a place.
+    pub(super) not_run: Option<NoPlace>,
+    /// When the newest event was logged, by the main thread or by a helper.
+    pub(super) last_event: Option<String>,
+    /// The first words of its task, when the log was read back to its beginning.
+    pub(super) task: Option<String>,
 }
 
 impl Cloud {
@@ -63,13 +71,25 @@ impl Cloud {
         pages: usize,
         wanted: impl Fn(&Machine) -> bool,
     ) {
+        let mut tasks = Vec::new();
+        let mut no_place = Vec::new();
         let mut machines: Vec<&mut Machine> =
             fleet.machines.iter_mut().filter(|m| wanted(m)).collect();
         for some in machines.chunks_mut(AT_ONCE) {
             let looks = join_all(some.iter().map(|m| self.look(&m.login, &m.id, pages))).await;
             for (machine, look) in some.iter_mut().zip(looks) {
                 match look {
-                    Ok(look) => machine.settle(look),
+                    Ok(look) => {
+                        if let Some(task) = look.task.clone()
+                            && machine.learn_task(&task)
+                        {
+                            tasks.push((machine.id.to_string(), task));
+                        }
+                        if let Some(refusal) = look.not_run {
+                            no_place.push((machine.login.clone(), refusal));
+                        }
+                        machine.settle(look);
+                    }
                     Err(why) => {
                         machine.doubt();
                         fleet.unread.push((machine.named(), why));
@@ -77,6 +97,52 @@ impl Cloud {
                 }
             }
         }
+        self.remember(tasks, no_place).await;
+    }
+
+    /// Find the tasks of the machines at work whose title is only their launcher's name. Each is
+    /// kept, so its log is read for this once. There can be hundreds of finished ones, so those
+    /// keep the title unless the task was learned while they worked.
+    pub(super) async fn learn_tasks(&self, fleet: &mut Fleet) {
+        let mut tasks = Vec::new();
+        let mut machines: Vec<&mut Machine> = fleet
+            .machines
+            .iter_mut()
+            .filter(|m| m.lacks_task() && m.state.is_at_work())
+            .collect();
+        for some in machines.chunks_mut(AT_ONCE) {
+            let found = join_all(some.iter().map(|m| self.find_task(&m.login, &m.id))).await;
+            for (machine, task) in some.iter_mut().zip(found) {
+                match task {
+                    Ok(Some(task)) => {
+                        if machine.learn_task(&task) {
+                            tasks.push((machine.id.to_string(), task));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(why) => tracing::warn!(
+                        error = %why, machine = %machine.id, "its task could not be read"
+                    ),
+                }
+            }
+        }
+        self.remember(tasks, Vec::new()).await;
+    }
+
+    async fn find_task(&self, login: &str, id: &CloudId) -> anyhow::Result<Option<String>> {
+        let client = self.client_for(login).await?;
+        let mut events: Vec<Value> = Vec::new();
+        let mut cursor = String::new();
+        for _ in 0..TASK_PAGES {
+            let path = format!("/v1/code/sessions/{id}/events?limit=1000{cursor}");
+            let body = client.get(&path).await?;
+            events.extend_from_slice(list(&body, "data"));
+            match next_page(&body) {
+                Some(next) => cursor = next,
+                None => return Ok(task_of(&events)),
+            }
+        }
+        Ok(None)
     }
 
     async fn look(&self, login: &str, id: &CloudId, pages: usize) -> anyhow::Result<Look> {
@@ -91,12 +157,14 @@ async fn read(client: &CloudClient, id: &CloudId, pages: usize) -> Result<Look, 
     let mut events: Vec<Value> = Vec::new();
     let mut cursor = String::new();
     let mut helpers = None;
+    let mut whole = false;
     for _ in 0..pages {
         let path = format!("/v1/code/sessions/{id}/events?limit={size}{cursor}");
         let body = client.get(&path).await?;
         events.extend_from_slice(list(&body, "data"));
         let next = next_page(&body);
-        helpers = running_helpers(&events, next.is_none());
+        whole = next.is_none();
+        helpers = running_helpers(&events, whole);
         match next {
             Some(next) if helpers.is_none() => cursor = next,
             _ => break,
@@ -104,7 +172,7 @@ async fn read(client: &CloudClient, id: &CloudId, pages: usize) -> Result<Look, 
     }
     let turn = if turn_end(&events).is_some() {
         Turn::Ended
-    } else if newest_of_a_turn(&events) == Some("user") {
+    } else if matches!(newest_of_a_turn(&events), Some("user" | "assistant")) {
         Turn::Asked
     } else {
         Turn::Unclear
@@ -114,6 +182,11 @@ async fn read(client: &CloudClient, id: &CloudId, pages: usize) -> Result<Look, 
         helpers,
         said: last_said(&events),
         not_run: not_run(&events),
+        last_event: events
+            .first()
+            .and_then(|event| event["created_at"].as_str())
+            .map(str::to_string),
+        task: whole.then(|| task_of(&events)).flatten(),
     })
 }
 
@@ -205,6 +278,30 @@ impl<'a> TaskSet<'a> {
         }
         Some(set)
     }
+}
+
+/// The first words of the task, from a whole log. A launcher sends its standing prompt and then the
+/// text of the run, so the task is the last message before the model wrote anything.
+fn task_of(newest_first: &[Value]) -> Option<String> {
+    newest_first
+        .iter()
+        .rev()
+        .take_while(|event| event["event_type"] != "assistant")
+        .filter(|event| event["event_type"] == "user")
+        .filter_map(|event| {
+            let content = &event["payload"]["message"]["content"];
+            let text = content.as_str().map_or_else(
+                || {
+                    let blocks = content.as_array().into_iter().flatten();
+                    let texts: Vec<&str> = blocks.filter_map(|b| b["text"].as_str()).collect();
+                    texts.join(" ")
+                },
+                str::to_string,
+            );
+            let text = one_line(&text, TASK_CHARS);
+            (!text.is_empty()).then_some(text)
+        })
+        .last()
 }
 
 /// The newest text in a result or an assistant message.

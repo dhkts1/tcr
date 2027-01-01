@@ -326,8 +326,8 @@ extension Array where Element == FleetSection {
             + named.filter { !$0.isSummarised(expandedGroups: expandedGroups) }
             + named.filter { $0.isSummarised(expandedGroups: expandedGroups) }
     }
-    /// Every row of these sections, in the order the tab draws them: in each
-    /// section its lines, then its cards (`isCard`: an account carrying a
+    /// Every row of these sections, in the order the tab draws them
+    /// (``Swift/Array/inDrawOrder(isCard:)``; `isCard`: an account carrying a
     /// lease line or an exit row). A wholly-parked group the tab caps at
     /// `parkedCap` rows draws those first; its hidden rows, and every row of a
     /// group closed to one line, follow in the section's own order, where they
@@ -345,7 +345,7 @@ extension Array where Element == FleetSection {
                 shown = section.rows
             }
             let hidden = [FleetSectionRow](section.rows.dropFirst(shown.count))
-            return shown.filter { !isCard($0) } + shown.filter(isCard) + hidden
+            return shown.inDrawOrder(isCard: isCard) + hidden
         }
     }
 }
