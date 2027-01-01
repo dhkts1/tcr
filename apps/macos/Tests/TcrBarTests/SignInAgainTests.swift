@@ -68,4 +68,27 @@ final class SignInAgainTests: XCTestCase {
             }
         }
     }
+
+    /// The click starts the account's own re-login wherever the words are drawn: on both lines, and
+    /// on the card in the list, kept open and floating.
+    func testAClickOnTheWordsStartsTheRelogin() throws {
+        let sources = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/TcrBar")
+        func times(_ needle: String, _ file: String) throws -> Int {
+            try String(contentsOf: sources.appendingPathComponent(file), encoding: .utf8)
+                .components(separatedBy: needle).count - 1
+        }
+        let link = "SignInAgainLink(text: signInAgain, account: account.name, action: onSignIn)"
+        XCTAssertEqual(try times(link, "PanelV4/AccountLineRow.swift"), 2)
+        XCTAssertEqual(try times(link, "PanelV4/AccountCard.swift"), 1)
+        XCTAssertEqual(try times("onSignIn: onSignIn", "PanelV4/AccountHoverCard.swift"), 1)
+        XCTAssertEqual(
+            try times("onSignIn: { onSignIn(row.account) }", "PanelV4/AccountsTabV4.swift"), 4)
+        XCTAssertEqual(
+            try times("onSignIn: { account in reloginAccount(account) }", "FleetView.swift"), 1)
+        XCTAssertEqual(
+            try times("let signIn = { reloginAccount(row.account) }", "FleetView.swift"), 1)
+        XCTAssertEqual(try times("onSignIn: signIn", "FleetView.swift"), 1)
+    }
 }
