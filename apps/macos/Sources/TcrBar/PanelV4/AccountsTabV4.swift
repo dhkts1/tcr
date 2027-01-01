@@ -193,27 +193,16 @@ struct AccountsTabV4<Menu: View, Actions: View>: View {
     /// An account carrying a lease line or an exit picker keeps today's full
     /// card instead of a line (``FleetSectionRow/form(carriesLease:carriesExit:)``
     /// has the ruling and its reason).
-    @ViewBuilder
     private func looseLines(_ section: FleetSection, after: CGFloat?) -> some View {
-        let lines = section.rows.filter { form($0) != .card }
-        let cards = section.rows.filter { form($0) == .card }
         let top = after.map { V4.marginAfter(V4.cardGap, previous: $0) } ?? .zero
-        VStack(alignment: .leading, spacing: 0) {
+        return VStack(alignment: .leading, spacing: 0) {
             if section.band != .live {
                 BandHeading(section: section, now: now)
             }
-            if !lines.isEmpty {
-                lineRuns(
-                    lines, waiting: section.band != .live, grouped: false,
-                    marginBottom: V4.lineBoxMarginBottom)
-            }
-            ForEach(cards) { row in
-                VStack(alignment: .leading, spacing: 0) {
-                    card(row, shape: .full)
-                    RowNotices(notices: notices(row.account))
-                }
-                .padding(.bottom, V4.lineBoxMarginBottom)
-            }
+            lineRuns(
+                section.rows.inDrawOrder { form($0) == .card },
+                waiting: section.band != .live, grouped: false,
+                marginBottom: V4.lineBoxMarginBottom)
         }
         // The first block under the tab strip or a head collapses its margin
         // into theirs, as a card there always has.
@@ -468,11 +457,13 @@ struct AccountsTabV4<Menu: View, Actions: View>: View {
                 // The whole of a collapsed group: one line and its tally.
                 // Every string here is a ``FleetSection`` property, so what is
                 // drawn cannot drift from what the group holds.
+                let control = section.containsControl ? ["Control"] : []
+                let line = section.closedLine(V4.closedLineMetrics, pillsAfter: control)
                 V4Row {
-                    DimText(text: section.collapsedSummaryLine)
+                    DimText(text: line.text)
                 } trailing: {
                     HStack(spacing: V4.pillGap) {
-                        ForEach(section.collapsedTallies, id: \.kind.token) { tally in
+                        ForEach(line.tallies, id: \.kind.token) { tally in
                             V4Pill(text: section.tallyLabel(tally), role: pillRole(tally.kind))
                         }
                         // The control account can be a member of a group
@@ -480,9 +471,9 @@ struct AccountsTabV4<Menu: View, Actions: View>: View {
                         // the whole point of collapsing — so the one line
                         // left is where the fact has to live, after the
                         // tallies it did not change.
-                        if section.containsControl {
+                        ForEach(control, id: \.self) { word in
                             V4Pill(
-                                text: "Control",
+                                text: word,
                                 help: "The control account for this fleet is inside this group.")
                         }
                     }

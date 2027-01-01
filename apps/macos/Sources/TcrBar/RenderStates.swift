@@ -191,7 +191,13 @@ enum RenderStates {
             ("15d-one-box-per-group", .loaded(fleet(oneBoxJSON)), false, nil),
             ("15e-one-box-per-group-open", .loaded(fleet(oneBoxJSON)), false, nil),
             // The longest legend a group can draw. See `widestLegendJSON`.
-            ("15f-widest-group-legend", .loaded(fleet(widestLegendJSON)), false, nil),
+            ("15f-widest-group-legend", .loaded(fleet(widestLegendJSON())), false, nil),
+            // The same group at its fullest line: ten near accounts and the
+            // control account, where the near count gives way to the money.
+            (
+                "15g-widest-closed-line", .loaded(fleet(widestLegendJSON(near: 10))), false,
+                "m29@example.com"
+            ),
             // F2 — the Sessions tab, grouped by account, one row with a
             // tool running and one waiting, plus an unassigned session with
             // no matching Claude Code session file (`sessionsFixture`'s
@@ -5083,15 +5089,17 @@ enum RenderStates {
         return "[\(rows.joined(separator: ","))]"
     }
 
-    /// A group with a 17-letter name and ten accounts in each state: the longest
-    /// legend, and the longest tally a closed group draws under it.
-    private static var widestLegendJSON: String {
+    /// A group with a 17-letter name and ten accounts in each state, `near` of the
+    /// ten live ones near their limit: the longest legend, and the longest tally a
+    /// closed group draws under it.
+    private static func widestLegendJSON(near: Int = 1) -> String {
         let group = "warehouse-workers"
         let colors = [group: "#c79ae8"]
         let rows = (10...39).map { i in
-            account(
-                "m\(i)@example.com", quota: i < 20 ? "1.0" : "0.2",
-                state: i < 20 ? "spent" : "ok", disabled: i >= 30,
+            let isNear = (20..<20 + near).contains(i)
+            return account(
+                "m\(i)@example.com", quota: i < 20 ? "1.0" : isNear ? "0.94" : "0.2",
+                state: i < 20 ? "spent" : isNear ? "near" : "ok", disabled: i >= 30,
                 held: i < 20 ? heldFiveHour(inMinutes: 42) : "[]",
                 groups: [group], groupColors: colors)
         }

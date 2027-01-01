@@ -702,6 +702,94 @@ extension FleetSectionsTests {
         XCTAssertEqual(section.collapsedSummaryLine, "6 accounts · $2.50 today")
     }
 
+    // MARK: - The width of a closed group's line
+
+    /// A closed group's sizes: the v4 panel's at its two densities and the older
+    /// panel's, each with what it draws after the tallies for the control account.
+    private var closedLines: [(name: String, metrics: ClosedGroupLine.Metrics, control: [String])] {
+        func metrics(text: CGFloat, pillsGap: CGFloat, pillGap: CGFloat) -> ClosedGroupLine.Metrics {
+            ClosedGroupLine.Metrics(
+                room: 336, textSize: text, pillsGap: pillsGap, pillGap: pillGap, pillSize: 10.5,
+                pillTracking: 0.63, pillPaddingH: 7)
+        }
+        return [
+            ("compact", metrics(text: 12, pillsGap: 12, pillGap: 6), ["Control"]),
+            ("comfortable", metrics(text: 13, pillsGap: 16, pillGap: 6), ["Control"]),
+            ("older", metrics(text: 13, pillsGap: 12, pillGap: 4), []),
+        ]
+    }
+
+    /// `ok`, `near`, `spent` and `parked` accounts in one group, which spent `cost`
+    /// between them today.
+    private func closedGroup(
+        ok: Int, near: Int = 0, spent: Int = 0, parked: Int = 0, cost: Double?
+    ) throws -> FleetSection {
+        let total = ok + near + spent + parked
+        let accounts = (0..<total).map { i -> Account in
+            let state: QuotaState = i < ok ? .ok : i < ok + near ? .near : .spent
+            return sectionAccount(
+                "m\(i)@example.com", groups: ["orchard"],
+                quotaState: i < total - parked ? state : .ok, disabled: i >= total - parked,
+                todayCost: i == 0 ? cost : nil)
+        }
+        let section = try XCTUnwrap(Fleet(accounts: accounts).sectionsInDisplayOrder().first)
+        XCTAssertTrue(section.collapsesByDefault)
+        return section
+    }
+
+    /// Six accounts with 1 near, 1 spent and 1 parked cut the money to `$85.0…`. The
+    /// line drops the count the legend gives and keeps all three pills; beside the
+    /// Control pill there is no room for the near one.
+    func testAMixedClosedLineKeepsItsMoney() throws {
+        let box = try closedGroup(ok: 3, near: 1, spent: 1, parked: 1, cost: 85)
+        for (name, metrics, control) in closedLines {
+            let line = box.closedLine(metrics)
+            XCTAssertEqual(line.text, "$85.0 today", name)
+            XCTAssertEqual(
+                line.tallies.map(box.tallyLabel), ["1 near", "1 spent", "1 parked"], name)
+            guard !control.isEmpty else { continue }
+            let beside = box.closedLine(metrics, pillsAfter: control)
+            XCTAssertEqual(beside.text, "$85.0 today", name)
+            XCTAssertEqual(beside.tallies.map(box.tallyLabel), ["1 spent", "1 parked"], name)
+        }
+        let unpriced = try closedGroup(ok: 3, near: 1, spent: 1, parked: 1, cost: nil)
+        XCTAssertEqual(unpriced.collapsedSummaryLine, "6 accounts")
+    }
+
+    /// Three pills with two-digit counts and the Control pill leave too little room
+    /// even for the money alone, so the near count gives way, and only that one.
+    func testTheNearCountGivesWayBeforeTheMoneyIsCut() throws {
+        let box = try closedGroup(ok: 10, near: 10, spent: 10, parked: 10, cost: 1_190)
+        for (name, metrics, control) in closedLines where !control.isEmpty {
+            XCTAssertGreaterThan(
+                metrics.width(
+                    text: box.collapsedSummaryLine,
+                    pills: box.collapsedTallies.map(box.tallyLabel) + control), metrics.room, name)
+            let line = box.closedLine(metrics, pillsAfter: control)
+            XCTAssertEqual(line.text, "$1,190 today", name)
+            XCTAssertEqual(line.tallies.map(box.tallyLabel), ["10 spent", "10 parked"], name)
+        }
+    }
+
+    /// Whatever the counts and the spend, the line fits and its text is whole.
+    func testAClosedLineAlwaysFits() throws {
+        for (ok, near, spent, parked) in [
+            (6, 0, 0, 0), (5, 1, 0, 0), (40, 40, 0, 0), (1, 1, 1, 1), (22, 22, 22, 22), (0, 0, 44, 44),
+        ] {
+            for cost in [8.42, 85, 1_190, 88_888, 888_888] {
+                let box = try closedGroup(ok: ok, near: near, spent: spent, parked: parked, cost: cost)
+                for (name, metrics, control) in closedLines {
+                    let line = box.closedLine(metrics, pillsAfter: control)
+                    XCTAssertLessThanOrEqual(
+                        metrics.width(
+                            text: line.text, pills: line.tallies.map(box.tallyLabel) + control),
+                        metrics.room, "\(name): \(line)")
+                    XCTAssertTrue(line.text.hasSuffix("\(QuotaFormat.usd(cost)) today"), line.text)
+                }
+            }
+        }
+    }
+
     // MARK: parkedStatsLine — worst-of and per-segment nil omission
 
     /// "worst" is the HIGHEST fraction any member reports for a window, never
@@ -863,19 +951,32 @@ extension FleetSectionsTests {
             "expandedGroups.contains(section.expansionKey)",
             "onToggleGroup(section.expansionKey)",
             "section.tallyLabel(tally)",
-            "visible.inDrawOrder { form($0) == .card }",
+            "visible.inDrawOrder { form($0) == .card }, waiting: section.isWhollyParked,",
+            "section.rows.inDrawOrder { form($0) == .card }, waiting: section.band != .live,",
+            "liveNameWidth: waiting ? nil : nameWidth",
+            "section.closedLine(V4.closedLineMetrics, pillsAfter: control)",
+            "DimText(text: line.text)",
+            "ForEach(line.tallies,",
             "AccountLineFit.lineNames(lists.flatMap(\\.sections))",
         ] {
             XCTAssertTrue(
                 tab.contains(squashed(anchor)), "AccountsTabV4.swift no longer contains \(anchor)")
         }
         XCTAssertGreaterThanOrEqual(
-            occurrences(of: "RowNotices(notices: notices(row.account))", in: tab), 5,
+            occurrences(of: "RowNotices(notices: notices(row.account))", in: tab), 4,
             "a row form lost the notices drawn under it")
         for stale in ["section.group.token", "text: tally.label"] {
             XCTAssertFalse(
                 tab.contains(squashed(stale)),
                 "AccountsTabV4.swift reads \(stale) again, which is the same for a Codex box")
+        }
+
+        let older = try viewCode("FleetView.swift")
+        for anchor in [
+            "section.closedLine(Self.closedLineMetrics)", "Text(line.text)", "ForEach(line.tallies,",
+        ] {
+            XCTAssertTrue(
+                older.contains(squashed(anchor)), "FleetView.swift no longer contains \(anchor)")
         }
 
         let header = try viewCode("PanelV4/FleetStripHeader.swift")

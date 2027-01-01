@@ -3496,17 +3496,18 @@ struct FleetView: View {
     /// tally and the button's wording — so what an operator reads is testable
     /// without SwiftUI and cannot drift from what the section actually holds.
     private func collapsedGroupSummary(_ section: FleetSection) -> some View {
-        VStack(alignment: .leading, spacing: Tok.space1) {
+        let line = section.closedLine(Self.closedLineMetrics)
+        return VStack(alignment: .leading, spacing: Tok.space1) {
             HStack(spacing: Tok.tightSpacing) {
                 // v4-spec: the dim line is 13pt/400. Tabular, like every
                 // other changing number on this panel.
-                Text(section.collapsedSummaryLine)
+                Text(line.text)
                     .font(Tok.dimLineFont)
                     .monospacedDigit()
                     .foregroundStyle(Tok.inkDim)
                     .lineLimit(1)
                 Spacer(minLength: Tok.tightSpacing)
-                ForEach(section.collapsedTallies, id: \.kind.token) { tally in
+                ForEach(line.tallies, id: \.kind.token) { tally in
                     StatusPill(section.tallyLabel(tally), tint: tallyTint(tally.kind))
                 }
             }
@@ -3516,6 +3517,13 @@ struct FleetView: View {
             ) { toggleGroupExpansion(section.group.token) }
         }
     }
+
+    /// ``collapsedGroupSummary(_:)``'s line: the panel less its gutters and the
+    /// group's inset, and the gaps around and inside its `Spacer`.
+    private static let closedLineMetrics = ClosedGroupLine.Metrics(
+        room: Tok.panelWidth - 2 * Tok.gutter - 2 * Tok.groupOutlineInset,
+        textSize: Tok.dimLineSize, pillsGap: 3 * Tok.tightSpacing, pillGap: Tok.tightSpacing,
+        pillSize: Tok.pillFontSize, pillTracking: Tok.pillTracking, pillPaddingH: Tok.pillPaddingH)
 
     /// The tint for one ``FleetTally/Kind``. `.needsRelogin` shares `spent`'s
     /// red because both mean the account serves nothing right now; the pill's
@@ -3733,10 +3741,9 @@ struct FleetView: View {
     ///   name so on the side not some header" (Gil, 2026-09-12). This is
     ///   what replaces the old stacked band-heading-over-group-heading pair;
     ///   `sectionBody` draws it in an `.overlay`, never alongside the plain
-    ///   text form. Reads " · PARKED" for a wholly-parked group — the one
-    ///   place that word still survives once the per-row pill is dropped
-    ///   (see `AccountRow.suppressParkedPill`) — and always " · N" for the
-    ///   row count.
+    ///   text form. Its words are ``FleetSection/legendText``. In a
+    ///   wholly parked group it is the one place PARKED is said, because the
+    ///   per-row pill is dropped there (`AccountRow.suppressParkedPill`).
     ///
     ///   A wholly-parked group's legend is a real `Button`, not decorative
     ///   text with a tap gesture bolted on — `docs/design/panel-tabs-

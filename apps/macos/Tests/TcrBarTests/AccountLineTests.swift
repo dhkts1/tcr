@@ -309,11 +309,13 @@ final class AccountLineTests: XCTestCase {
     /// whose box has no OUT OF TOKENS heading. Under that heading, outside a
     /// group, the line stays as it was.
     func testASpentLineWithNoCountdownSaysSoInAGroup() {
-        func signal(_ groups: [String]?) -> String? {
-            Fleet(accounts: [lineAccount("frank@example.com", quotaState: .spent, groups: groups)])
-                .sectionsInDisplayOrder().first?.rows.first?.waitingSignal(now: now)?.text
+        func signal(_ groups: [String]?, status: String = "active") -> String? {
+            Fleet(accounts: [
+                lineAccount("frank@example.com", status: status, quotaState: .spent, groups: groups)
+            ]).sectionsInDisplayOrder().first?.rows.first?.waitingSignal(now: now)?.text
         }
         XCTAssertEqual(signal(["dev"]), "out of tokens")
+        XCTAssertEqual(signal(["dev"], status: "error"), "re-login", "a dead login is not a wait")
         XCTAssertNil(signal(nil))
     }
 

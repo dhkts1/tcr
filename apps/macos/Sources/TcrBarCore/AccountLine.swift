@@ -319,13 +319,15 @@ extension Account {
 
 extension FleetSectionRow {
     /// The right of this row's waiting line: the account's own
-    /// (``Account/waitingLineSignal(in:now:)``), or `out of tokens` for a spent
-    /// account in a group with no countdown to show. Outside a group the band
-    /// heading over the line says so; a group's box has no such heading.
+    /// (``Account/waitingLineSignal(in:now:)``), or, for a spent account in a
+    /// group with no countdown to show, the word a live line would say:
+    /// `out of tokens`, or `re-login` for a dead login whose last reading was
+    /// spent. Outside a group the band heading over the line says it is out; a
+    /// group's box has no such heading.
     public func waitingSignal(now: Date) -> AccountLineText? {
         if let signal = account.waitingLineSignal(in: band, now: now) { return signal }
         guard band == .outOfTokens, group != .ungrouped else { return nil }
-        return AccountLineText("out of tokens", .bad)
+        return account.liveSignal(now: now)
     }
 }
 

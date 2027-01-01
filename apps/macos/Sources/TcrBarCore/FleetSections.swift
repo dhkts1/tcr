@@ -28,6 +28,8 @@
 /// `TcrBarCore` only, so a view-private helper is a helper nothing can test,
 /// and grouping/ordering is exactly the kind of rule that silently drifts.
 
+import Foundation
+
 /// What an account can do for you right now.
 ///
 /// Three bands, and the membership test is deliberately NOT
@@ -354,9 +356,9 @@ public struct FleetSection: Identifiable, Equatable, Sendable {
         }
     }
 
-    /// The tallies a closed group draws beside its summary line: ``breakdown``,
+    /// The tallies a closed group has to draw beside its summary line: ``breakdown``,
     /// less the `ok` count when the legend already counts the active accounts
-    /// (`3 OF 6 ACTIVE`). Drawn as well, it took the room the day's spend needs.
+    /// (`3 OF 6 ACTIVE`). ``closedLine(_:pillsAfter:)`` decides which of them fit.
     public var collapsedTallies: [FleetTally] {
         liveCount == rows.count ? breakdown : breakdown.filter { $0.kind != .ok }
     }
@@ -398,11 +400,46 @@ public struct FleetSection: Identifiable, Equatable, Sendable {
     /// place of its cards (`docs/design/panel-tabs-mockup.html`, the ORCHARD
     /// group). The spend clause is dropped entirely when ``todaySpend`` is
     /// `nil`; an unpriced group reads "6 accounts", never "$0.00 today".
+    ///
+    /// A mixed group with a spend reads "$8.42 today" alone: its legend and the
+    /// button under the line both give the count, and its pills need the room.
     public var collapsedSummaryLine: String {
         let noun = rows.count == 1 ? "account" : "accounts"
-        guard let spend = todaySpend else { return "\(rows.count) \(noun)" }
-        return "\(rows.count) \(noun) · \(QuotaFormat.usd(spend)) today"
+        guard let spendText else { return "\(rows.count) \(noun)" }
+        return liveCount == rows.count ? "\(rows.count) \(noun) · \(spendText)" : spendText
     }
+
+    /// `"$8.42 today"`, or `nil` when there is no spend to print.
+    private var spendText: String? {
+        todaySpend.map { "\(QuotaFormat.usd($0)) today" }
+    }
+
+    /// What a closed group's line draws in the width `m` gives it, so that its
+    /// text, and the money in it, is never cut. When the whole line does not fit,
+    /// the account count goes first, then the pills in ``foldOrder``, one at a
+    /// time. `pillsAfter` are the pills the view draws after the tallies
+    /// (`Control`), which always stay.
+    public func closedLine(_ m: ClosedGroupLine.Metrics, pillsAfter: [String] = [])
+        -> ClosedGroupLine
+    {
+        var line = ClosedGroupLine(text: collapsedSummaryLine, tallies: collapsedTallies)
+        func fits() -> Bool {
+            m.width(text: line.text, pills: line.tallies.map(tallyLabel) + pillsAfter) <= m.room
+        }
+        if !fits(), let spendText { line.text = spendText }
+        for kind in Self.foldOrder where !fits() {
+            line.tallies.removeAll { $0.kind == kind }
+        }
+        return line
+    }
+
+    /// The order a closed group's pills give way in. The active states go first:
+    /// the legend already counts those accounts. Of the rest, `parked` is the
+    /// operator's own doing and `spent` is not, so `spent` goes last. A state that
+    /// keeps the group open (``collapsesByDefault``) never reaches this line.
+    private static let foldOrder: [FleetTally.Kind] = [
+        .near, .unknown, .unmeasured, .ok, .disabled, .spent,
+    ]
 
     /// "$12.30 today · worst 5h 18% · 7d 62% · fable 40%" — the FIRST of a
     /// wholly-parked section's own two header lines
@@ -463,8 +500,8 @@ public struct FleetSection: Identifiable, Equatable, Sendable {
     ///
     /// **Running out of tokens or being parked does not open the group, and a
     /// dead credential does.** Every account counts toward the four whatever its
-    /// state, and a `near`, spent or parked one is named in ``collapsedTallies``
-    /// on the line itself, so an account changing between those states moves
+    /// state, and a `near`, spent or parked one is counted in the
+    /// legend or on the line itself, so an account changing between those states moves
     /// nothing else in the panel (Gil's rule). A rejected, unreachable or
     /// signed-out account needs its own line and menu, so one of those keeps the
     /// whole group open. Four is the mockup's own smallest collapsed group (six)
@@ -639,6 +676,57 @@ extension FleetSection {
         rows.sorted {
             ($0.band, $0.isControl ? 0 : 1, $0.account.name)
                 < ($1.band, $1.isControl ? 0 : 1, $1.account.name)
+        }
+    }
+}
+
+/// The line a closed group draws in place of its accounts: its text, and the
+/// tallies drawn as pills at the right.
+public struct ClosedGroupLine: Equatable, Sendable {
+    public fileprivate(set) var text: String
+    public fileprivate(set) var tallies: [FleetTally]
+
+    /// The sizes a panel draws the line at. Each panel passes its own tokens, so
+    /// what is measured is what is drawn.
+    public struct Metrics: Equatable, Sendable {
+        /// The width inside the group's box.
+        public let room: CGFloat
+        public let textSize: CGFloat
+        /// The least space between the text and the first pill.
+        public let pillsGap: CGFloat
+        /// The space between two pills.
+        public let pillGap: CGFloat
+        public let pillSize: CGFloat
+        public let pillTracking: CGFloat
+        public let pillPaddingH: CGFloat
+
+        public init(
+            room: CGFloat, textSize: CGFloat, pillsGap: CGFloat, pillGap: CGFloat,
+            pillSize: CGFloat, pillTracking: CGFloat, pillPaddingH: CGFloat
+        ) {
+            self.room = room
+            self.textSize = textSize
+            self.pillsGap = pillsGap
+            self.pillGap = pillGap
+            self.pillSize = pillSize
+            self.pillTracking = pillTracking
+            self.pillPaddingH = pillPaddingH
+        }
+
+        /// The width `text` and `pills`, uppercased as a pill draws them, take.
+        /// Each piece is rounded up, as layout may round it.
+        public func width(text: String, pills: [String]) -> CGFloat {
+            let words = AccountLineFit.textWidth(text, size: textSize, weight: .regular)
+                .rounded(.up)
+            guard !pills.isEmpty else { return words }
+            let boxes = pills.map { pill -> CGFloat in
+                let label = pill.uppercased()
+                let drawn =
+                    AccountLineFit.textWidth(label, size: pillSize, weight: .bold)
+                    + pillTracking * CGFloat(label.count)
+                return drawn.rounded(.up) + 2 * pillPaddingH
+            }
+            return words + pillsGap + boxes.reduce(0, +) + pillGap * CGFloat(pills.count - 1)
         }
     }
 }
