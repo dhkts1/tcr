@@ -43,7 +43,13 @@ struct AccountLineRow<MenuItems: View>: View {
     var labelWidth: CGFloat = AccountLineFit.labelColumn(V4.lineMetrics)
     /// The one bar width, measured with those same labels (``V4/lineBarWidth(labels:)``).
     var barWidth: CGFloat = V4.lineBarWidth
+    /// The re-login ``SignInAgainLink`` starts, on an account whose login ends soon.
+    var onSignIn: () -> Void = {}
     @ViewBuilder var menu: () -> MenuItems
+
+    /// Said where the 7-day meter and the signal are, whose room it takes while it is there, so
+    /// the line keeps its size and everything before it its place. The card still has both.
+    private var signInAgain: String? { account.signInAgainText() }
 
     var body: some View {
         Group {
@@ -69,6 +75,11 @@ struct AccountLineRow<MenuItems: View>: View {
         )
         .modifier(LineValue(value: CodexCardFacts.lineValue(account, now: now)))
         .accessibilityHint("Opens this account's actions.")
+        .overlay(alignment: .trailing) {
+            if let signInAgain {
+                SignInAgainLink(text: signInAgain, account: account.name, action: onSignIn)
+            }
+        }
     }
 
     private var content: some View {
@@ -105,6 +116,7 @@ struct AccountLineRow<MenuItems: View>: View {
                 let slots = account.lineSlotLabels
                 slot(0, slots[0], account.fiveHour, account.quotaBarTintSource(for: .fiveHour))
                 slot(1, slots[1], account.sevenDay, account.quotaBarTintSource(for: .sevenDay))
+                    .opacity(signInAgain == nil ? 1 : 0)
             }
             let signal = account.liveSignal(now: now)
             // The reset badge rides the signal (`ready · ↻3`): no button, which
@@ -120,6 +132,7 @@ struct AccountLineRow<MenuItems: View>: View {
                 // which ``AccountLineFit`` keeps at least as wide as the
                 // widest signal the panel draws.
                 .frame(maxWidth: .infinity, alignment: .trailing)
+                .opacity(signInAgain == nil ? 1 : 0)
         }
         .frame(minHeight: V4.lineRowHeight)
         .contentShape(Rectangle())
@@ -181,9 +194,13 @@ struct WaitingLineRow<MenuItems: View>: View {
     /// draws after it stops being live is the same size as the one before.
     /// `nil` in a box of waiting lines alone.
     var liveNameWidth: CGFloat? = nil
+    /// See ``AccountLineRow/onSignIn``.
+    var onSignIn: () -> Void = {}
     @ViewBuilder var menu: () -> MenuItems
 
     private var account: Account { row.account }
+    /// Said in place of the week used and the time it is back (``AccountLineRow/signInAgain``).
+    private var signInAgain: String? { account.signInAgainText() }
 
     var body: some View {
         Group {
@@ -209,6 +226,11 @@ struct WaitingLineRow<MenuItems: View>: View {
         )
         .modifier(LineValue(value: CodexCardFacts.lineValue(account, now: now)))
         .accessibilityHint("Opens this account's actions.")
+        .overlay(alignment: .trailing) {
+            if let signInAgain {
+                SignInAgainLink(text: signInAgain, account: account.name, action: onSignIn)
+            }
+        }
     }
 
     private var content: some View {
@@ -222,29 +244,62 @@ struct WaitingLineRow<MenuItems: View>: View {
                 // there: the end of a name is what tells two apart.
                 .truncationMode(.middle)
                 .frame(minWidth: liveNameWidth ?? V4.waitNameMinWidth, alignment: .leading)
-            if let middle = account.waitingLineText {
-                Text(middle)
-                    .font(V4.font(V4.muteSize))
-                    .foregroundStyle(Tok.mute)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 0)
-            if let signal = row.waitingSignal(now: now) {
-                (Text(signal.text).foregroundColor(LineColor.tone(signal.tone))
-                    + ResetBadge.text(account))
+            if let signInAgain {
+                // The room of the link drawn over this line, so a long name is cut before it.
+                Spacer(minLength: 0)
+                Text(signInAgain)
                     .font(V4.font(V4.lineSignalSize))
                     .lineLimit(1)
                     .fixedSize()
-            } else if let badge = ResetRowFacts.badge(account) {
-                Text(badge)
-                    .font(V4.font(V4.lineSignalSize))
-                    .foregroundStyle(ResetBadge.ink(account))
-                    .lineLimit(1)
-                    .fixedSize()
+                    .hidden()
+            } else {
+                if let middle = account.waitingLineText {
+                    Text(middle)
+                        .font(V4.font(V4.muteSize))
+                        .foregroundStyle(Tok.mute)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                if let signal = row.waitingSignal(now: now) {
+                    (Text(signal.text).foregroundColor(LineColor.tone(signal.tone))
+                        + ResetBadge.text(account))
+                        .font(V4.font(V4.lineSignalSize))
+                        .lineLimit(1)
+                        .fixedSize()
+                } else if let badge = ResetRowFacts.badge(account) {
+                    Text(badge)
+                        .font(V4.font(V4.lineSignalSize))
+                        .foregroundStyle(ResetBadge.ink(account))
+                        .lineLimit(1)
+                        .fixedSize()
+                }
             }
         }
         .frame(minHeight: liveNameWidth == nil ? V4.waitRowHeight : V4.lineRowHeight)
         .contentShape(Rectangle())
+    }
+}
+
+/// `sign in again by 31 Jan`, in the warning ink: an account whose login ends within a week
+/// says so, and a click starts the re-login the actions menu has. It is its own control, over
+/// the line's menu and not in it: a click inside a menu's label only opens the menu.
+struct SignInAgainLink: View {
+    let text: String
+    /// The account's name, spoken with the link: a list may hold several.
+    let account: String
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text(text)
+                .font(V4.font(V4.lineSignalSize))
+                .foregroundStyle(Tok.near)
+                .lineLimit(1)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("This login ends then. Signs \(account) in again, in your browser.")
+        .accessibilityLabel("\(account): \(text)")
     }
 }
 

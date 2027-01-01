@@ -2106,6 +2106,9 @@ public struct Account: Decodable, Equatable, Identifiable, Sendable {
     public let plan: String?
     /// The usage offer running on the plan; `nil` when none is, or from an older CLI.
     public let usagePromo: UsagePromo?
+    /// When this account's login ends for good, in its last week only. The CLI decides that
+    /// (`tcr_status_wire::sign_in_again_by`), and sends no key before the week or after the end.
+    public let signInAgainByMs: Int64?
 
     /// The three raw profile strings the label was derived FROM, kept for a
     /// reader that wants the provider's own vocabulary rather than English.
@@ -2282,7 +2285,8 @@ public struct Account: Decodable, Equatable, Identifiable, Sendable {
         tokenSyncPending: Bool = false,
         codexRoute: CodexRoute? = nil,
         codexTraffic: CodexTraffic? = nil,
-        usagePromo: UsagePromo? = nil
+        usagePromo: UsagePromo? = nil,
+        signInAgainByMs: Int64? = nil
     ) {
         self.name = name
         self.priority = priority
@@ -2343,6 +2347,7 @@ public struct Account: Decodable, Equatable, Identifiable, Sendable {
         self.codexRoute = codexRoute
         self.codexTraffic = codexTraffic
         self.usagePromo = usagePromo
+        self.signInAgainByMs = signInAgainByMs
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -2356,7 +2361,7 @@ public struct Account: Decodable, Equatable, Identifiable, Sendable {
         case provider, quotaWindows, fiveHourWindowMinutes, sevenDayWindowMinutes
         case limitReachedType, spendControlReached, credits, loginError, codexHome, tokenSyncPending
         case resetCredits, bankedResets, autoReset
-        case codexRoute, codexTraffic, usagePromo
+        case codexRoute, codexTraffic, usagePromo, signInAgainByMs
     }
 
     /// Hand-written, because three keys need what synthesis cannot express: a
@@ -2411,6 +2416,7 @@ public struct Account: Decodable, Equatable, Identifiable, Sendable {
         groupColors = try c.decodeIfPresent([String: String].self, forKey: .groupColors)
         plan = try c.decodeIfPresent(String.self, forKey: .plan)
         usagePromo = try c.decodeIfPresent(UsagePromo.self, forKey: .usagePromo)
+        signInAgainByMs = try c.decodeIfPresent(Int64.self, forKey: .signInAgainByMs)
         organizationType = try c.decodeIfPresent(String.self, forKey: .organizationType)
         rateLimitTier = try c.decodeIfPresent(String.self, forKey: .rateLimitTier)
         seatTier = try c.decodeIfPresent(String.self, forKey: .seatTier)
@@ -3094,6 +3100,7 @@ public struct Account: Decodable, Equatable, Identifiable, Sendable {
         if isControl { parts.append("control account") }
         if let word = rotation?.label { parts.append(word.lowercased()) }
         parts.append(FleetTally.Kind(account: self).phrase(for: provider))
+        if let signInAgain = signInAgainText() { parts.append(signInAgain) }
         var windows: [(label: String, value: Double?, state: QuotaState?, reset: Int64?)] = [
             (label: "5h", value: fiveHour, state: fiveHourState, reset: fiveHourResetAtMs),
             (label: "7d", value: sevenDay, state: sevenDayState, reset: sevenDayResetAtMs),

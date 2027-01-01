@@ -648,7 +648,8 @@ struct FleetView: View {
             AccountHoverCardContent(
                 row: row, now: Date(), snapshotMode: snapshotMode,
                 namesProvider: fleet.holdsCodex,
-                reset: cardReset(row.account, in: fleet)
+                reset: cardReset(row.account, in: fleet),
+                onSignIn: { reloginAccount(row.account) }
             ) {
                 v4AccountRow(row.account, in: fleet, actionsOnly: true)
             } menu: {
@@ -1101,6 +1102,7 @@ struct FleetView: View {
             // The card's Reset button opens the same alert the menu's "Redeem
             // reset" does, from the same row (``cardReset(_:in:)``).
             reset: { account in cardReset(account, in: fleet) },
+            onSignIn: { account in reloginAccount(account) },
             menu: { account in
                 // The row's own actions, from the ONE definition of them —
                 // `AccountRow`'s menu, rendered with no row around it. A second

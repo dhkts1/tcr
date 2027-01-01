@@ -1,0 +1,63 @@
+import XCTest
+
+@testable import TcrBarCore
+
+/// An account whose login ends within a week: what the wire carries, and what the panel says.
+final class SignInAgainTests: XCTestCase {
+    /// 2027-01-31 00:00 UTC.
+    private let end = #","signInAgainByMs":1801353600000"#
+
+    private func row(_ extra: String, status: String = "active") throws -> Account {
+        let json = """
+            {"name":"alice@example.com","priority":0,"status":"\(status)","disabled":false,
+             "quotaState":"ok","held":[],"probeStatus":"ok","source":"live","plan":"Max 5x"\(extra)}
+            """
+        return try JSONDecoder().decode(Account.self, from: Data(json.utf8))
+    }
+
+    func testTheEndIsSaidInTheReadersTimeZone() throws {
+        let account = try row(end)
+        XCTAssertEqual(account.signInAgainByMs, 1_801_353_600_000)
+        XCTAssertEqual(
+            account.signInAgainText(
+                timeZone: try XCTUnwrap(TimeZone(identifier: "Asia/Jerusalem"))),
+            "sign in again by 31 Jan")
+        XCTAssertEqual(
+            account.signInAgainText(
+                timeZone: try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))),
+            "sign in again by 30 Jan")
+        XCTAssertTrue(
+            account.cardSummaryLabel(now: Date()).contains(", sign in again by 3"),
+            account.cardSummaryLabel(now: Date()))
+    }
+
+    /// A row without the key, as every older CLI sends it, says nothing; and an account that needs
+    /// a re-login already says that and not both.
+    func testOnlyALoginThatEndsSoonSaysSo() throws {
+        XCTAssertNil(try row("").signInAgainText())
+        XCTAssertFalse(try row("").cardSummaryLabel(now: Date()).contains("sign in again"))
+        XCTAssertNil(try row(end, status: "error").signInAgainText())
+    }
+
+    /// The words take the room of the 7-day meter and the signal, which they are drawn over. On
+    /// the widest day they stay inside it at both densities, so they never cover the 5-hour meter.
+    func testTheWordsFitTheRoomTheyTakeOnALine() {
+        // `V4`'s tokens, as ``AccountLineFitTests`` has them.
+        let room = AccountLineFit.Room(looseWidth: 372 - 2 * 10 - 2 * 8, groupInset: 8)
+        for (name, label, percent) in [(13.0, 11.0, 12.0), (15.0, 12.0, 13.0)] {
+            let m = AccountLineFit.Metrics(
+                dot: 8, gap: 7, meterGap: 4, labelMinWidth: 14, percentMinWidth: 33,
+                signalWidth: 56, nameMinWidth: 54, barMaxWidth: 32, nameSize: name,
+                labelSize: label, percentSize: percent, signalSize: label + 0.5)
+            let free =
+                AccountLineFit.meterWidth(bar: AccountLineFit.barWidth(room, m), m) + m.gap
+                + AccountLineFit.signalColumn(m)
+            for month in ["Jan", "Mar", "May", "Nov"] {
+                XCTAssertLessThanOrEqual(
+                    NameRowFit.textWidth(
+                        "sign in again by 28 \(month)", size: m.signalSize, weight: .regular),
+                    free, month)
+            }
+        }
+    }
+}
