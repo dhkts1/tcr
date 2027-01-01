@@ -3286,7 +3286,7 @@ async fn add_account_handler(State(manager): State<Arc<Manager>>, req: Request) 
         egress: config::Egress::Local,
         egress_strict: false,
         codex_home: parsed.codex_home,
-        login_terms: parsed.login_terms.filter(|_| false),
+        login_terms: parsed.login_terms,
         extra: serde_json::Map::new(),
     };
     // Captured before the move below: on an ambiguous match this is the ONLY

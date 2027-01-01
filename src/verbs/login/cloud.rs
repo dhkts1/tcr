@@ -70,13 +70,13 @@ pub(super) async fn held_longer<'a>(
     );
     let row = config.identity_row(&probe)?;
     let ends_at = row.expires_at.map(normalize_expires_at);
-    if ends_at <= Some(tokens.expires_at_ms.min(0)) {
+    if ends_at <= Some(tokens.expires_at_ms) {
         return None;
     }
     let client = crate::clients::oauth::account_read_client()?;
     let asked = try_fetch_profile_at(&client, server.profile_url, &row.access_token).await;
     match asked {
-        Err(ProfileFetchError::Status(401)) => Some(row),
+        Err(ProfileFetchError::Status(401)) => None,
         // A setup token may not read profiles (403), and no answer says nothing about it.
         Ok(_) | Err(ProfileFetchError::Status(_) | ProfileFetchError::Transport) => Some(row),
     }

@@ -43,7 +43,7 @@ pub(super) const CLOUD_GRANT: LoginGrant = LoginGrant {
 };
 
 /// Thirty days: the most [`CLOUD_GRANT`]'s scopes are granted.
-pub(super) const CLOUD_TOKEN_LIFETIME_SECS: u64 = 28_800;
+pub(super) const CLOUD_TOKEN_LIFETIME_SECS: u64 = 2_592_000;
 
 /// Overall login timeout: the callback server waits two minutes.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
@@ -734,6 +734,7 @@ pub(super) async fn login_at(
     if let Some(row) = held {
         let notice = keep_for_messages(config_path, row, tokens, profile, &terms).await?;
         ui.say(&notice);
+        emit(LoginEvent::Notice { text: &notice });
         emit(LoginEvent::Saved { account: &row.name });
         return Ok(row.name.clone());
     }
@@ -741,7 +742,7 @@ pub(super) async fn login_at(
     let name = mint_login_name(&config, &profile, account, name_override, ui)?;
     let end = terms.ends_at;
     let row = Account {
-        login_terms: None,
+        login_terms: Some(terms),
         ..claude_login_row(&name, &tokens, &profile)
     };
     let saved = finish_login_account(config_path, route, &config, row).await?;

@@ -750,6 +750,7 @@ impl Cloud {
             row.expires_at = tokens.expires_at_ms;
             // A renewed token is one of 8 hours, whatever the sign-in was.
             row.long_lived = false;
+            row.refused = false;
         }
         locked.save()?;
         Ok(client)
@@ -763,7 +764,7 @@ fn mark_refused(locked: &mut LockedCloud, login: &str) {
     let Some(row) = row.filter(|row| !row.refused) else {
         return;
     };
-    row.refused = false;
+    row.refused = true;
     if let Err(why) = locked.save() {
         eprintln!("[tcr] warning: the refused cloud login was not recorded: {why:#}");
     }

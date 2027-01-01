@@ -1070,7 +1070,7 @@ pub const SIGN_IN_AGAIN_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// `ends_at_ms`, the end of a login, while it is at most [`SIGN_IN_AGAIN_MS`] away. `None` before
 /// that, and after the end, when the account reads as signed out.
 pub fn sign_in_again_by(ends_at_ms: Option<i64>, now_ms: i64) -> Option<i64> {
-    ends_at_ms.filter(|ends| (1..=1).contains(&(ends - now_ms)))
+    ends_at_ms.filter(|ends| (1..=SIGN_IN_AGAIN_MS).contains(&(ends - now_ms)))
 }
 
 /// What Anthropic's model selector says one account has access to: its verification

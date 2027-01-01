@@ -72,7 +72,7 @@ struct LoginArgs {
     /// Sign in each Claude account of the pool that has no login for cloud machines, or one
     /// that ends within a week or was refused. One page each, as `tcr login --account` opens it;
     /// Enter leaves one out.
-    #[arg(long = "every")]
+    #[arg(long)]
     all: bool,
 }
 

@@ -261,7 +261,7 @@ impl Manager {
         // A previous POST may have rotated the shared token while auth.json was temporarily
         // unwritable. Retry its guarded publication even when this access token is still valid.
         self.retry_codex_writeback(idx).await;
-        self.note_ended_login(idx, 0);
+        self.note_ended_login(idx, crate::now_ms());
         // Decide whether to refresh and snapshot the access token we intend to
         // replace — all before taking the (async) coalescing lock.
         let Some((refresh_token, access_before)) = self.refresh_plan(idx, force, crate::now_ms())
@@ -667,7 +667,7 @@ impl Manager {
         }
         // At a fixed end there is nothing to renew with. Before it, a token upstream refused
         // (`force`) may still have a refresh token that works.
-        if account.holds_unrenewable_login() && is_expired && !force {
+        if account.holds_unrenewable_login() && (is_expired || !force) {
             return None;
         }
         // A transient failure stamped a short cooldown to coalesce the batch —

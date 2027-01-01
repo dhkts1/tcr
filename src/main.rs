@@ -811,7 +811,7 @@ struct LoginArgs {
     non_interactive: bool,
     /// Sign in for messages alone, for a year. Without it the login serves cloud machines too
     /// (`tcr cloud`) and ends after 30 days, the most Anthropic gives a login that may start them.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["token", "from_claude_code", "from_codex", "codex"])]
     no_cloud: bool,
     /// Name this account explicitly, overriding the name login would mint for
     /// it. Refused if some other account already has that name — names are

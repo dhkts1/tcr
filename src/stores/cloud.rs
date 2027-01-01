@@ -93,7 +93,7 @@ impl CloudLogin {
 
     /// Whether the person has to sign in again for it to go on.
     pub fn needs_sign_in(&self, now_ms: i64) -> bool {
-        self.refused && self.ends_soon(now_ms).is_some()
+        self.refused || self.ends_soon(now_ms).is_some()
     }
 }
 
@@ -418,8 +418,7 @@ impl CloudStore {
     /// The file now, with the logins of the config beside it.
     pub fn read(&self) -> anyhow::Result<CloudFile> {
         let mut file = self.read_saved()?;
-        pool_logins(&self.config_path, &file.logins)?;
-        file.pool = Vec::new();
+        file.pool = pool_logins(&self.config_path, &file.logins)?;
         Ok(file)
     }
 
