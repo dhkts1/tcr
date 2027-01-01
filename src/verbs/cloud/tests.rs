@@ -63,6 +63,8 @@ struct World {
     too_fast: usize,
     /// Whether a stop is answered with a `control_response`.
     confirms_stops: bool,
+    /// Whether a new launcher is made in `env_1`, whatever was asked.
+    misplaces_launchers: bool,
     /// Whether clearing a launcher's connectors does nothing.
     keeps_connectors: bool,
     spent_refresh_tokens: HashSet<String>,
@@ -155,6 +157,10 @@ impl World {
                     environment("env_0", "Old", "archived"),
                 ];
                 environments.extend(self.environments.get(token).cloned().unwrap_or_default());
+                // What one sets is in the answer to its making, and never on the list.
+                for one in &mut environments {
+                    one["config"] = Value::Null;
+                }
                 (200, json!({ "environments": environments }))
             }
             ("POST", ["environment_providers", "cloud", "create"]) => {
@@ -264,6 +270,12 @@ impl World {
                 let mut launcher = body.clone();
                 launcher["id"] = json!(format!("trig_{whose}_{}", mine.len()));
                 launcher["mcp_connections"] = json!([{ "name": "mail" }, { "name": "chat" }]);
+                let environment = match self.misplaces_launchers {
+                    true => json!("env_1"),
+                    false => body["session_request"]["environment_id"].clone(),
+                };
+                launcher["job_config"] = json!({ "ccr": { "environment_id": environment } });
+                launcher["session_request"]["environment_id"] = environment;
                 mine.push(launcher.clone());
                 (200, json!({ "trigger": launcher }))
             }
@@ -499,6 +511,7 @@ impl Bench {
         let mut world = self.world();
         let started = machines.into_iter().map(|mut row| {
             row["trigger_id"] = launcher["id"].clone();
+            row["config"] = launcher["session_request"]["config"].clone();
             row
         });
         let started: Vec<Value> = started.collect();
@@ -546,7 +559,10 @@ const NIGHTLY: &str = "trig_nightly";
 
 /// An environment as the list gives it.
 fn environment(id: &str, name: &str, state: &str) -> Value {
-    json!({ "environment_id": id, "name": name, "kind": "anthropic_cloud", "state": state })
+    json!({
+        "environment_id": id, "name": name, "kind": "anthropic_cloud", "state": state,
+        "config": null,
+    })
 }
 
 /// A session as the list gives it. `worker` is its `worker_status`. A machine is one that a
@@ -555,6 +571,7 @@ fn session(id: &str, kind: &str, worker: &str, last: &str) -> Value {
     let mut row = json!({
         "id": id, "title": format!("task of {id}"), "status": "active", "worker_status": worker,
         "environment_kind": kind, "created_at": "2026-01-01T00:00:00Z", "last_event_at": last,
+        "config": { "sources": [] },
     });
     if kind == "anthropic_cloud" {
         row["trigger_id"] = json!(NIGHTLY);
@@ -1772,28 +1789,26 @@ async fn two_launchers() -> Bench {
 #[tokio::test]
 async fn machines_can_be_limited_to_a_launcher_and_to_a_repository() {
     let bench = two_launchers().await;
-    // The older form of a launcher.
-    let three = json!({
-        "id": "trig_three", "name": "three",
-        "job_config": { "ccr": { "session_context": { "sources": [
-            { "git_repository": { "url": "https://github.com/owner/three" } },
-        ]}}},
-    });
-    bench.launch("alice", three, vec![idle("cse_three001", "review_ready")]);
-    // Two from the website, where no launcher says what they have.
-    let web = |id: &str| {
+    // The launcher was edited after the first of these started. The second has no repository, and
+    // what the third has is not said.
+    let row = |id: &str, config: Value| {
         let mut row = idle(id, "review_ready");
-        row.as_object_mut().unwrap().remove("trigger_id");
+        row["trigger_id"] = json!("trig_two");
+        row["config"] = config;
         row
     };
-    let mut says = web("cse_web00001");
-    says["config"] = json!({ "sources": [
-        { "type": "git_repository", "url": "https://github.com/Owner/One.git" },
-    ]});
     {
         let mut world = bench.world();
         let sessions = world.sessions.get_mut("at-alice").unwrap();
-        sessions.extend([says, web("cse_mute0001")]);
+        let three = "https://github.com/Owner/Three.git";
+        sessions.extend([
+            row(
+                "cse_three001",
+                json!({ "sources": [{ "type": "git_repository", "url": three }] }),
+            ),
+            row("cse_none0001", json!({ "sources": [] })),
+            row("cse_mute0001", Value::Null),
+        ]);
     }
     let cloud = bench.cloud();
     let shown = async |only: Only| {
@@ -1813,10 +1828,12 @@ async fn machines_can_be_limited_to_a_launcher_and_to_a_repository() {
     assert_eq!(ids, "cse_one00001 cse_one00002");
     assert_eq!(notes, "");
     let (ids, notes) = shown(Only::Repo(repo("owner/ONE"))).await;
-    assert_eq!(ids, "cse_one00001 cse_one00002 cse_web00001");
+    assert_eq!(ids, "cse_one00001 cse_one00002");
     assert!(notes.contains("1 open machine "), "{notes}");
     let (ids, _) = shown(Only::Repo(repo("owner/three"))).await;
     assert_eq!(ids, "cse_three001");
+    let (ids, _) = shown(Only::Repo(repo("owner/two"))).await;
+    assert_eq!(ids, "cse_two00001");
     let (ids, _) = shown(Only::Repo(repo("owner/none"))).await;
     assert_eq!(ids, "");
 
@@ -1884,12 +1901,6 @@ async fn a_wait_for_a_launcher_is_for_its_machines_at_work() {
     let only = only_launcher("trig_one");
     let cloud = bench.cloud();
     let long = Duration::from_secs(20);
-    let err = cloud
-        .wait(&[], Some(&only), None, true, long, false)
-        .await
-        .unwrap_err();
-    assert_eq!(exit_code(&err), GONE, "{err}");
-
     let at_work = |worker: &str| {
         let mut world = bench.world();
         let rows = world.sessions.get_mut("at-alice").unwrap();
@@ -1905,6 +1916,45 @@ async fn a_wait_for_a_launcher_is_for_its_machines_at_work() {
         at_work("idle");
     });
     assert_eq!(waited.unwrap().out, "cse_busy0001 finished\ndone");
+}
+
+/// Exit 10 says that a machine is gone, and a script starts its task again on that.
+#[tokio::test]
+async fn a_wait_with_nothing_at_work_is_done_unless_a_machine_may_still_be() {
+    let bench = two_launchers().await;
+    let cloud = bench.cloud();
+    let long = Duration::from_secs(20);
+    let wait = async |only: Only, json: bool| {
+        let waited = cloud.wait(&[], Some(&only), None, true, long, json).await;
+        waited.unwrap()
+    };
+    let one = || Only::Repo(repo("owner/one"));
+    let done = wait(one(), false).await;
+    assert_eq!(done.out, "no machine of owner/one is at work");
+    assert_eq!((done.code, done.notes.len()), (0, 0));
+    assert_eq!(wait(one(), true).await.out, "[]");
+
+    let add = |id: &str, worker: &str, config: Value| {
+        let mut row = session(id, "anthropic_cloud", worker, LATE);
+        row["config"] = config;
+        let mut world = bench.world();
+        let rows = world.sessions.get_mut("at-alice").unwrap();
+        rows.retain(|row| !row["id"].as_str().unwrap().starts_with("cse_odd"));
+        rows.push(row);
+    };
+    let sources =
+        json!({ "sources": [{ "type": "git_repository", "url": "https://github.com/owner/one" }] });
+    for (id, worker, config, code) in [
+        ("cse_odd_asks", "requires_action", sources.clone(), 11),
+        ("cse_odd_dreams", "dreaming", sources, 1),
+        ("cse_odd_mute", "idle", Value::Null, 1),
+    ] {
+        add(id, worker, config);
+        let reply = wait(one(), false).await;
+        assert_eq!(reply.code, code, "{id}: {:?}", reply.notes);
+        assert_eq!(reply.notes.len(), 1, "{id}: {:?}", reply.notes);
+        assert!(reply.out.starts_with("no machine of"), "{}", reply.out);
+    }
 }
 
 /// A script starts the task of a machine that is gone again.
@@ -2718,7 +2768,7 @@ async fn an_environment_is_made_with_the_header_and_shows_it_nowhere() {
     assert!(used[0].starts_with("env_new_0"), "{}", table.out);
 
     let listed = cloud.environments(None, true).await.unwrap();
-    assert!(listed.out.contains("ANTHROPIC_CUSTOM_HEADERS"));
+    assert!(listed.out.contains("env_new_0"), "{}", listed.out);
     for shown in [&made.out, &table.out, &listed.out] {
         assert!(!shown.contains(RELAY_KEY), "{shown}");
     }
@@ -2812,6 +2862,114 @@ async fn a_start_uses_a_launcher_in_the_environment_chosen_for_the_account() {
         "{old}"
     );
     assert_eq!(start().await, run(0), "the choice stays");
+}
+
+/// Runs of launchers so far.
+fn runs(bench: &Bench) -> usize {
+    let world = bench.world();
+    let posts = world.posts();
+    posts.iter().filter(|call| call.ends_with("/run")).count()
+}
+
+/// A launcher that does not say where it runs could have the account pay.
+#[tokio::test]
+async fn a_launcher_that_does_not_name_the_chosen_environment_is_not_fired() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    let cloud = bench.cloud();
+    cloud.create_environment(relay("pool"), None).await.unwrap();
+    cloud
+        .start("x", &[], None, None, None, false)
+        .await
+        .unwrap();
+    {
+        let mut world = bench.world();
+        let launcher = &mut world.launchers.get_mut("at-alice").unwrap()[0];
+        launcher["job_config"] = Value::Null;
+        launcher["session_request"]["environment_id"] = Value::Null;
+    }
+    let started = cloud.start("x", &[], None, None, None, false).await;
+    let why = format!("{:#}", started.unwrap_err());
+    assert!(
+        why.contains("trig_at-alice_0") && why.contains("env_new_0"),
+        "{why}"
+    );
+    assert_eq!(runs(&bench), 1);
+    assert_eq!(bench.world().called("at-alice POST /v1/code/triggers"), 1);
+}
+
+#[tokio::test]
+async fn a_new_launcher_that_is_not_in_the_chosen_environment_is_not_fired() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    let cloud = bench.cloud();
+    cloud.create_environment(relay("pool"), None).await.unwrap();
+    bench.world().misplaces_launchers = true;
+    let started = cloud.start("x", &[], None, None, None, false).await;
+    let why = format!("{:#}", started.unwrap_err());
+    assert!(
+        why.contains("trig_at-alice_0") && why.contains("env_1"),
+        "{why}"
+    );
+    assert_eq!(runs(&bench), 0);
+}
+
+#[tokio::test]
+async fn a_kept_launcher_is_not_fired_when_its_environment_is_gone() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    let cloud = bench.cloud();
+    cloud.create_environment(relay("pool"), None).await.unwrap();
+    let start = async || cloud.start("x", &[], None, None, None, false).await;
+    start().await.unwrap();
+    bench.world().environments.get_mut("at-alice").unwrap()[0]["state"] = json!("archived");
+    let why = format!("{:#}", start().await.unwrap_err());
+    assert!(why.contains("not active any more"), "{why}");
+    assert_eq!(runs(&bench), 1);
+}
+
+/// Who pays follows from the environment.
+#[tokio::test]
+async fn a_start_says_which_environment_it_runs_in_and_that_it_may_wait() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    let cloud = bench.cloud();
+    let start = async |launcher: Option<&CloudId>| {
+        let started = cloud.start("x", &[], launcher, None, None, false).await;
+        started.unwrap().out
+    };
+    let out = start(None).await;
+    assert!(
+        out.contains("Environment: Default (none is chosen)"),
+        "{out}"
+    );
+    assert!(out.contains("waits for a place"), "{out}");
+    cloud.create_environment(relay("pool"), None).await.unwrap();
+    let out = start(None).await;
+    assert!(out.contains("Environment: pool (the chosen one)"), "{out}");
+    let old: CloudId = "trig_at-alice_0".parse().unwrap();
+    let out = start(Some(&old)).await;
+    assert!(
+        out.contains("Environment: Default (not the chosen one, pool)"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn a_launcher_as_json_hides_what_an_environment_or_a_setup_script_sets() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    let mut launcher = launcher_for("trig_one", "https://github.com/owner/one");
+    launcher["job_config"] = json!({ "ccr": {
+        "environment_id": "env_1",
+        "environment": { "RELAY": RELAY_KEY },
+        "init_script": format!("export RELAY={RELAY_KEY}"),
+    }});
+    bench.launch("alice", launcher, Vec::new());
+    let cloud = bench.cloud();
+    let id: CloudId = "trig_one".parse().unwrap();
+    for reply in [
+        cloud.launchers(None, true).await.unwrap(),
+        cloud.launcher(&id, None, true).await.unwrap(),
+    ] {
+        assert!(!reply.out.contains(RELAY_KEY), "{}", reply.out);
+        assert!(reply.out.contains("RELAY") && reply.out.contains("env_1"));
+    }
 }
 
 /// Else the account would pay for what was to be paid elsewhere.
