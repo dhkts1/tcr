@@ -17,8 +17,8 @@ use tokio::time::Instant;
 use super::log::not_run;
 use super::look::{AT_ONCE, GLANCE, Look, THOROUGH, Turn, next_page};
 use super::{
-    AT_LIMIT, BUSY, Cloud, GONE, LOGIN, Reply, about_machine, coded, exit_code, id_at, length,
-    list, one_line, row, shared_code, table, time_at,
+    AT_LIMIT, BUSY, Cloud, GONE, LOGIN, Reply, about_machine, blank_keys, coded, exit_code, id_at,
+    length, list, one_line, row, shared_code, table, time_at,
 };
 use crate::clients::cloud::{CloudClient, CloudError, CloudId};
 use crate::stores::cloud::{Action, CloudFile, Outcome, START_WINDOW_MS};
@@ -195,7 +195,7 @@ pub(super) struct Machine {
     is_cloud: bool,
     /// Whether this tcr started it.
     ours: bool,
-    task: String,
+    pub(super) task: String,
     /// Whether `task` is the task, and not the title, which a launcher's name can be.
     task_known: bool,
     created_ms: Option<i64>,
@@ -223,11 +223,12 @@ impl Machine {
             is_cloud: raw["environment_kind"] == CLOUD_KIND,
             ours: started.is_some(),
             task_known: task.is_some(),
-            task: task
-                .map(String::as_str)
-                .or_else(|| raw["title"].as_str())
-                .unwrap_or("-")
-                .to_string(),
+            // The title of a machine from the website is made of its task.
+            task: blank_keys(
+                task.map(String::as_str)
+                    .or_else(|| raw["title"].as_str())
+                    .unwrap_or("-"),
+            ),
             created_ms: time_at(raw, "created_at"),
             last_ms: time_at(raw, "last_event_at").or_else(|| time_at(raw, "created_at")),
             helpers: None,
@@ -546,11 +547,10 @@ impl Fleet {
 }
 
 impl Cloud {
-    /// The sessions of `logins`, fetched at the same time. Without `all`, the old ones that no
-    /// launcher started are left out.
-    pub(super) async fn fleet(&self, logins: Vec<String>, all: bool) -> anyhow::Result<Fleet> {
+    /// The sessions of `logins`, fetched at the same time, as far as `reach` says.
+    pub(super) async fn fleet(&self, logins: Vec<String>, reach: Reach) -> anyhow::Result<Fleet> {
         let file = self.store.read()?;
-        let answers = join_all(logins.iter().map(|login| self.sessions_of(login, all))).await;
+        let answers = join_all(logins.iter().map(|login| self.sessions_of(login, reach))).await;
         let mut fleet = Fleet::default();
         for (login, answer) in logins.into_iter().zip(answers) {
             match answer {
@@ -568,9 +568,8 @@ impl Cloud {
         Ok(fleet)
     }
 
-    async fn sessions_of(&self, login: &str, all: bool) -> anyhow::Result<Listing> {
+    async fn sessions_of(&self, login: &str, reach: Reach) -> anyhow::Result<Listing> {
         let client = self.client_for(login).await?;
-        let reach = if all { Reach::All } else { Reach::Recent };
         Ok(all_sessions(&client, reach).await?)
     }
 
@@ -653,7 +652,7 @@ impl Cloud {
             }
         }
         let mut fleet = if needs_lists {
-            self.fleet(logins, false).await?
+            self.fleet(logins, Reach::Sure).await?
         } else {
             Fleet::default()
         };
@@ -672,7 +671,8 @@ impl Cloud {
         all: bool,
         json: bool,
     ) -> anyhow::Result<Reply> {
-        let mut fleet = self.fleet(self.logins(account).await?, all).await?;
+        let reach = if all { Reach::All } else { Reach::Recent };
+        let mut fleet = self.fleet(self.logins(account).await?, reach).await?;
         let ids: Vec<String> = fleet
             .machines
             .iter()
@@ -683,10 +683,10 @@ impl Cloud {
             .retain(|m| m.is_cloud && (all || m.state != State::Closed));
         self.look_at(&mut fleet, GLANCE, |m| {
             matches!(m.state, State::Idle | State::HelpersRunning)
+                || (m.lacks_task() && m.state.is_at_work())
                 || (json && m.state != State::Closed)
         })
         .await;
-        self.learn_tasks(&mut fleet).await;
         fleet.machines.sort_by_key(|m| std::cmp::Reverse(m.last_ms));
         let out = if json {
             let rows: Vec<Value> = fleet.machines.iter().map(Machine::to_json).collect();
@@ -1055,7 +1055,7 @@ impl Cloud {
         account: Option<&str>,
         confirm: impl FnOnce(&str) -> anyhow::Result<bool>,
     ) -> anyhow::Result<Reply> {
-        let mut fleet = self.fleet(self.logins(account).await?, false).await?;
+        let mut fleet = self.fleet(self.logins(account).await?, Reach::Sure).await?;
         self.look_at(&mut fleet, THOROUGH, |m| {
             m.is_cloud && matches!(m.state, State::Idle | State::Finished)
         })
@@ -1199,13 +1199,17 @@ const fn started_by(machine: &Machine) -> &'static str {
     if machine.ours { "tcr" } else { "elsewhere" }
 }
 
-/// Which lists are read back to sessions quiet for [`QUIET_DAYS`], and no further.
+/// How much of the lists is read. Back to sessions quiet for [`QUIET_DAYS`] and no further are:
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reach {
     /// All of them.
     Brief,
     /// The plain one.
     Recent,
+    /// The plain one. The first page of a list with several is then read again: a session that
+    /// became active meanwhile moved there from a page not read yet. For what an id or a close
+    /// rests on.
+    Sure,
     /// None.
     All,
 }
@@ -1220,8 +1224,8 @@ pub(super) async fn all_sessions(
     let plain = (reach != Reach::All).then_some(quiet);
     let launched = (reach == Reach::Brief).then_some(quiet);
     let (mut listing, (plain, end)) = try_join(
-        launched_sessions(client, launched),
-        read_list(client, "", plain),
+        launched_sessions(client, launched, reach),
+        read_list(client, "", plain, reach),
     )
     .await?;
     listing.sessions.extend(plain);
@@ -1238,6 +1242,7 @@ pub(super) async fn all_sessions(
 async fn launched_sessions(
     client: &CloudClient,
     since_ms: Option<i64>,
+    reach: Reach,
 ) -> Result<Listing, CloudError> {
     let mut listing = Listing::default();
     let (launchers, whole) = launcher_ids(client).await?;
@@ -1254,7 +1259,7 @@ async fn launched_sessions(
         let lists = join_all(
             queries
                 .iter()
-                .map(|query| read_list(client, query, since_ms)),
+                .map(|query| read_list(client, query, since_ms, reach)),
         )
         .await;
         for (launcher, answer) in some.iter().zip(lists) {
@@ -1292,16 +1297,16 @@ enum End {
     Full,
 }
 
-/// One session list, newest activity first, with the first page read again after several: a session
-/// that became active meanwhile moved there from a page not read yet. `since_ms` and `query` are
-/// [`read_pages`]'.
+/// One session list, newest activity first, and its first page once more for [`Reach::Sure`].
+/// `since_ms` and `query` are [`read_pages`]'.
 async fn read_list(
     client: &CloudClient,
     query: &str,
     since_ms: Option<i64>,
+    reach: Reach,
 ) -> Result<(Vec<Value>, End), CloudError> {
     let (sessions, pages, end) = read_pages(client, query, since_ms).await?;
-    if pages == 1 {
+    if pages == 1 || reach != Reach::Sure {
         return Ok((sessions, end));
     }
     let body = client

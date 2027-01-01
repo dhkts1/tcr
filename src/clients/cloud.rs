@@ -77,13 +77,19 @@ pub enum CloudError {
 
 impl CloudError {
     /// Whether it says that the account has no GitHub connection. Anthropic answers 401 to that as
-    /// to a refused login, and only the words of the answer tell the two apart.
+    /// to a refused login. Only the words of the answer tell the two apart, and they or the status
+    /// can change.
     pub fn is_github_missing(&self) -> bool {
-        matches!(
-            self,
-            Self::Refused { status: 401, message, .. }
-                if message.to_lowercase().contains("connect your github")
-        )
+        let Self::Refused {
+            status: 400..500,
+            message,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let words = message.to_lowercase();
+        words.contains("github") && words.contains("connect")
     }
 
     fn is_login_refused(&self) -> bool {

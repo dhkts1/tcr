@@ -299,7 +299,7 @@ impl Cloud {
 
     /// Every login, its machines, its starts in the past hour, and its limit if it is at one.
     pub async fn accounts(&self) -> anyhow::Result<Reply> {
-        let fleet = self.fleet(self.logins(None).await?, false).await?;
+        let fleet = self.fleet(self.logins(None).await?, Reach::Recent).await?;
         let file = self.store.read()?;
         let now = crate::now_ms();
         let accounts = self.accounts_in(&file);
@@ -822,6 +822,46 @@ fn one_line(text: &str, max: usize) -> String {
     }
     let cut: String = line.chars().take(max.saturating_sub(1)).collect();
     format!("{cut}…")
+}
+
+/// The first words of a task, as they are kept and shown.
+fn task_words(text: &str) -> String {
+    // Before the cut, which could leave half a key that no longer looks like one.
+    one_line(&blank_keys(text), TASK_CHARS)
+}
+
+/// How the keys people paste into a task begin: those of Anthropic and `OpenAI`, GitHub, Slack and
+/// AWS.
+const KEY_STARTS: [&str; 6] = ["sk-", "ghp_", "gho_", "github_pat_", "xox", "AKIA"];
+
+/// `text` on one line, with `[key]` for each word that looks like a key, and for what follows
+/// `Bearer`.
+fn blank_keys(text: &str) -> String {
+    let mut after_bearer = false;
+    let words: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let blank = after_bearer || holds_key(word);
+            after_bearer = word
+                .trim_end_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+                .ends_with("bearer");
+            if blank { "[key]" } else { word }
+        })
+        .collect();
+    words.join(" ")
+}
+
+/// Whether a key begins in `word`: at its start, or after a sign such as `=` or a quote. The `sk-`
+/// of `task-list` is none.
+fn holds_key(word: &str) -> bool {
+    KEY_STARTS.iter().any(|start| {
+        word.match_indices(start).any(|(at, _)| {
+            let before = word[..at].chars().next_back();
+            before.is_none_or(|c| !c.is_alphanumeric())
+        })
+    })
 }
 
 /// `text` with its line breaks and no other control characters, for the same reason.

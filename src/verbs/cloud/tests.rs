@@ -49,7 +49,10 @@ struct World {
     /// Tokens whose starts answer 429 with this message.
     limited: HashMap<String, &'static str>,
     /// Tokens of accounts with no GitHub connection: no launcher with a repository is saved there.
-    no_github: HashSet<String>,
+    /// The answer to one is this status and message.
+    no_github: HashMap<String, (u16, &'static str)>,
+    /// How many of the next event reads answer 429.
+    too_fast: usize,
     /// Whether a stop is answered with a `control_response`.
     confirms_stops: bool,
     /// Whether clearing a launcher's connectors does nothing.
@@ -163,10 +166,24 @@ impl World {
             ("GET", ["code", "sessions", _, "events"]) if self.hides_events => {
                 (500, json!({ "error": { "message": "no events today" } }))
             }
+            ("GET", ["code", "sessions", _, "events"]) if self.too_fast > 0 => {
+                self.too_fast -= 1;
+                (429, json!({ "error": { "message": "slow down" } }))
+            }
             ("GET", ["code", "sessions", id, "events"]) => {
                 let events = self.events_of.get(*id).unwrap_or(&self.events);
-                let newest_first: Vec<&Value> = events.iter().rev().collect();
-                let next = self.endless.then_some("older");
+                let limit = form_urlencoded::parse(query.as_bytes())
+                    .find(|(key, _)| key == "limit")
+                    .map_or(100, |(_, limit)| limit.parse().unwrap());
+                // Two pages at the most: the newest, and all that is older.
+                let (skip, take) = if query.contains("cursor=") {
+                    (limit, usize::MAX)
+                } else {
+                    (0, limit)
+                };
+                let newest_first: Vec<&Value> = events.iter().rev().skip(skip).take(take).collect();
+                let more = take == limit && events.len() > limit;
+                let next = (self.endless || more).then_some("older");
                 (200, json!({ "data": newest_first, "next_cursor": next }))
             }
             ("POST", ["code", "sessions", _, "events"]) => {
@@ -199,12 +216,11 @@ impl World {
                 (200, json!({ "data": data, "has_more": false }))
             }
             ("POST", ["code", "triggers"])
-                if self.no_github.contains(token)
+                if self.no_github.contains_key(token)
                     && body["session_request"]["config"]["sources"] != json!([]) =>
             {
-                let message = "Connect your GitHub account before saving a scheduled task that \
-                     uses a GitHub repository.";
-                (401, json!({ "error": { "message": message } }))
+                let (status, message) = self.no_github[token];
+                (status, json!({ "error": { "message": message } }))
             }
             ("POST", ["code", "triggers"]) => {
                 let mine = self.launchers.entry(token.to_string()).or_default();
@@ -1012,11 +1028,7 @@ async fn a_plain_list_ends_at_old_sessions_says_so_and_hides_no_launchers_machin
     assert_eq!(lists(), 2, "one page of each list");
 
     cloud.machines(None, true, false).await.unwrap();
-    assert_eq!(
-        lists(),
-        22,
-        "twenty plain pages, the first again, and the launcher's"
-    );
+    assert_eq!(lists(), 21, "twenty plain pages and the launcher's");
 
     // `Machine` holds no `Debug`, so the one that must not be there is mapped away.
     let fleet = cloud.fleet_for(&[id("one")], None).await.unwrap();
@@ -1032,15 +1044,19 @@ async fn a_plain_list_ends_at_old_sessions_says_so_and_hides_no_launchers_machin
 }
 
 /// A machine started on the website has no launcher and is on the plain list; the others are only
-/// on their launcher's.
+/// on their launcher's. Time goes by requests, so their number is pinned.
 #[tokio::test]
-async fn an_account_with_nine_launchers_is_listed_whole_in_eleven_requests() {
+async fn nine_launchers_with_28_machines_at_work_cost_39_requests_and_then_19() {
     let bench = Bench::new(&[("alice", "a")]).await;
-    let mut sessions: Vec<Value> = (1..=9)
+    let mut sessions: Vec<Value> = (10..37)
         .map(|number| {
-            let name = format!("cse_by{number}00001");
-            let mut row = session(&name, "anthropic_cloud", "running", LATE);
-            row["trigger_id"] = json!(format!("trig_{number}"));
+            let name = format!("cse_by{number}0001");
+            let mut row = if number < 30 {
+                session(&name, "anthropic_cloud", "running", LATE)
+            } else {
+                idle(&name, "working")
+            };
+            row["trigger_id"] = json!(format!("trig_{}", number % 9));
             row
         })
         .collect();
@@ -1049,18 +1065,18 @@ async fn an_account_with_nine_launchers_is_listed_whole_in_eleven_requests() {
     sessions.push(web);
     {
         let mut world = bench.world();
-        let launchers = (1..=9).map(|number| json!({ "id": format!("trig_{number}") }));
+        let launchers = (0..9).map(|number| json!({ "id": format!("trig_{number}") }));
         world
             .launchers
             .insert("at-alice".to_string(), launchers.collect());
         world.sessions.insert("at-alice".to_string(), sessions);
+        world.events = vec![message("the task"), writing("so far")];
     }
-    bench.world().events = vec![message("the task"), writing("so far")];
     let requests = async || {
         bench.world().calls.clear();
         let reply = bench.cloud().machines(None, false, false).await.unwrap();
-        assert_eq!(reply.out.lines().count(), 11, "{}", reply.out);
-        assert!(reply.out.contains("helpers running"), "{}", reply.out);
+        assert_eq!(reply.out.lines().count(), 29, "{}", reply.out);
+        assert_eq!(reply.out.matches("the task").count(), 27, "{}", reply.out);
         assert_eq!(reply.notes, Vec::<String>::new());
         let world = bench.world();
         let logs = world
@@ -1069,21 +1085,113 @@ async fn an_account_with_nine_launchers_is_listed_whole_in_eleven_requests() {
             .filter(|(call, _)| call.ends_with("/events"));
         (world.calls.len() - logs.clone().count(), logs.count())
     };
-    // Each of the nine at work is read once for its task, and the helpers' machine every time.
-    assert_eq!(requests().await, (11, 10));
-    assert_eq!(requests().await, (11, 1));
+    // One for the launchers, one for each of them and one for the plain list. Then each machine at
+    // work once, and from the second time on only the eight whose helpers run.
+    assert_eq!(requests().await, (11, 28));
+    assert_eq!(requests().await, (11, 8));
 }
 
-/// A machine that wakes while a list is read moves from a page not read yet to one that was.
+/// One page of 1,000 events gives the task and the helpers both.
 #[tokio::test]
-async fn a_machine_that_moves_up_while_the_list_is_read_is_not_missed() {
+async fn the_task_and_the_helpers_of_a_machine_come_from_one_read() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.give("alice", vec![idle("cse_one00001", "working")]);
+    let mut events = vec![message("fix the flaky test"), writing("on it")];
+    events.extend((0..300).map(|number| helper("task_progress", &format!("t{number}"))));
+    bench.world().events = events;
+    let table = bench.cloud().machines(None, false, false).await.unwrap();
+    assert!(table.out.contains("fix the flaky test"), "{}", table.out);
+    let log = "at-alice GET /v1/code/sessions/cse_one00001/events";
+    assert_eq!(bench.world().called(log), 1);
+}
+
+/// A log too long for one page would be read again at every call for a task it does not give.
+#[tokio::test]
+async fn a_machine_with_a_long_log_keeps_its_title_and_is_read_for_its_task_once() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.give(
+        "alice",
+        vec![session("cse_one00001", "anthropic_cloud", "running", LATE)],
+    );
+    bench.world().events = vec![message("a later message"), writing("on it")];
+    bench.world().endless = true;
+    for _ in 0..2 {
+        let table = bench.cloud().machines(None, false, false).await.unwrap();
+        assert!(table.out.contains("task of cse_one00001"), "{}", table.out);
+    }
+    let log = "at-alice GET /v1/code/sessions/cse_one00001/events";
+    assert_eq!(bench.world().called(log), 1);
+}
+
+#[tokio::test]
+async fn reads_that_come_too_fast_are_made_again_more_slowly() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.give(
+        "alice",
+        vec![
+            session("cse_one00001", "anthropic_cloud", "running", LATE),
+            session("cse_two00001", "anthropic_cloud", "running", LATE),
+            idle("cse_help0001", "working"),
+        ],
+    );
+    bench.world().events = vec![message("the task"), writing("so far")];
+    bench.world().too_fast = 4;
+    let cloud = bench.cloud();
+    let table = cloud.machines(None, false, false).await.unwrap();
+    assert_eq!(table.out.matches("the task").count(), 3, "{}", table.out);
+    assert_eq!((table.notes.len(), table.code), (0, 0));
+
+    // It does not go on for ever.
+    bench.world().too_fast = usize::MAX;
+    let table = cloud.machines(None, false, false).await.unwrap();
+    assert!(table.out.contains("help0001"), "{}", table.out);
+    assert_eq!((table.notes.len(), table.code), (1, 1));
+}
+
+/// What a person pastes into a task can hold a key, and the task is kept in a file and shown.
+#[tokio::test]
+async fn words_that_look_like_keys_are_blanked_in_a_task() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    let task = "ask-me sk-madeup1 KEY=ghp_madeup2 'gho_madeup3' github_pat_madeup4 xoxb-madeup5 \
+                AKIAMADEUP6 Bearer madeup7 end";
+    let blanked = "ask-me [key] [key] [key] [key] [key] [key] Bearer [key] end";
+    let mut titled = idle("cse_web00001", "review_ready");
+    titled["title"] = json!(task);
+    titled.as_object_mut().unwrap().remove("trigger_id");
+    bench.give(
+        "alice",
+        vec![
+            session("cse_one00001", "anthropic_cloud", "running", LATE),
+            titled,
+        ],
+    );
+    bench.world().events = vec![message(task), writing("on it")];
+    let cloud = bench.cloud();
+    cloud
+        .start(task, &[], None, None, None, false)
+        .await
+        .unwrap();
+    let reply = cloud.machines(None, false, true).await.unwrap();
+    let rows: Value = serde_json::from_str(&reply.out).unwrap();
+    for row in rows.as_array().unwrap() {
+        assert_eq!(row["task"], blanked);
+    }
+    let file = std::fs::read_to_string(bench.dir.path().join("tcr-cloud.json")).unwrap();
+    assert_eq!(file.matches(blanked).count(), 2, "{file}");
+    assert!(!file.to_lowercase().contains("madeup"), "{file}");
+}
+
+/// A machine that wakes while a list is read moves from a page not read yet to one that was. The
+/// start of an id must not miss it: it could be the second match.
+#[tokio::test]
+async fn a_machine_that_moves_up_while_the_list_is_read_is_not_missed_by_an_id() {
     let bench = Bench::new(&[("alice", "a")]).await;
     bench.give("alice", vec![idle("cse_one00001", "review_ready")]);
     bench
         .world()
         .moves_up
         .insert("at-alice".to_string(), idle("cse_woke0001", "review_ready"));
-    let reply = bench.cloud().machines(None, false, false).await.unwrap();
+    let reply = bench.cloud().close(&[id("woke")], None).await.unwrap();
     assert!(reply.out.contains("woke0001"), "{}", reply.out);
 }
 
@@ -1697,21 +1805,33 @@ async fn a_start_every_account_refuses_names_each_and_counts_none() {
     assert_eq!(bench.cloud().store.read().unwrap().starts.len(), 0);
 }
 
-/// Anthropic says it with a 401, and the sign-in is fine.
+/// Anthropic says it with a 401, and the sign-in is fine. It may say it in other words one day.
 #[tokio::test]
 async fn an_account_without_github_is_told_apart_from_a_refused_login_and_passed_over() {
     let bench = Bench::new(&[("alice", "a"), ("bob", "b")]).await;
-    bench.world().no_github.insert("at-alice".to_string());
     let cloud = bench.cloud();
     let repos = [repo("owner/repo")];
-    let alone = cloud
-        .start("x", &repos, None, Some("alice"), None, false)
-        .await;
-    let err = alone.unwrap_err();
-    assert_eq!(exit_code(&err), 14, "{err:#}");
-    let why = format!("{err:#}");
-    assert!(why.contains("https://claude.ai/code"), "{why}");
-    assert!(!why.contains("tcr cloud login"), "{why}");
+    for answer in [
+        (403, "GitHub is not connected for this organization."),
+        (
+            401,
+            "Connect your GitHub account before saving a scheduled task that uses a GitHub \
+             repository.",
+        ),
+    ] {
+        bench
+            .world()
+            .no_github
+            .insert("at-alice".to_string(), answer);
+        let alone = cloud
+            .start("x", &repos, None, Some("alice"), None, false)
+            .await;
+        let err = alone.unwrap_err();
+        assert_eq!(exit_code(&err), 14, "{err:#}");
+        let why = format!("{err:#}");
+        assert!(why.contains("https://claude.ai/code"), "{why}");
+        assert!(!why.contains("tcr cloud login"), "{why}");
+    }
 
     let reply = cloud
         .start("x", &repos, None, None, None, false)

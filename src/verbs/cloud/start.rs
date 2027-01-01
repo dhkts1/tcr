@@ -13,10 +13,10 @@ use anyhow::anyhow;
 use serde_json::{Value, json};
 
 use super::launchers::{Repo, read_launcher};
-use super::machines::Fleet;
+use super::machines::{Fleet, Reach};
 use super::{
     Account, Cloud, Listed, Reply, START_TAKES_MS, about_launcher, clock, coded, exit_code, id_at,
-    leading_length, listed_starts, machines, one_line, shared_code, starts,
+    leading_length, listed_starts, machines, one_line, shared_code, starts, task_words,
 };
 use crate::clients::cloud::{CloudError, CloudId};
 use crate::stores::cloud::{Action, CloudFile, Outcome, Start, StartedMachine};
@@ -183,7 +183,7 @@ impl Cloud {
         let mut errors: Vec<(String, anyhow::Error)> = Vec::new();
         // With one login there is nothing to choose between.
         let room = if candidates.len() > 1 {
-            let mut fleet = self.fleet(candidates.clone(), false).await?;
+            let mut fleet = self.fleet(candidates.clone(), Reach::Recent).await?;
             // An account that does not answer has an unknown number of starts, not none.
             errors.append(&mut fleet.failures);
             candidates.retain(|login| !errors.iter().any(|(failed, _)| failed == login));
@@ -376,7 +376,7 @@ impl Cloud {
                 let machine = StartedMachine {
                     login: login.to_string(),
                     launcher: launcher.id.to_string(),
-                    task: one_line(task, 80),
+                    task: task_words(task),
                     at_ms: crate::now_ms(),
                     org_uuid,
                 };
