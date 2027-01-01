@@ -182,7 +182,8 @@ impl<'a> TaskSet<'a> {
             }
         }
         for (key, value) in payload.as_object()? {
-            if key == "tasks" {
+            // The messages a `system` event belongs to are ids too, and no helpers.
+            if matches!(key.as_str(), "tasks" | "user_message_uuids") {
                 continue;
             }
             match value {

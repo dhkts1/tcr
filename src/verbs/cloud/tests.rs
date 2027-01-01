@@ -665,6 +665,11 @@ async fn a_set_of_running_tasks_is_read_whole_or_says_nothing() {
             json!(1),
         ),
         (
+            json!({ "tasks": [], "user_message_uuids": ["11111111-1111-4111-8111-111111111111"] }),
+            "finished",
+            json!(0),
+        ),
+        (
             json!({ "tasks": [{ "name": "no id" }] }),
             "idle (helpers unknown)",
             Value::Null,
@@ -994,6 +999,24 @@ async fn following_ends_when_the_machine_is_closed() {
     assert_eq!(out.matches("connect GitHub").count(), 1, "{out}");
 }
 
+/// Once is not enough: right after a message the list can still show the failure before it.
+#[tokio::test]
+async fn following_ends_when_the_list_says_failed_twice() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    let mut failed = session("cse_one00001", "anthropic_cloud", "idle", LATE);
+    failed["status_bucket"] = json!("failed");
+    bench.give("alice", vec![failed]);
+    let err = bench
+        .cloud()
+        .log(&id("one"), None, None, true, false, |_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(exit_code(&err), 1);
+    assert_eq!(err.to_string(), "cse_one00001 failed");
+    // One list finds the machine, and two say that it failed.
+    assert_eq!(bench.world().called("at-alice GET /v1/code/sessions"), 3);
+}
+
 // --- start -------------------------------------------------------------------------------
 
 #[tokio::test]
@@ -1066,6 +1089,25 @@ async fn a_start_that_answers_504_may_have_started_and_is_not_tried_elsewhere() 
             .iter()
             .any(|call| call.starts_with("at-bob"))
     );
+}
+
+/// A refusal starts nothing, so the next account is asked, and none of it is counted.
+#[tokio::test]
+async fn a_start_every_account_refuses_names_each_and_counts_none() {
+    let bench = Bench::new(&[("alice", "a"), ("bob", "b")]).await;
+    bench.world().breaks_starts = Some(403);
+    let err = bench
+        .cloud()
+        .start("x", &[], None, None, None, false)
+        .await
+        .unwrap_err()
+        .to_string();
+    for login in ["alice", "bob"] {
+        assert!(err.contains(&format!("{login} was passed over")), "{err}");
+        let run = format!("at-{login} POST /v1/code/triggers/trig_at-{login}_0/run");
+        assert_eq!(bench.world().called(&run), 1, "{login}");
+    }
+    assert_eq!(bench.cloud().store.read().unwrap().starts.len(), 0);
 }
 
 /// An unknown number of starts is not zero starts.
