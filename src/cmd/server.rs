@@ -105,7 +105,7 @@ const fn stand_down_exit_code(
 pub(crate) async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
     let config_path = args.config.path();
     let (config, persist_path) = load_config(&config_path)?;
-    let restart_endpoint = match tcr::stores::restart::Endpoint::bind() {
+    let mut restart_endpoint = match tcr::stores::restart::Endpoint::bind() {
         Ok(endpoint) => Some(endpoint),
         Err(error) => {
             eprintln!("[tcr] warning: listener handoff disabled: {error}");
@@ -310,7 +310,7 @@ pub(crate) async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
                     }
                 } => ShutdownTrigger::Sigterm,
                 () = handle.serving_stopped() => ShutdownTrigger::ServingStopped,
-                peer = tcr::stores::restart::accept(restart_endpoint.as_ref()) => {
+                peer = tcr::stores::restart::accept(restart_endpoint.as_mut()) => {
                     successor = Some(peer);
                     ShutdownTrigger::Replaced
                 },
@@ -328,7 +328,7 @@ pub(crate) async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
             let tui_fut = tui::run(Arc::clone(handle.manager()));
             tokio::pin!(tui_fut);
             tokio::select! {
-                peer = tcr::stores::restart::accept(restart_endpoint.as_ref()) => {
+                peer = tcr::stores::restart::accept(restart_endpoint.as_mut()) => {
                     successor = Some(peer);
                 }
 

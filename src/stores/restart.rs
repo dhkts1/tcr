@@ -3,7 +3,7 @@
 //! The signed-app handoff policy in `handoff` remains separate.
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -26,19 +26,38 @@ pub const DRAIN_CEILING: Duration = Duration::from_secs(300);
 /// full ceiling.
 pub const DRAIN_CEILING_TEST_ENV: &str = "TCR_TEST_DRAIN_CEILING_MS";
 
+/// A directory that replaces the per-user one the handoff sockets live in. For
+/// tests only, so a test proxy never touches the directory the real ones use.
+/// Both ends of a handoff need the same value.
+pub const DIR_TEST_ENV: &str = "TCR_TEST_RESTART_DIR";
+
+/// How often a serving proxy checks that its socket file is still there. One
+/// `lstat` each time. An idle proxy wakes for it, so it is a minute and not
+/// seconds. A handoff refused in the minute after a cleaner came by works when it
+/// is tried again.
+const CHECK_EVERY: Duration = Duration::from_secs(60);
+
+/// Milliseconds that replace [`CHECK_EVERY`] for one process. For tests only.
+pub const CHECK_EVERY_TEST_ENV: &str = "TCR_TEST_RESTART_CHECK_MS";
+
 /// The drain ceiling this process uses: [`DRAIN_CEILING`], unless
-/// [`DRAIN_CEILING_TEST_ENV`] holds a whole number of milliseconds. A value that
-/// does not parse is reported and ignored.
+/// [`DRAIN_CEILING_TEST_ENV`] holds a whole number of milliseconds.
 pub fn drain_ceiling() -> Duration {
-    let Some(value) = std::env::var_os(DRAIN_CEILING_TEST_ENV) else {
-        return DRAIN_CEILING;
+    test_duration(DRAIN_CEILING_TEST_ENV, DRAIN_CEILING)
+}
+
+/// The whole number of milliseconds in the test variable `name`, or `default`
+/// when it is unset. A value that does not parse is reported and ignored.
+fn test_duration(name: &str, default: Duration) -> Duration {
+    let Some(value) = std::env::var_os(name) else {
+        return default;
     };
     let Some(Ok(ms)) = value.to_str().map(str::parse::<u64>) else {
         tracing::warn!(
             value = %value.to_string_lossy(),
-            "{DRAIN_CEILING_TEST_ENV} is not a whole number of milliseconds; using the default drain ceiling"
+            "{name} is not a whole number of milliseconds; using the default"
         );
-        return DRAIN_CEILING;
+        return default;
     };
     Duration::from_millis(ms)
 }
@@ -50,7 +69,22 @@ fn current_uid() -> u32 {
 pub fn socket_path(pid: u32) -> PathBuf {
     // A short, per-uid path independent of HOME/XDG_CACHE_HOME also works when
     // launchd and a terminal disagree about their cache directories.
-    PathBuf::from(format!("/tmp/tcr-restart-{}", current_uid())).join(format!("restart-{pid}.sock"))
+    let dir = std::env::var_os(DIR_TEST_ENV).map_or_else(
+        || PathBuf::from(format!("/tmp/tcr-restart-{}", current_uid())),
+        PathBuf::from,
+    );
+    socket_path_in(&dir, pid)
+}
+
+/// The handoff socket of the proxy with this pid, in `dir`.
+pub fn socket_path_in(dir: &Path, pid: u32) -> PathBuf {
+    dir.join(format!("restart-{pid}.sock"))
+}
+
+/// The device and inode of the file at `path`.
+fn file_id(path: &Path) -> io::Result<(u64, u64)> {
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
 }
 
 /// A socketpair reports this process's effective credentials through the same
@@ -66,9 +100,19 @@ fn verify_same_user(peer: &UnixStream) -> io::Result<()> {
     Ok(())
 }
 
+/// The proxy's end of the handoff. While it is being accepted on, its socket is
+/// reachable at its path: a listener outlives its file, and `/tmp` is swept by
+/// cleaners that do not know the file is in use, so [`Endpoint::accept`] checks
+/// for the file and binds it again when it is gone.
 pub struct Endpoint {
     listener: UnixListener,
     path: PathBuf,
+    /// The file `listener` was bound to ([`file_id`]). Anything else at `path`
+    /// belongs to someone else.
+    file: (u64, u64),
+    check_every: Duration,
+    /// The last repair failed and was logged; do not log the next failure.
+    repair_failing: bool,
 }
 
 impl Endpoint {
@@ -106,14 +150,66 @@ impl Endpoint {
             }
             Err(error) => return Err(error),
         };
-        let endpoint = Self { listener, path };
+        let endpoint = Self {
+            listener,
+            file: file_id(&path)?,
+            path,
+            check_every: test_duration(CHECK_EVERY_TEST_ENV, CHECK_EVERY),
+            repair_failing: false,
+        };
         std::fs::set_permissions(&endpoint.path, std::fs::Permissions::from_mode(0o600))?;
         Ok(endpoint)
     }
 
-    pub async fn accept(&self) -> std::os::unix::net::UnixStream {
+    /// Whether the file at our path is the one our listener is bound to.
+    fn owns_path(&self) -> bool {
+        file_id(&self.path).is_ok_and(|file| file == self.file)
+    }
+
+    /// Bind the socket again if its file is missing or is no longer ours, under
+    /// the same rules as the first bind: a live endpoint at the path stays.
+    /// Only the handoff listener is replaced, so no served connection notices.
+    fn repair(&mut self) {
+        if self.owns_path() {
+            self.repair_failing = false;
+            return;
+        }
+        match Self::bind_at(self.path.clone()) {
+            Ok(mut fresh) => {
+                fresh.check_every = self.check_every;
+                // Dropping the old endpoint leaves the new file: it is not its own.
+                *self = fresh;
+                tracing::warn!(
+                    path = %self.path.display(),
+                    "the listener handoff socket was missing or replaced; bound it again"
+                );
+            }
+            Err(error) if !self.repair_failing => {
+                self.repair_failing = true;
+                tracing::warn!(
+                    path = %self.path.display(),
+                    %error,
+                    "the listener handoff socket is missing or replaced and cannot be bound again; still trying"
+                );
+            }
+            Err(_) => {} // Already logged when this run of failures began.
+        }
+    }
+
+    pub async fn accept(&mut self) -> std::os::unix::net::UnixStream {
         loop {
-            let (mut peer, _) = match self.listener.accept().await {
+            let accepted = tokio::select! {
+                // A request already queued on the old listener goes first: a
+                // repair would drop it.
+                biased;
+                accepted = self.listener.accept() => Some(accepted),
+                () = tokio::time::sleep(self.check_every) => None,
+            };
+            let Some(accepted) = accepted else {
+                self.repair();
+                continue;
+            };
+            let (mut peer, _) = match accepted {
                 Ok(pair) => pair,
                 Err(error) => {
                     tracing::warn!(%error, "restart accept failed; retrying");
@@ -146,6 +242,9 @@ impl Endpoint {
 
 impl Drop for Endpoint {
     fn drop(&mut self) {
+        if !self.owns_path() {
+            return; // Gone already, or another endpoint's file.
+        }
         crate::base::log_err::LogErr::log_debug(
             std::fs::remove_file(&self.path),
             "removing restart endpoint",
@@ -258,7 +357,7 @@ pub async fn request_listener(port: u16) -> anyhow::Result<Option<Handover>> {
 }
 
 /// Disabled handoff must leave the ordinary server and its signal paths usable.
-pub async fn accept(endpoint: Option<&Endpoint>) -> std::os::unix::net::UnixStream {
+pub async fn accept(endpoint: Option<&mut Endpoint>) -> std::os::unix::net::UnixStream {
     match endpoint {
         Some(endpoint) => endpoint.accept().await,
         None => std::future::pending().await,
@@ -322,7 +421,7 @@ mod tests {
                 std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))
                     .unwrap();
                 let path = root.path().join("restart.sock");
-                let endpoint = Endpoint::bind_at(path.clone()).unwrap();
+                let mut endpoint = Endpoint::bind_at(path.clone()).unwrap();
                 let mut peer = std::os::unix::net::UnixStream::connect(&path).unwrap();
                 peer.write_all(REQUEST).unwrap();
                 let mut files = Vec::new();
@@ -390,5 +489,83 @@ mod tests {
             "must not steal a live endpoint"
         );
         drop(endpoint);
+    }
+
+    /// A scratch directory holding a `0700` handoff directory, and an endpoint in
+    /// it that checks its file every few milliseconds.
+    fn scratch_endpoint() -> (tempfile::TempDir, Endpoint) {
+        let root = tempfile::tempdir().unwrap();
+        let path = socket_path_in(&root.path().join("restart"), 42);
+        let mut endpoint = Endpoint::bind_at(path).unwrap();
+        endpoint.check_every = Duration::from_millis(10);
+        (root, endpoint)
+    }
+
+    /// Send a handoff request to `path` as soon as something listens there, and
+    /// require `endpoint` to be what accepts it.
+    async fn hands_over(endpoint: &mut Endpoint, path: &Path) {
+        let request = async {
+            loop {
+                match UnixStream::connect(path).await {
+                    Ok(mut peer) => {
+                        peer.write_all(REQUEST).await.unwrap();
+                        return peer;
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+        };
+        let both = async { tokio::join!(endpoint.accept(), request) };
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), both)
+                .await
+                .is_ok(),
+            "the endpoint must answer at its path again"
+        );
+    }
+
+    /// What a `/tmp` cleaner does: the file and its directory go, the listener
+    /// stays, and every later connect gets ENOENT.
+    #[tokio::test]
+    async fn a_deleted_socket_is_bound_again_with_its_modes() {
+        let (_root, mut endpoint) = scratch_endpoint();
+        let path = endpoint.path.clone();
+        let dir = path.parent().unwrap().to_path_buf();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(UnixStream::connect(&path).await.is_err(), "the fault");
+        hands_over(&mut endpoint, &path).await;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().mode() & 0o777;
+        assert_eq!((mode(&dir), mode(&path)), (0o700, 0o600));
+        drop(endpoint);
+        assert!(!path.exists(), "a repaired endpoint removes its own file");
+    }
+
+    #[tokio::test]
+    async fn another_live_endpoint_at_the_path_is_left_alone_until_it_dies() {
+        let (_root, mut endpoint) = scratch_endpoint();
+        let path = endpoint.path.clone();
+        std::fs::remove_file(&path).unwrap();
+        let other = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let others_file = file_id(&path).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), endpoint.accept())
+                .await
+                .is_err(),
+            "nothing asked this endpoint for a handoff"
+        );
+        assert!(endpoint.repair_failing, "the checks must have run");
+        assert_eq!(file_id(&path).unwrap(), others_file);
+        drop(other);
+        hands_over(&mut endpoint, &path).await;
+    }
+
+    #[tokio::test]
+    async fn dropping_an_endpoint_leaves_a_file_that_is_not_its_own() {
+        let (_root, endpoint) = scratch_endpoint();
+        let path = endpoint.path.clone();
+        std::fs::remove_file(&path).unwrap();
+        let _other = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        drop(endpoint);
+        assert!(path.exists(), "another endpoint's file was removed");
     }
 }

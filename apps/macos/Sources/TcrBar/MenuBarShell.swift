@@ -322,6 +322,13 @@ final class MenuBarShell {
             }
             .store(in: &marks)
 
+        // A server this app just started has started once it answers.
+        self.poller.$state
+            .sink { [weak self] state in
+                if state.loadedFleet != nil { self?.server.pollAnswered() }
+            }
+            .store(in: &marks)
+
         // The Codex line's quiet clock, off every poll, the panel open or not: a
         // clock the panel's view advanced stood still while the panel was shut,
         // so the line said nothing for the five minutes after each opening.
@@ -373,6 +380,7 @@ final class MenuBarShell {
     private func panelIsShown(_ shown: Bool) {
         poller.setViewer(.panel, isLooking: shown)
         knocks.setPanelOpen(shown)
+        server.setPanelOpen(shown)
         NotificationCenter.default.post(name: .tcrPanelShown, object: shown)
     }
 
