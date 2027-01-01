@@ -7883,6 +7883,63 @@ fn response_bound_tokens_from_value(value: &Value) -> Vec<MintedToken> {
     tokens
 }
 
+/// The UTF-8 byte order mark, which an event stream may open with.
+static BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+
+/// One piece of an event stream with its leading byte order mark taken off.
+enum SseChunk<B> {
+    /// Bytes held back because they could have begun a mark, and did not.
+    Held(&'static [u8]),
+    /// The upstream chunk from this offset on.
+    From(B, usize),
+}
+
+impl<B: AsRef<[u8]>> AsRef<[u8]> for SseChunk<B> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Held(bytes) => bytes,
+            Self::From(chunk, at) => &chunk.as_ref()[*at..],
+        }
+    }
+}
+
+/// Take every leading byte order mark off an event stream, one split across chunks included.
+///
+/// `eventsource-stream` 0.2.3 panics on a stream that opens with one (RUSTSEC-2026-0733, no
+/// fixed release): it slices the mark off at byte 1 of its 3. Two marks in a row are both taken,
+/// because the second would otherwise reach the parser as the first character.
+fn without_leading_bom<S, B, E>(stream: S) -> impl futures::Stream<Item = Result<SseChunk<B>, E>>
+where
+    S: futures::Stream<Item = Result<B, E>>,
+    B: AsRef<[u8]>,
+{
+    // How many bytes of a mark have matched so far; `None` once the stream's own text began.
+    let mut matched = Some(0_usize);
+    stream.flat_map(move |item| {
+        let pieces = match (item, matched) {
+            (Err(error), _) => [None, Some(Err(error))],
+            (Ok(chunk), None) => [None, Some(Ok(SseChunk::From(chunk, 0)))],
+            (Ok(chunk), Some(mut done)) => {
+                let bytes = chunk.as_ref();
+                let mut at = 0;
+                while at < bytes.len() && bytes[at] == BOM[done] {
+                    at += 1;
+                    done = (done + 1) % BOM.len();
+                }
+                if at == bytes.len() {
+                    matched = Some(done);
+                    [None, None]
+                } else {
+                    matched = None;
+                    let held = (done > 0).then(|| Ok(SseChunk::Held(&BOM[..done])));
+                    [held, Some(Ok(SseChunk::From(chunk, at)))]
+                }
+            }
+        };
+        futures::stream::iter(pieces.into_iter().flatten())
+    })
+}
+
 /// Parse the total usage breakdown from an SSE messages stream, plus — out of
 /// band, so [`ParsedUsage`] can stay `Copy` — the FIRST in-band `error` event's
 /// `error.type`, if any arrived, every COMPLETED `tool_use` block the turn
@@ -7973,7 +8030,7 @@ where
     S: futures::Stream<Item = Result<B, E>>,
     B: AsRef<[u8]>,
 {
-    let events = stream.eventsource();
+    let events = without_leading_bom(stream).eventsource();
     futures::pin_mut!(events);
 
     let mut parsed = ParsedUsage::default();
