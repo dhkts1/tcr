@@ -18,6 +18,9 @@ use crate::clients::cloud::{CloudClient, CloudError, CloudId};
 
 const DEFAULT_MODEL: &str = "claude-opus-5-6";
 
+/// How [`PROMPT`] begins. An older tcr kept it for the task of a machine.
+pub(super) const PROMPT_START: &str = "Your task is the text that came with this run";
+
 const PROMPT: &str = "Your task is the text that came with this run: carry it out. If no text came \
     with it, reply exactly NO-TASK. Send no notification and post nothing anywhere.";
 

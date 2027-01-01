@@ -403,7 +403,12 @@ impl Cloud {
             .store
             .update(|file| {
                 for (id, task) in tasks {
-                    file.tasks.insert(id, SeenTask { task, at_ms: now });
+                    let seen = SeenTask {
+                        task,
+                        at_ms: now,
+                        without_prompt: true,
+                    };
+                    file.tasks.insert(id, seen);
                 }
                 for (login, until) in full {
                     let Ok(key) = self.account_in(file, &login).map(|one| one.places_key) else {

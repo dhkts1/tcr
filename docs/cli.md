@@ -1558,7 +1558,8 @@ A machine whose list entry does not say is left out, and a line under the output
 
 TASK is the first words of the task. The list has only the launcher's name, so tcr reads the last
 1,000 events of a machine at work once for it and remembers it. A machine with a longer log, or one
-that finished before tcr saw it, keeps the launcher's name. A word that looks like a key is shown and
+that finished before tcr saw it, keeps the launcher's name. When the launcher has a prompt of its own,
+TASK is the text that came with the run. A word that looks like a key is shown and
 kept as `[key]`. LAST ACTIVITY counts the helpers' too.
 
 An account with 9 launchers and 28 machines at work, 8 of them with helpers running, costs 39 requests

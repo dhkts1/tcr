@@ -20,8 +20,9 @@ use std::time::Duration;
 use futures::future::join_all;
 use serde_json::Value;
 
+use super::launchers::PROMPT_START;
 use super::log::{NoPlace, not_run, turn_end};
-use super::machines::{Fleet, Machine};
+use super::machines::{Fleet, Machine, State};
 use super::{Cloud, list, task_words};
 use crate::clients::cloud::{CloudClient, CloudError, CloudId};
 
@@ -150,9 +151,11 @@ impl Cloud {
     }
 }
 
-/// Whether a glance at `machine` is to find its task.
-const fn wants_task(machine: &Machine) -> bool {
-    machine.lacks_task() && machine.state.is_at_work()
+/// Whether a glance at `machine` is to find its task. Of those at rest only one whose task an older
+/// tcr remembered as the prompt of its launcher.
+pub(super) fn wants_task(machine: &Machine) -> bool {
+    let holds_prompt = || machine.state != State::Closed && machine.task.starts_with(PROMPT_START);
+    machine.lacks_task() && (machine.state.is_at_work() || holds_prompt())
 }
 
 /// Whether `why` is a 429, and the wait it asks for if it names one.
@@ -301,8 +304,8 @@ impl<'a> TaskSet<'a> {
     }
 }
 
-/// The first words of the task, from a whole log. A launcher sends its standing prompt and then the
-/// text of the run, so the task is the last message before the model wrote anything.
+/// The first words of the task, from a whole log. A launcher sends its standing prompt and the text
+/// of the run, in one message ([`text_of_run`]) or one after the other, so the task is the last message before the model wrote anything.
 fn task_of(newest_first: &[Value]) -> Option<String> {
     newest_first
         .iter()
@@ -319,10 +322,25 @@ fn task_of(newest_first: &[Value]) -> Option<String> {
                 },
                 str::to_string,
             );
-            let text = task_words(&text);
+            let text = task_words(text_of_run(&text));
             (!text.is_empty()).then_some(text)
         })
         .last()
+}
+
+/// What came with a run, out of a message that begins with the launcher's own prompt. Anthropic
+/// puts it in a block of its own, after a few words on who supplied it. Another message is all text.
+fn text_of_run(message: &str) -> &str {
+    let Some((_, block)) = message.split_once("<routine-fire-payload>") else {
+        return message;
+    };
+    // The text may hold the closing mark too.
+    let block = block
+        .rsplit_once("</routine-fire-payload>")
+        .map_or(block, |(text, _)| text);
+    block
+        .split_once("own prompt says to.")
+        .map_or(block, |(_, text)| text)
 }
 
 /// The newest text in a result or an assistant message.

@@ -104,6 +104,10 @@ pub struct StartedMachine {
 pub struct SeenTask {
     pub task: String,
     pub at_ms: i64,
+    /// Whether `task` was read without the launcher's own prompt. Not in rows of an older tcr, which
+    /// could take that prompt for the task; those are read again once.
+    #[serde(default)]
+    pub without_prompt: bool,
 }
 
 /// What tcr did to a machine.

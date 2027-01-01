@@ -17,7 +17,7 @@ use tokio::time::Instant;
 
 use super::launchers::{Launcher, Repo, repos_in};
 use super::log::not_run;
-use super::look::{AT_ONCE, GLANCE, Look, THOROUGH, Turn, next_page};
+use super::look::{AT_ONCE, GLANCE, Look, THOROUGH, Turn, next_page, wants_task};
 use super::{
     AT_LIMIT, BUSY, Cloud, GONE, Reply, about_machine, blank_keys, coded, exit_code, id_at, length,
     list, mac_code, one_line, row, shared_code, table, time_at,
@@ -224,7 +224,8 @@ pub(super) struct Machine {
     /// Whether this tcr started it.
     ours: bool,
     pub(super) task: String,
-    /// Whether `task` is the task, and not the title, which a launcher's name can be.
+    /// Whether `task` is the task, and not the title, which a launcher's name can be, or the prompt
+    /// of the launcher.
     task_known: bool,
     created_ms: Option<i64>,
     last_ms: Option<i64>,
@@ -244,16 +245,17 @@ impl Machine {
     fn read(login: &str, file: &CloudFile, raw: &Value) -> Option<Self> {
         let id = id_at(raw, "id")?;
         let started = file.machines.get(id.as_str());
+        let seen = file.tasks.get(id.as_str());
         let task = started
             .map(|machine| &machine.task)
-            .or_else(|| file.tasks.get(id.as_str()).map(|seen| &seen.task));
+            .or_else(|| seen.map(|seen| &seen.task));
         Some(Self {
             login: login.to_string(),
             id,
             state: State::read(raw),
             is_cloud: raw["environment_kind"] == CLOUD_KIND,
             ours: started.is_some(),
-            task_known: task.is_some(),
+            task_known: started.is_some() || seen.is_some_and(|seen| seen.without_prompt),
             // The title of a machine from the website is made of its task.
             task: blank_keys(
                 task.map(String::as_str)
@@ -311,7 +313,7 @@ impl Machine {
         self.is_cloud && self.state.is_at_work()
     }
 
-    /// Whether the title says nothing of its task: it is the name of the launcher.
+    /// Whether its task is not known: what there is can be the launcher's name or prompt.
     pub(super) const fn lacks_task(&self) -> bool {
         self.is_cloud && self.launcher.is_some() && !self.task_known
     }
@@ -878,7 +880,7 @@ impl Cloud {
             .retain(|m| m.is_cloud && (all || m.state != State::Closed));
         self.look_at(&mut fleet, GLANCE, |m| {
             matches!(m.state, State::Idle | State::HelpersRunning)
-                || (m.lacks_task() && m.state.is_at_work())
+                || wants_task(m)
                 || (json && m.state != State::Closed)
         })
         .await;
