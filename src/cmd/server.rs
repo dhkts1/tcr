@@ -191,9 +191,6 @@ pub(crate) async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
     }
 
     let settled = config.settled_login_terms.clone();
-    if !settled.is_empty() {
-        config::save(&config_path, &config)?;
-    }
 
     // Spelled out rather than built from `ServeOptions::new`, which is
     // deliberately inert: writing the config back, owning the shared pin cache

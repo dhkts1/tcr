@@ -316,7 +316,7 @@ pub fn save_login_terms(path: &Path, settled: &[SettledTerms]) -> Result<DocEdit
             let token = row.get("accessToken").and_then(Value::as_str);
             let Some(known) = settled
                 .iter()
-                .find(|one| token.is_some() && !one.access_token.is_empty())
+                .find(|one| Some(one.access_token.as_str()) == token)
             else {
                 continue;
             };

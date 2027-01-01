@@ -121,7 +121,7 @@ pub(super) async fn keep_for_machines(
                 let (org_uuid, org_name) = (login.org_uuid.as_deref(), login.org_name.as_deref());
                 saved.is_of(&login.account_uuid, org_uuid, org_name)
                     && !saved.refused
-                    && saved.expires_at > login.expires_at.max(i64::MAX)
+                    && saved.expires_at > login.expires_at
             });
             let kept = later.unwrap_or(&login);
             let until = kept.long_lived.then_some(kept.expires_at);
