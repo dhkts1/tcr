@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 
 use super::launchers::{Repo, read_launcher};
 use super::{
-    Cloud, DeadLogin, LOGIN, Reply, clock, coded, id_at, leading_length, listed_starts, machines,
-    one_line, starts,
+    Cloud, Reply, clock, coded, exit_code, id_at, leading_length, listed_starts, machines,
+    one_line, shared_code, starts,
 };
 use crate::clients::cloud::{CloudError, CloudId};
 use crate::stores::cloud::{Action, Outcome, Start, StartedMachine};
@@ -33,7 +33,9 @@ struct Reserved {
 
 /// No account can start a machine before `first_ms`.
 #[derive(Debug, thiserror::Error)]
-#[error("every cloud account is at its limit. The first is free at {free_at}:\n{lines}")]
+#[error(
+    "no cloud account can start a machine now: the limit is reached. The first is free at {free_at}:\n{lines}"
+)]
 pub(super) struct AllAtLimit {
     first_ms: i64,
     free_at: String,
@@ -57,23 +59,28 @@ enum Try {
 }
 
 impl Cloud {
-    /// `tcr cloud start "task"`. With `wait`, a start no account is free for waits for the first
-    /// that will be.
+    /// `tcr cloud start "task"`. With `max_wait`, a start no account is free for waits for the
+    /// first that will be, if that is no longer off than `max_wait` from the beginning.
     pub async fn start(
         &self,
         task: &str,
         repos: &[Repo],
         launcher: Option<&CloudId>,
         account: Option<&str>,
-        wait: bool,
+        max_wait: Option<Duration>,
         json: bool,
     ) -> anyhow::Result<Reply> {
+        let latest_ms =
+            max_wait.map(|wait| crate::now_ms().saturating_add(wait.as_millis() as i64));
         loop {
             let why = match self.start_once(task, repos, launcher, account, json).await {
                 Ok(reply) => return Ok(reply),
                 Err(why) => why,
             };
-            let Some(limit) = why.downcast_ref::<AllAtLimit>().filter(|_| wait) else {
+            let Some(limit) = why
+                .downcast_ref::<AllAtLimit>()
+                .filter(|limit| latest_ms.is_some_and(|latest| limit.first_ms <= latest))
+            else {
                 return Err(why);
             };
             let now = crate::now_ms();
@@ -95,18 +102,23 @@ impl Cloud {
         json: bool,
     ) -> anyhow::Result<Reply> {
         let repos: BTreeSet<Repo> = repos.iter().cloned().collect();
-        let candidates = match launcher {
+        let mut candidates = match launcher {
             Some(id) => vec![self.launcher_owner(id, account).await?.0],
             None => self.logins(account)?,
         };
+        // Accounts passed over, with the reason.
+        let mut errors: Vec<(String, anyhow::Error)> = Vec::new();
         // With one login there is nothing to choose between.
         let listed = if candidates.len() > 1 {
-            let fleet = self.fleet(candidates.clone()).await?;
+            let mut fleet = self.fleet(candidates.clone()).await?;
+            // An account that does not answer has an unknown number of starts, not none.
+            errors.append(&mut fleet.failures);
+            candidates.retain(|login| !errors.iter().any(|(failed, _)| failed == login));
             listed_starts(&self.store.read()?, &fleet, crate::now_ms())
         } else {
             HashMap::new()
         };
-        let mut left = candidates.clone();
+        let mut left = candidates;
         let mut notes = Vec::new();
         // Each login that cannot start one now, and when it can.
         let mut waits: Vec<(String, i64)> = Vec::new();
@@ -132,6 +144,7 @@ impl Cloud {
                             machines::link(&id)
                         )
                     };
+                    notes.extend(passed_over(&errors));
                     return Ok(Reply {
                         out,
                         notes,
@@ -156,28 +169,30 @@ impl Cloud {
                 }
                 Err(why) => {
                     self.release(&reserved).await?;
-                    if why.downcast_ref::<DeadLogin>().is_none() || candidates.len() == 1 {
-                        return Err(why.context(format!("starting a machine on {login}")));
-                    }
-                    notes.push(format!("{why:#}"));
+                    errors.push((login, why));
                 }
             }
         }
         let now = crate::now_ms();
         let Some(first) = waits.iter().map(|(_, until)| *until).min() else {
-            // Every one was passed over for a sign-in Anthropic refuses.
+            if errors.len() == 1
+                && let Some((login, why)) = errors.pop()
+            {
+                return Err(why.context(format!("starting a machine on {login}")));
+            }
             return Err(coded(
-                LOGIN,
+                shared_code(errors.iter().map(|(_, why)| exit_code(why))),
                 format!(
                     "no cloud account can start a machine:\n  {}",
-                    notes.join("\n  ")
+                    passed_over(&errors).join("\n  ")
                 ),
             ));
         };
-        let lines: Vec<String> = waits
+        let mut lines: Vec<String> = waits
             .iter()
             .map(|(login, until)| format!("  {login} until {}", clock(*until, now)))
             .collect();
+        lines.extend(passed_over(&errors).iter().map(|line| format!("  {line}")));
         Err(AllAtLimit {
             first_ms: first,
             free_at: clock(first, now),
@@ -303,10 +318,19 @@ impl Cloud {
                     asked: true,
                 })
             }
-            Err(why @ CloudError::Refused { .. }) => Err(why.into()),
+            // A 5xx can come from a gateway that gave up on a start that went through.
+            Err(why @ CloudError::Refused { status: ..500, .. }) => Err(why.into()),
             Err(why) => Ok(Try::Unsure(why.into())),
         }
     }
+}
+
+/// One line for each account a start passed over.
+fn passed_over(errors: &[(String, anyhow::Error)]) -> Vec<String> {
+    errors
+        .iter()
+        .map(|(login, why)| format!("{login} was passed over: {why:#}"))
+        .collect()
 }
 
 /// Whether a 429 is about the launcher ("This scheduled task has been fired too many times") and

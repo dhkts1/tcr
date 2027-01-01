@@ -12,7 +12,10 @@ use tcr::verbs::cloud::{Cloud, MachineId, NewLauncher, Reply, Repo, parse_length
 use super::ConfigFile;
 
 /// How long `tcr cloud wait` waits unless told.
-const DEFAULT_WAIT: Duration = Duration::from_secs(30 * 60);
+const DEFAULT_WAIT: Duration = Duration::from_mins(30);
+
+/// How long `tcr cloud start --wait` waits unless told. The limits are hourly.
+const DEFAULT_MAX_WAIT: Duration = Duration::from_hours(2);
 
 #[derive(clap::Args)]
 pub(crate) struct CloudArgs {
@@ -92,6 +95,10 @@ struct StartArgs {
     /// When every account is at its limit, wait for the first to be free.
     #[arg(long)]
     wait: bool,
+    /// The longest `--wait` may take, such as 30m (2h when not given). A limit that
+    /// ends later than that is reported at once.
+    #[arg(long, value_parser = parse_length, requires = "wait")]
+    max_wait: Option<Duration>,
     #[command(flatten)]
     read: ReadArgs,
 }
@@ -162,7 +169,8 @@ struct CloseArgs {
     #[arg(long)]
     idle: bool,
     /// With `--idle`, do not ask.
-    #[arg(long, requires = "idle")]
+    // Not `requires = "idle"`: clap waives that when `idle` conflicts with an argument given.
+    #[arg(long, conflicts_with = "ids")]
     yes: bool,
     #[command(flatten)]
     config: ConfigFile,
@@ -252,7 +260,7 @@ async fn act(args: CloudArgs) -> anyhow::Result<()> {
                     &a.repo,
                     a.launcher.as_ref(),
                     a.read.account.as_deref(),
-                    a.wait,
+                    a.wait.then(|| a.max_wait.unwrap_or(DEFAULT_MAX_WAIT)),
                     a.read.json,
                 )
                 .await?

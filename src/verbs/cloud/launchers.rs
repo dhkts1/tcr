@@ -194,7 +194,8 @@ impl Cloud {
         launcher_reply(&body, json)
     }
 
-    /// `tcr cloud launcher create`.
+    /// `tcr cloud launcher create`. Without a name it is the launcher `start` keeps for these
+    /// repositories, so one that is there already is shown and no second one is made.
     pub async fn create_launcher(
         &self,
         new: NewLauncher,
@@ -202,8 +203,22 @@ impl Cloud {
         json: bool,
     ) -> anyhow::Result<Reply> {
         let client = self.client_for(&self.one_login(account)?).await?;
-        let body = self.create_on(&client, new).await?;
-        launcher_reply(&body, json)
+        if new.name.is_some() {
+            return launcher_reply(&self.create_on(&client, new).await?, json);
+        }
+        let _creating = self.store.lock_creation().await?;
+        let repos: BTreeSet<Repo> = new.repos.iter().cloned().collect();
+        let Some(kept) = find_kept(&client, &repos).await? else {
+            return launcher_reply(&self.create_on(&client, new).await?, json);
+        };
+        let path = format!("/v1/code/triggers/{}", kept.id);
+        let mut reply = launcher_reply(&client.get(&path).await?, json)?;
+        reply.notes.push(format!(
+            "{} was there already and is unchanged; `tcr cloud launcher update` changes it, and \
+             --name makes another",
+            kept.id
+        ));
+        Ok(reply)
     }
 
     /// Create a launcher, clear the connectors that come with it, and read it back.

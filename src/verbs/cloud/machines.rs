@@ -15,8 +15,8 @@ use tokio::time::Instant;
 
 use super::look::{GLANCE, Look, THOROUGH, Turn, next_page};
 use super::{
-    BUSY, Cloud, GONE, Reply, coded, exit_code, id_at, length, list, one_line, row, shared_code,
-    table,
+    BUSY, Cloud, GONE, Reply, about_machine, coded, exit_code, id_at, length, list, one_line, row,
+    shared_code, table,
 };
 use crate::clients::cloud::{CloudClient, CloudError, CloudId};
 use crate::stores::cloud::{Action, Outcome, START_WINDOW_MS, StartedMachine};
@@ -223,7 +223,7 @@ impl Machine {
     }
 
     /// `id (task, on login)`, for a message about this machine.
-    fn named(&self) -> String {
+    pub(super) fn named(&self) -> String {
         format!(
             "{} ({}, on {})",
             self.id,
@@ -267,6 +267,8 @@ pub(super) struct Fleet {
     pub(super) machines: Vec<Machine>,
     /// Logins that did not answer, with the reason.
     pub(super) failures: Vec<(String, anyhow::Error)>,
+    /// Machines whose events could not be read, as [`Machine::named`] names them.
+    pub(super) unread: Vec<(String, anyhow::Error)>,
     /// Logins with more sessions than [`MAX_PAGES`] holds.
     cut: Vec<String>,
 }
@@ -314,6 +316,13 @@ impl Fleet {
                 ),
             ));
         }
+        if let (Some(login), 0 | 1) = (self.cut.first(), starting.len()) {
+            bail!(
+                "'{}' cannot be settled: {login} has more sessions than were read; give the whole \
+                 id of one of its newest",
+                id.0
+            );
+        }
         match starting.as_slice() {
             [] => Err(coded(
                 GONE,
@@ -335,7 +344,8 @@ impl Fleet {
 
     /// The exit code the failures come to.
     pub(super) fn code(&self) -> i32 {
-        shared_code(self.failures.iter().map(|(_, why)| exit_code(why)))
+        let failed = self.failures.iter().chain(&self.unread);
+        shared_code(failed.map(|(_, why)| exit_code(why)))
     }
 
     /// The failures and cuts, as notes.
@@ -344,11 +354,15 @@ impl Fleet {
             .failures
             .iter()
             .map(|(login, why)| format!("{login}: {why:#}"));
+        let unread = self
+            .unread
+            .iter()
+            .map(|(machine, why)| format!("{machine}: its events were not read: {why:#}"));
         let cut = self
             .cut
             .iter()
             .map(|login| format!("{login}: has more sessions than were read"));
-        failed.chain(cut).collect()
+        failed.chain(unread).chain(cut).collect()
     }
 }
 
@@ -360,6 +374,7 @@ impl Cloud {
         let mut fleet = Fleet {
             machines: Vec::new(),
             failures: Vec::new(),
+            unread: Vec::new(),
             cut: Vec::new(),
         };
         for (login, answer) in logins.into_iter().zip(answers) {
@@ -566,7 +581,17 @@ impl Cloud {
             "parent_tool_use_id": null,
             "message": { "role": "user", "content": text },
         });
-        Ok(post_event(&client, &machine.id, message).await?)
+        post_event(&client, &machine.id, message)
+            .await
+            .map_err(|why| match why {
+                CloudError::Refused {
+                    status: ..500, ..
+                } => about_machine(why),
+                unsure => anyhow::Error::from(unsure).context(format!(
+                    "the message may have arrived; look at `tcr cloud log {}` before you send it again",
+                    machine.id
+                )),
+            })
     }
 
     /// Put what was done to `machine` in the action record.
@@ -608,7 +633,8 @@ impl Cloud {
                 "request": { "subtype": "interrupt" },
             }),
         )
-        .await?;
+        .await
+        .map_err(about_machine)?;
         let asked_at = sequence(&asked["results"][0]);
         let deadline = Instant::now() + self.stop_wait;
         let path = format!("/v1/code/sessions/{}/events?limit=50", machine.id);
@@ -688,7 +714,7 @@ impl Cloud {
                 idle.len(),
                 lines.join("\n")
             ))? {
-                self.archive(&idle).await
+                self.archive_finished(&idle).await
             } else {
                 Reply::of("Closed nothing.")
             }
@@ -701,8 +727,64 @@ impl Cloud {
     async fn archive_one(&self, machine: &Machine) -> anyhow::Result<()> {
         let client = self.client_for(&machine.login).await?;
         let path = format!("/v1/code/sessions/{}/archive", machine.id);
-        client.post(&path, &json!({})).await?;
+        client
+            .post(&path, &json!({}))
+            .await
+            .map_err(about_machine)?;
         Ok(())
+    }
+
+    /// What `machine` is doing now, from a new list and a thorough look.
+    pub(super) async fn state_now(&self, machine: &Machine) -> anyhow::Result<State> {
+        let mut fleet = self.fleet(vec![machine.login.clone()]).await?;
+        if let Some((_, why)) = fleet.failures.pop() {
+            return Err(why);
+        }
+        self.look_at(&mut fleet, THOROUGH, |m| {
+            m.id == machine.id && m.state == State::Idle
+        })
+        .await;
+        if let Some((_, why)) = fleet.unread.pop() {
+            return Err(why.context("its events were not read"));
+        }
+        fleet
+            .machines
+            .into_iter()
+            .find(|m| m.id == machine.id)
+            .map(|m| m.state)
+            .ok_or_else(|| coded(GONE, "it is no longer listed".to_string()))
+    }
+
+    /// Close each of `machines` that is still finished. The list was shown to a person, who may
+    /// have taken a while, and a message or a helper's report can wake a machine at any time.
+    async fn archive_finished(&self, machines: &[&Machine]) -> Reply {
+        let mut all = Reply::default();
+        let mut closed = Vec::new();
+        for machine in machines {
+            let one = match self.state_now(machine).await {
+                Ok(State::Finished) => self.archive(std::slice::from_ref(machine)).await,
+                Ok(state) => Reply {
+                    notes: vec![format!(
+                        "{} is left as it is: it is {} now",
+                        machine.named(),
+                        state.words()
+                    )],
+                    ..Reply::default()
+                },
+                Err(why) => Reply {
+                    notes: vec![format!("{} is not closed: {why:#}", machine.named())],
+                    code: exit_code(&why),
+                    ..Reply::default()
+                },
+            };
+            if !one.out.is_empty() {
+                closed.push(one.out);
+            }
+            all.notes.extend(one.notes);
+            all.code = shared_code([all.code, one.code]);
+        }
+        all.out = closed.join("\n");
+        all
     }
 
     /// Close each machine; one that fails does not keep the rest open.
@@ -762,11 +844,17 @@ const fn started_by(machine: &Machine) -> &'static str {
 /// Every session of the account behind `client`, and whether that is all of them.
 pub(super) async fn all_sessions(client: &CloudClient) -> Result<(Vec<Value>, bool), CloudError> {
     let mut rows = Vec::new();
+    // A session that moves up while the pages are read is on two of them.
+    let mut seen = HashSet::new();
     let mut cursor = String::new();
     for _ in 0..MAX_PAGES {
         let path = format!("/v1/code/sessions?limit=100{cursor}");
         let body = client.get(&path).await?;
-        rows.extend_from_slice(list(&body, "data"));
+        for session in list(&body, "data") {
+            if seen.insert(session["id"].to_string()) {
+                rows.push(session.clone());
+            }
+        }
         match next_page(&body) {
             Some(next) => cursor = next,
             None => return Ok((rows, true)),

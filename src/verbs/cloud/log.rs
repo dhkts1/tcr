@@ -4,8 +4,10 @@ use std::collections::HashSet;
 
 use anyhow::Context as _;
 use serde_json::Value;
+use tokio::time::Instant;
 
-use super::{Cloud, MachineId, list, one_line, printable};
+use super::machines::State;
+use super::{Cloud, GONE, MachineId, about_machine, coded, list, one_line, printable};
 use crate::clients::cloud::CloudId;
 
 /// The events one look asks for, and the default of `--limit`.
@@ -41,7 +43,8 @@ impl Cloud {
             "/v1/code/sessions/{id}/events?limit={}",
             limit.unwrap_or(EVENTS)
         );
-        let mut body = self.client_for(&login).await?.get(&path).await?;
+        let client = self.client_for(&login).await?;
+        let mut body = client.get(&path).await.map_err(about_machine)?;
         if json {
             print(&serde_json::to_string_pretty(&body)?);
             return Ok(());
@@ -51,6 +54,12 @@ impl Cloud {
         }
         let mut seen = HashSet::new();
         let mut failed_looks = 0;
+        let mut helped = false;
+        let mut watch = Watch {
+            next: Instant::now(),
+            failed: 0,
+            over: None,
+        };
         loop {
             let events = list(&body, "data");
             // The API sends the newest first.
@@ -62,14 +71,22 @@ impl Cloud {
                     print(&line);
                 }
             }
+            if !helped && events.iter().any(clone_refused) {
+                print(&format!("\n{CLONE_HELP}"));
+                helped = true;
+            }
             let ended = turn_end(events);
+            if ended.is_none()
+                && let Some(why) = watch.over.take()
+            {
+                return Err(why);
+            }
             if !follow || ended.is_some() {
-                if events.iter().any(clone_refused) {
-                    print(&format!("\n{CLONE_HELP}"));
-                }
                 print(&ended.map_or_else(|| "\nNo final answer yet.".to_string(), final_answer));
                 return Ok(());
             }
+            // Asked before the events are read again, so what the machine logged last is printed.
+            self.watch(&mut watch, &login, &id).await;
             body = loop {
                 tokio::time::sleep(self.poll).await;
                 let client = self.client_for(&login).await?;
@@ -85,6 +102,37 @@ impl Cloud {
                     Err(why) => return Err(why).context("the machine stopped answering"),
                 }
             };
+        }
+    }
+
+    /// Look, now and then, whether the machine can still log anything. A closed or broken one
+    /// leaves its turn without a result, and following it would never end.
+    async fn watch(&self, watch: &mut Watch, login: &str, id: &CloudId) {
+        if Instant::now() < watch.next {
+            return;
+        }
+        watch.next = Instant::now() + self.wait_poll;
+        // A failed list is no news of the machine; the reads of its events report that trouble.
+        let Ok(fleet) = self.fleet(vec![login.to_string()]).await else {
+            return;
+        };
+        match fleet
+            .machines
+            .iter()
+            .find(|m| m.id == *id)
+            .map(|m| &m.state)
+        {
+            Some(State::Closed) => {
+                watch.over = Some(coded(GONE, format!("{id} is closed")));
+            }
+            Some(State::Failed) => {
+                watch.failed += 1;
+                // Right after a message the list can still show the failure it is to recover from.
+                if watch.failed >= 2 {
+                    watch.over = Some(coded(1, format!("{id} failed")));
+                }
+            }
+            _ => watch.failed = 0,
         }
     }
 
@@ -107,6 +155,16 @@ impl Cloud {
         let machine = fleet.pick(id)?;
         Ok((machine.login.clone(), machine.id.clone()))
     }
+}
+
+/// What `--follow` knows of the machine beside its events.
+struct Watch {
+    /// When to ask next.
+    next: Instant,
+    /// Times in a row the list said that it failed.
+    failed: u32,
+    /// Why it will log nothing more.
+    over: Option<anyhow::Error>,
 }
 
 /// The result that ended the newest turn: the newest of the events that belong to a turn, when

@@ -449,8 +449,6 @@ fn the_claude_verdict_is_skipped_in_a_codex_only_fleet() {
     assert!(!text.contains("codex is not pooled"), "{text}");
 }
 
-/// **The stderr notes say what tcr did with codex in the last ten minutes**, each only
-/// when its count is above zero.
 /// The cloud line says what was counted and, apart from it, what was not.
 #[test]
 fn the_cloud_line_never_passes_a_failure_off_as_zero() {
@@ -474,6 +472,8 @@ fn the_cloud_line_never_passes_a_failure_off_as_zero() {
     );
 }
 
+/// **The stderr notes say what tcr did with codex in the last ten minutes**, each only
+/// when its count is above zero.
 #[test]
 fn status_prints_the_codex_traffic_notes_on_stderr() {
     let traffic = tcr_status_wire::CodexTraffic {

@@ -57,7 +57,7 @@ impl Cloud {
                 .filter(|m| watched.contains(&m.id) && m.state.code().is_some())
                 .collect();
             if settled.len() == watched.len() || (any && !settled.is_empty()) {
-                return report(&settled, any, json);
+                return report(&settled, fleet.notes(), any, json);
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -69,9 +69,14 @@ impl Cloud {
                 return Err(coded(
                     BUSY,
                     format!(
-                        "not finished after {}: {}",
+                        "not finished after {}: {}{}",
                         super::length(timeout.as_millis() as i64),
-                        names.join(", ")
+                        names.join(", "),
+                        fleet
+                            .notes()
+                            .iter()
+                            .map(|note| format!("\n  {note}"))
+                            .collect::<String>()
                     ),
                 ));
             }
@@ -94,7 +99,12 @@ impl State {
     }
 }
 
-fn report(settled: &[&Machine], any: bool, json: bool) -> anyhow::Result<Reply> {
+fn report(
+    settled: &[&Machine],
+    notes: Vec<String>,
+    any: bool,
+    json: bool,
+) -> anyhow::Result<Reply> {
     let codes: Vec<i32> = settled.iter().filter_map(|m| m.state.code()).collect();
     let code = if any && codes.contains(&0) {
         0
@@ -124,9 +134,5 @@ fn report(settled: &[&Machine], any: bool, json: bool) -> anyhow::Result<Reply> 
             .collect();
         lines.join("\n\n")
     };
-    Ok(Reply {
-        out,
-        notes: Vec::new(),
-        code,
-    })
+    Ok(Reply { out, notes, code })
 }

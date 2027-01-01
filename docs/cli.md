@@ -1499,12 +1499,12 @@ tcr cloud close ID...
 | `login` | sign an account in through the browser. Separate from `tcr login`: these calls need a scope a pool login does not have. Signing in again replaces that account's sign-in, and its pool login keeps working |
 | `accounts` | each account's machines working (main threads) and open, its starts in the past hour, and when its limit ends |
 | `machines` | the open machines of every account, newest activity first. `--all` adds the closed ones. An account that does not answer is named under the table and the exit code is not 0 |
-| `start "task"` (or `run`) | start a machine, with the repositories of each `--repo`. `--wait` waits when every account is at its limit, `--launcher ID` uses that launcher |
-| `log ID` | one line an event, then the final answer. `--follow` prints until the turn ends, `--limit N` reads that many events (100) |
+| `start "task"` (or `run`) | start a machine, with the repositories of each `--repo`. `--wait` waits when every account is at its limit, for at most `--max-wait` (2h), `--launcher ID` uses that launcher |
+| `log ID` | one line an event, then the final answer. `--follow` prints until the turn ends or the machine is closed or fails, `--limit N` reads that many events (100) |
 | `send ID "text"` | give a machine a message; an idle one wakes with its files and history. `--file F` sends one message a line, each an id, a tab and the text (`-` is standard input), and prints one result a line |
 | `wait ID...` | block until all of them, or with `--any` the first, are finished, then print what each said last. `--timeout` takes `90s` or `1h30m` (30m). One that fails, is closed or needs an answer ends its own wait too |
 | `stop ID` | interrupt the current work. It says stopped only when the machine confirms it, within 30 seconds |
-| `close ID...`, `close --idle` | close machines. `--idle` takes every finished one, shows them and asks; `--yes` does not ask |
+| `close ID...`, `close --idle` | close machines. `--idle` takes every finished one, shows them and asks; `--yes` does not ask. Each is looked at again just before it is closed, and left open when it has woken |
 | `environments` | the environments an account can start machines in |
 | `launcher list\|create\|get\|update` | the launchers, below. `update ID --body JSON` sends Anthropic's API that change |
 
@@ -1530,6 +1530,8 @@ The one with the fewest starts in the past hour, counted from its session list, 
 started on claude.ai or by another tool count too. Two organizations of one person share one
 count. Anthropic allows 30 starts an hour from one launcher and 100 from one account. An account
 that answers 429 is left alone until the time it names plus 90 seconds, and the next one is tried.
+An account that does not answer, or cannot start one, is passed over and named. A start that Anthropic
+answers with a 5xx or not at all may have gone through, so it is not tried again.
 
 A machine starts from a **launcher**, which holds its repositories, model and standing prompt. tcr
 keeps one for each account and set of repositories and creates it on first use, with no schedule.
@@ -1551,7 +1553,8 @@ and never starts a launcher that has one.
 ### Files
 
 All sit beside the config, readable by their owner only, and move with `--config`.
-`tcr-cloud.json` holds the sign-ins, the starts and the limits. It is not part of `tcr.json`.
+`tcr-cloud.json` holds the sign-ins, the starts and the limits, and for 90 days the first 80
+characters of the task of each machine tcr started. It is not part of `tcr.json`.
 `tcr-cloud-actions.jsonl` gets one line for each start, send, stop and close (`t`, `account`,
 `machine`, `action`, `outcome`), never the text, and keeps 90 days. `tcr-cloud-use.json` is the count
 `tcr status` shows.

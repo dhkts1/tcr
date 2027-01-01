@@ -7,6 +7,11 @@
 //! of running ones (`background_tasks_changed`). A task that started and has not ended is a
 //! running helper. That none run is known only from such a set or from the whole log, so a long
 //! log read in part says "unknown" and never "none".
+//!
+//! The set is read by Claude Code's own description of it: each event replaces the one before; an
+//! entry marked `ambient` is not work; and beside `tasks` there is a list of the ids of subagents
+//! that wait for a command of their own and will be started again, where "absent means none".
+//! That list's name is not public, so any other list in the event is taken for it.
 
 use std::collections::HashSet;
 
@@ -47,7 +52,8 @@ pub(super) struct Look {
 
 impl Cloud {
     /// Look at each machine of `fleet` that `wanted` picks, up to `pages` deep, and settle its
-    /// state. One that cannot be read keeps the state the list gave it.
+    /// state. One that cannot be read keeps the state the list gave it, and the fleet's notes and
+    /// exit code say so.
     pub(super) async fn look_at(
         &self,
         fleet: &mut Fleet,
@@ -61,9 +67,7 @@ impl Cloud {
             for (machine, look) in some.iter_mut().zip(looks) {
                 match look {
                     Ok(look) => machine.settle(look),
-                    Err(why) => {
-                        tracing::debug!(error = %why, "a machine's events were not read");
-                    }
+                    Err(why) => fleet.unread.push((machine.named(), why)),
                 }
             }
         }
@@ -139,11 +143,13 @@ fn running_helpers(newest_first: &[Value], whole: bool) -> Option<usize> {
             (Some("task_started"), Some(task)) if !ended.contains(task) => {
                 running.insert(task);
             }
-            (Some("background_tasks_changed"), _) if payload["tasks"].is_array() => {
-                let listed = list(payload, "tasks")
-                    .iter()
-                    .filter_map(|task| task["task_id"].as_str());
-                running.extend(listed.filter(|task| !ended.contains(task)));
+            (Some("background_tasks_changed"), _) => {
+                // A set that does not read settles nothing, and hides what an older one said.
+                let Some(set) = TaskSet::read(payload) else {
+                    return (!running.is_empty()).then_some(running.len());
+                };
+                running.extend(set.live.iter().filter(|task| !ended.contains(*task)));
+                running.retain(|task| !set.ambient.contains(task));
                 certain = true;
                 break;
             }
@@ -151,6 +157,46 @@ fn running_helpers(newest_first: &[Value], whole: bool) -> Option<usize> {
         }
     }
     (certain || !running.is_empty()).then_some(running.len())
+}
+
+/// One `background_tasks_changed` event.
+struct TaskSet<'a> {
+    live: HashSet<&'a str>,
+    /// Tasks that run beside the work and are no part of it.
+    ambient: HashSet<&'a str>,
+}
+
+impl<'a> TaskSet<'a> {
+    /// `None` when `tasks` is missing, or any list in it has an entry that does not read.
+    fn read(payload: &'a Value) -> Option<Self> {
+        let mut set = Self {
+            live: HashSet::new(),
+            ambient: HashSet::new(),
+        };
+        for task in payload["tasks"].as_array()? {
+            let id = task["task_id"].as_str()?;
+            if task["ambient"] == true {
+                set.ambient.insert(id);
+            } else {
+                set.live.insert(id);
+            }
+        }
+        for (key, value) in payload.as_object()? {
+            if key == "tasks" {
+                continue;
+            }
+            match value {
+                Value::Array(waiting) => {
+                    for id in waiting {
+                        set.live.insert(id.as_str()?);
+                    }
+                }
+                Value::Object(_) => return None,
+                _ => {}
+            }
+        }
+        Some(set)
+    }
 }
 
 /// The newest text in a result or an assistant message.

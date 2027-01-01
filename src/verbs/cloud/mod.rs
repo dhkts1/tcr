@@ -76,10 +76,18 @@ pub fn exit_code(why: &anyhow::Error) -> i32 {
     }
     match why.downcast_ref() {
         Some(CloudError::Refused { status: 401, .. }) => LOGIN,
-        Some(CloudError::Refused { status: 404, .. }) => GONE,
         Some(CloudError::Refused { status: 409, .. }) => BUSY,
         _ => 1,
     }
+}
+
+/// An error of a call about one machine, where a 404 means that there is no such machine. On a list
+/// it would mean that the API changed, so [`exit_code`] does not read it that way.
+fn about_machine(why: CloudError) -> anyhow::Error {
+    if matches!(why, CloudError::Refused { status: 404, .. }) {
+        return coded(GONE, why.to_string());
+    }
+    why.into()
 }
 
 /// One exit code for several results: 0 when all are 0, the code the failures share, else 1.
@@ -242,28 +250,12 @@ impl Cloud {
         }
     }
 
-    /// The machines of every login, for `tcr status`. `None` with no cloud login.
-    async fn in_use(&self, limit: Duration) -> Option<CloudUse> {
-        let file = match self.store.read() {
-            Ok(file) => file,
-            Err(why) => {
-                return Some(CloudUse {
-                    error: Some(format!("{why:#}")),
-                    ..CloudUse::default()
-                });
-            }
-        };
-        if file.logins.is_empty() {
-            return None;
-        }
-        let now = crate::now_ms();
-        if let Some(recent) = self.store.recent_use(now) {
-            return Some(recent);
-        }
+    /// The machines of every login in `file`, for `tcr status`.
+    async fn count_use(&self, file: &CloudFile, limit: Duration) -> CloudUse {
         let asked = file
             .logins
             .iter()
-            .map(|login| self.sessions_within(&file, &login.name, limit));
+            .map(|login| self.sessions_within(file, &login.name, limit));
         let answers = join_all(asked).await;
         let mut cloud = CloudUse::default();
         let mut errors = Vec::new();
@@ -282,10 +274,7 @@ impl Cloud {
             }
         }
         cloud.error = (!errors.is_empty()).then(|| errors.join("; "));
-        if let Err(why) = self.store.save_use(now, &cloud) {
-            tracing::warn!(error = %why, "the cloud count was not kept for the next status");
-        }
-        Some(cloud)
+        cloud
     }
 
     /// The sessions of `login`, if they arrive within `limit`.
@@ -390,13 +379,42 @@ impl Cloud {
 /// What `tcr status` says about cloud machines. `None` with no cloud login beside `config_file`,
 /// and then nothing is asked and nothing is written.
 pub(crate) async fn in_use(config_file: &Path) -> Option<CloudUse> {
-    match Cloud::new(config_file) {
-        Ok(cloud) => cloud.in_use(STATUS_WAIT).await,
-        Err(why) => {
-            tracing::warn!(error = %why, "cloud machines are not counted");
-            None
-        }
+    let store = CloudStore::beside(config_file);
+    use_of(&store, || Cloud::new(config_file), STATUS_WAIT).await
+}
+
+/// [`in_use`] over `store`. `cloud` builds the HTTP client, which is worth its cost only when a
+/// login has to be asked.
+async fn use_of(
+    store: &CloudStore,
+    cloud: impl FnOnce() -> anyhow::Result<Cloud>,
+    limit: Duration,
+) -> Option<CloudUse> {
+    let unknown = |why: &anyhow::Error| {
+        Some(CloudUse {
+            error: Some(format!("{why:#}")),
+            ..CloudUse::default()
+        })
+    };
+    let file = match store.read() {
+        Ok(file) => file,
+        Err(why) => return unknown(&why),
+    };
+    if file.logins.is_empty() {
+        return None;
     }
+    let now = crate::now_ms();
+    if let Some(recent) = store.recent_use(now) {
+        return Some(recent);
+    }
+    let count = match cloud() {
+        Ok(cloud) => cloud.count_use(&file, limit).await,
+        Err(why) => return unknown(&why),
+    };
+    if let Err(why) = store.save_use(now, &count) {
+        tracing::warn!(error = %why, "the cloud count was not kept for the next status");
+    }
+    Some(count)
 }
 
 /// Machines each person's logins created in the past hour, by account UUID, from the session
