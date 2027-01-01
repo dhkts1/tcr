@@ -16,15 +16,16 @@ use anyhow::{Context as _, anyhow, bail};
 use futures::future::join_all;
 use serde_json::Value;
 use tcr_status_wire::CloudUse;
-use time::OffsetDateTime;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use self::machines::Fleet;
+use self::log::NoPlace;
+use self::machines::{Fleet, Listing, Reach};
 use crate::clients::cloud::{API_BASE, CloudClient, CloudError, CloudId};
 use crate::clients::oauth::{
     OAuthError, Profile, TOKEN_ENDPOINT, Tokens, is_expiring_soon, refresh_access_token_at,
 };
 use crate::stores::cloud::{
-    Action, ActionLine, CloudFile, CloudLogin, CloudStore, NoLogin, Outcome, no_logins,
+    Action, ActionLine, CloudFile, CloudLogin, CloudStore, NoLogin, Outcome, SeenTask, no_logins,
 };
 
 mod launchers;
@@ -42,6 +43,13 @@ pub use machines::MachineId;
 /// The longest between a start and the time its machine was created, clocks apart included.
 const START_TAKES_MS: i64 = 2 * 60 * 1000;
 
+/// How long an organization is passed over after it had no place for a machine. Its answer names no
+/// time, only "a few minutes".
+const NO_PLACE_MS: i64 = 5 * 60 * 1000;
+
+/// The longest task kept of a machine.
+const TASK_CHARS: usize = 80;
+
 /// How long `tcr status` waits for the session lists.
 const STATUS_WAIT: Duration = Duration::from_secs(3);
 
@@ -49,8 +57,8 @@ const STATUS_WAIT: Duration = Duration::from_secs(3);
 const GONE: i32 = 10;
 /// Exit code: the machine was not done, or did not stop, within the time given.
 const BUSY: i32 = 11;
-/// Exit code: every account is at its start limit, or a message was dropped because the account has
-/// too many machines at work.
+/// Exit code: every account is at its start limit, or a message was dropped because its
+/// organization has too many machines at work.
 const AT_LIMIT: i32 = 12;
 /// Exit code: no such cloud login, or Anthropic refuses it.
 const LOGIN: i32 = 13;
@@ -206,12 +214,13 @@ impl Cloud {
         let mut rows = vec![row([
             "ACCOUNT",
             "WORKING",
+            "WITH HELPERS",
             "OPEN",
             "STARTS (1H)",
             "AT ITS LIMIT UNTIL",
         ])];
         for login in &file.logins {
-            let silent = fleet.failures.iter().any(|(name, _)| *name == login.name);
+            let silent = fleet.failed(&login.name);
             let count = fleet.count(&login.name);
             let shown = |count: usize| {
                 if silent {
@@ -220,20 +229,77 @@ impl Cloud {
                     count.to_string()
                 }
             };
+            // The count is the person's, so one login of theirs that is silent leaves it open.
+            let known = starts(&file, &listed, &login.account_uuid, now);
+            let mut theirs = file
+                .logins
+                .iter()
+                .filter(|other| other.account_uuid == login.account_uuid);
+            let starts = match (theirs.any(|other| fleet.failed(&other.name)), known) {
+                (true, 0) => "?".to_string(),
+                (true, _) => format!("{known}+"),
+                (false, _) => known.to_string(),
+            };
             rows.push(vec![
                 login.name.clone(),
                 shown(count.working),
+                shown(count.helpers),
                 shown(count.open),
-                starts(&file, &listed, &login.account_uuid, now).to_string(),
+                starts,
                 file.benched(&login.account_uuid, now)
                     .map_or_else(|| "-".to_string(), |until| clock(until, now)),
             ]);
         }
+        let mut notes = fleet.notes();
+        for login in &file.logins {
+            if let Some(until) = file.benched(&login.places_key(), now) {
+                notes.push(format!(
+                    "{}: its organization had no place for a machine, so until {} a start goes \
+                     there only when no other account can take it",
+                    login.name,
+                    clock(until, now)
+                ));
+            }
+        }
         Ok(Reply {
             out: table(&rows),
-            notes: fleet.notes(),
+            notes,
             code: fleet.code(),
         })
+    }
+
+    /// Keep what was learned on the way: tasks by machine, and refusals by login. The verb that
+    /// learned it goes on without, so a file that cannot be written is a warning.
+    async fn remember(&self, tasks: Vec<(String, String)>, no_place: Vec<(String, NoPlace)>) {
+        let now = crate::now_ms();
+        let full: Vec<(String, i64)> = no_place
+            .into_iter()
+            .filter(|(_, refusal)| refusal.organization)
+            .map(|(login, refusal)| (login, refusal.at_ms.unwrap_or(now) + NO_PLACE_MS))
+            .filter(|(_, until)| *until > now)
+            .collect();
+        if tasks.is_empty() && full.is_empty() {
+            return;
+        }
+        let saved = self
+            .store
+            .update(|file| {
+                for (id, task) in tasks {
+                    file.tasks.insert(id, SeenTask { task, at_ms: now });
+                }
+                for (login, until) in full {
+                    let Ok(key) = file.login(&login).map(CloudLogin::places_key) else {
+                        // It was removed meanwhile.
+                        continue;
+                    };
+                    let known = file.benched_until.entry(key).or_insert(until);
+                    *known = until.max(*known);
+                }
+            })
+            .await;
+        if let Err(why) = saved {
+            eprintln!("[tcr] warning: what the machines said was not kept: {why:#}");
+        }
     }
 
     /// Add a line to the action record. The action itself is done by now, so a record that cannot
@@ -268,9 +334,10 @@ impl Cloud {
         let mut errors = Vec::new();
         for (login, answer) in file.logins.iter().zip(answers) {
             match answer {
-                Ok(sessions) => {
-                    let (working, open) = machines::working_and_open(&sessions);
+                Ok(listing) => {
+                    let (working, open) = machines::working_and_open(&listing.sessions);
                     cloud.accounts += 1;
+                    cloud.partial |= listing.is_partial();
                     cloud.working += working;
                     cloud.open += open;
                 }
@@ -293,14 +360,14 @@ impl Cloud {
         file: &CloudFile,
         login: &str,
         limit: Duration,
-    ) -> anyhow::Result<Vec<Value>> {
+    ) -> anyhow::Result<Listing> {
         let Some(client) = self.fresh_client(file, login)? else {
             bail!("its sign-in needs renewing, which `tcr cloud machines` does");
         };
-        let listing = tokio::time::timeout(limit, machines::all_sessions(&client, false))
+        let listing = tokio::time::timeout(limit, machines::all_sessions(&client, Reach::Brief))
             .await
             .map_err(|_| anyhow!("no answer within {limit:?}"))??;
-        Ok(listing.sessions)
+        Ok(listing)
     }
 
     /// The environments a machine can start in.
@@ -474,6 +541,12 @@ fn starts(file: &CloudFile, listed: &Listed, account_uuid: &str, now_ms: i64) ->
         }
     }
     count
+}
+
+/// The time under `key`, in epoch milliseconds.
+fn time_at(body: &Value, key: &str) -> Option<i64> {
+    let at = OffsetDateTime::parse(body[key].as_str()?, &Rfc3339).ok()?;
+    Some((at.unix_timestamp_nanos() / 1_000_000) as i64)
 }
 
 /// The array under `key`, or nothing.

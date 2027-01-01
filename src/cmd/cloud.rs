@@ -28,8 +28,8 @@ enum CloudAction {
     /// List the open cloud machines of every account, newest activity first, and
     /// whether the helpers they started still run.
     ///
-    /// The STATE column: `waiting for a place` runs nothing yet, because its account
-    /// has too many machines at work. `working` is the main thread. `helpers running`
+    /// The STATE column: `waiting for a place` runs nothing yet, because its
+    /// organization has too many machines at work. `working` is the main thread. `helpers running`
     /// means the main thread rests and subagents or background commands go on.
     /// `finished` means that none do. `--json` adds `helpers_running`, how many, and
     /// `last_said`, and reads each open machine's log for them. `tcr cloud wait ID`
@@ -42,7 +42,7 @@ enum CloudAction {
     /// Print what a machine has done, one line an event, and its final answer.
     Log(LogArgs),
     /// Send a machine a message. An idle one wakes, with its files and history. Exit
-    /// code 12 means the account has too many machines at work and the message did not
+    /// code 12 means its organization has too many machines at work and the message did not
     /// run: send it again later.
     Send(SendArgs),
     /// Wait until machines are finished, the helpers they started included, and print

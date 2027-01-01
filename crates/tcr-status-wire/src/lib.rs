@@ -408,6 +408,9 @@ pub struct CloudUse {
     pub open: u64,
     /// How many logins answered. The counts cover these only.
     pub accounts: u64,
+    /// Whether `open` is the least there can be: machines quiet for days were not counted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
     /// Why the other logins are not counted. With `accounts` at 0, nothing is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,

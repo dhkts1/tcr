@@ -1,6 +1,6 @@
 //! `tcr cloud wait`: block until machines are finished, helpers included.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -39,6 +39,8 @@ impl Cloud {
             .map(|(id, login)| (login.clone(), id.clone()))
             .collect();
         let mut fleet = fleet;
+        // Right after a message a machine can still show the failure it is to recover from.
+        let mut failed_before: BTreeSet<CloudId> = BTreeSet::new();
         loop {
             // A sign-in that is gone does not come back by waiting; anything else may.
             if let Some(at) = fleet.failures.iter().position(|(login, why)| {
@@ -65,6 +67,7 @@ impl Cloud {
                 .machines
                 .iter()
                 .filter(|m| watched.contains_key(&m.id) && m.state.code().is_some())
+                .filter(|m| m.state != State::Failed || failed_before.contains(&m.id))
                 .collect();
             if settled.len() == watched.len() || (any && !settled.is_empty()) {
                 return report(&settled, fleet.notes(), any, json);
@@ -90,6 +93,12 @@ impl Cloud {
                     ),
                 ));
             }
+            failed_before = fleet
+                .machines
+                .iter()
+                .filter(|m| m.state == State::Failed)
+                .map(|m| m.id.clone())
+                .collect();
             tokio::time::sleep(self.wait_poll.min(left)).await;
             fleet = Fleet::default();
             self.look_up(&asked, &mut fleet).await;

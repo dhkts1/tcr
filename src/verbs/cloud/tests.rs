@@ -1734,6 +1734,7 @@ async fn two_logins_of_one_person_share_one_limit_and_one_count() {
     let mut file = CloudFile::default();
     file.starts.push(crate::stores::cloud::Start {
         account_uuid: "a".to_string(),
+        login: "alice".to_string(),
         at_ms: 1000,
         machine: None,
     });

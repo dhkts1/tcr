@@ -469,6 +469,7 @@ fn the_cloud_line_never_passes_a_failure_off_as_zero() {
         working: 3,
         open: 5,
         accounts,
+        partial: false,
         error: error.map(str::to_string),
     };
     assert_eq!(

@@ -286,8 +286,11 @@ pub(super) fn cloud_line(cloud: &tcr_status_wire::CloudUse) -> String {
     let plural = if cloud.accounts == 1 { "" } else { "s" };
     let missing = why.map_or_default(|why| format!("; not counted: {why}"));
     format!(
-        "cloud  {} working, {} open on {} account{plural}{missing}",
-        cloud.working, cloud.open, cloud.accounts
+        "cloud  {} working, {}{} open on {} account{plural}{missing}",
+        cloud.working,
+        cloud.open,
+        if cloud.partial { "+" } else { "" },
+        cloud.accounts
     )
 }
 
