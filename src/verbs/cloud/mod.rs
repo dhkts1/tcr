@@ -364,10 +364,10 @@ impl Cloud {
         let Some(client) = self.fresh_client(file, login)? else {
             bail!("its sign-in needs renewing, which `tcr cloud machines` does");
         };
-        let listing = tokio::time::timeout(limit, machines::all_sessions(&client, Reach::Brief))
+        tokio::time::timeout(limit, machines::all_sessions(&client, Reach::Brief))
             .await
-            .map_err(|_| anyhow!("no answer within {limit:?}"))??;
-        Ok(listing)
+            .map_err(|_| anyhow!("no answer within {limit:?}"))?
+            .map_err(anyhow::Error::from)
     }
 
     /// The environments a machine can start in.

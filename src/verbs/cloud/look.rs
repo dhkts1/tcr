@@ -80,10 +80,10 @@ impl Cloud {
             for (machine, look) in some.iter_mut().zip(looks) {
                 match look {
                     Ok(look) => {
-                        if let Some(task) = look.task.clone()
-                            && machine.learn_task(&task)
+                        if let Some(task) = &look.task
+                            && machine.learn_task(task)
                         {
-                            tasks.push((machine.id.to_string(), task));
+                            tasks.push((machine.id.to_string(), task.clone()));
                         }
                         if let Some(refusal) = look.not_run {
                             no_place.push((machine.login.clone(), refusal));
@@ -114,12 +114,10 @@ impl Cloud {
             let found = join_all(some.iter().map(|m| self.find_task(&m.login, &m.id))).await;
             for (machine, task) in some.iter_mut().zip(found) {
                 match task {
-                    Ok(Some(task)) => {
-                        if machine.learn_task(&task) {
-                            tasks.push((machine.id.to_string(), task));
-                        }
-                    }
-                    Ok(None) => {}
+                    Ok(task) => tasks.extend(
+                        task.filter(|task| machine.learn_task(task))
+                            .map(|task| (machine.id.to_string(), task)),
+                    ),
                     Err(why) => tracing::warn!(
                         error = %why, machine = %machine.id, "its task could not be read"
                     ),
