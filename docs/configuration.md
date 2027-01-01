@@ -306,6 +306,7 @@ relay or a peer, and an `x-api-key` equal to the key is treated like one equal t
 | `accessToken` | string | n/a | **yes** | the OAuth access token |
 | `refreshToken` | string | absent | no | used to mint a new access token before expiry — absent means the account cannot refresh itself, see below |
 | `expiresAt` | i64 | absent | no | access-token expiry as **epoch milliseconds** |
+| `loginTerms` | object | absent | no | written by `tcr login`, with the credential it belongs to: `scopes`, what the login may do, and `endsAt`, when it ends for good as epoch milliseconds. `tcr cloud` uses the login when the scopes hold `user:sessions:claude_code`. Near `endsAt` tcr does not try a renewal. A later login replaces both |
 | `priority` | i64 | absent → `0` | no | rotation order, **lower value = preferred** |
 | `switchThreshold` | float | absent → the global value | no | per-account override of the top-level threshold |
 | `disabled` | bool | absent → `false` | no | held out of rotation; this is the key `tcr disable` writes |
