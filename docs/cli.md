@@ -1499,11 +1499,11 @@ tcr cloud close ID...
 |---|---|
 | `login` | sign an account in through the browser. Separate from `tcr login`: these calls need a scope a pool login does not have. Signing in again replaces that account's sign-in, and its pool login keeps working |
 | `accounts` | each account's machines working (main threads) and open, its starts in the past hour, and when its limit ends |
-| `machines` | the open machines of every account, newest activity first. `--all` adds the closed ones. An account that does not answer is named under the table and the exit code is not 0 |
+| `machines` | the open machines of every account, newest activity first, each with its state. `--all` adds the closed ones and the old ones, below. An account that does not answer is named under the table and the exit code is not 0 |
 | `start "task"` (or `run`) | start a machine, with the repositories of each `--repo`. `--wait` waits when every account is at its limit, for at most `--max-wait` (2h), `--launcher ID` uses that launcher |
 | `log ID` | one line an event, then the final answer. `--follow` prints until the turn ends or the machine is closed or fails, `--limit N` reads that many events (100) |
-| `send ID "text"` | give a machine a message; an idle one wakes with its files and history. `--file F` sends one message a line, each an id, a tab and the text (`-` is standard input), and prints one result a line |
-| `wait ID...` | block until all of them, or with `--any` the first, are finished, then print what each said last. `--timeout` takes `90s` or `1h30m` (30m). One that fails, is closed or needs an answer ends its own wait too |
+| `send ID "text"` | give a machine a message; an idle one wakes with its files and history. `--file F` sends one message a line, each an id, a tab and the text (`-` is standard input), and prints one result a line. It looks up to 10 seconds whether the message was dropped (exit code 12) |
+| `wait ID...` | block until all of them, or with `--any` the first, are finished, helpers included, then print what each said last. `--timeout` takes `90s` or `1h30m` (30m). One that fails, is closed, needs an answer or had its message dropped ends its own wait too |
 | `stop ID` | interrupt the current work. It says stopped only when the machine confirms it, within 30 seconds |
 | `close ID...`, `close --idle` | close machines. `--idle` takes every finished one, shows them and asks; `--yes` does not ask. Each is looked at again just before it is closed, and left open when it has woken |
 | `environments` | the environments an account can start machines in |
@@ -1513,22 +1513,43 @@ tcr cloud close ID...
 `login`, `accounts`, `stop` and `close` takes `--json`.
 
 **An ID** is a whole one (`cse_…` or `session_…`), a claude.ai/code link, or the start of one. A
-start that fits several machines is refused with the list. `send`, `stop`, `close` and `wait` refuse
+start that fits several machines is refused with the list. A whole id is asked for by itself; the
+start of one needs the lists below. `send`, `stop`, `close` and `wait` refuse
 a session that runs on somebody's own computer under Remote Control.
 
-**States** are `working`, `helpers running`, `finished`, `needs an answer`, `failed` and `closed`. An idle
-main thread is not a finished machine, because subagents and background commands go on without
-it. `idle (helpers unknown)` means the events tcr read do not settle it; neither `wait` nor
-`close --idle` takes that for finished.
+**What is listed.** Anthropic's plain session list leaves out every machine a launcher started, so
+tcr asks for the list of each launcher of an account as well: one request for the launchers, and at
+least one for each of them and one for the plain list. The plain list is mostly Remote Control
+sessions, newest activity first, so it is read only back to those quiet for 3 days. An older
+machine that no launcher started, which means one from the website, is then missing, and a line
+under the output says that the list was cut. `machines --all` reads the whole list, up to 2,000
+sessions.
+
+**States**, and how to learn whether helpers run:
+
+| state | meaning |
+|---|---|
+| `waiting for a place` | the account has too many machines at work; this one runs nothing yet |
+| `working` | the main thread works |
+| `helpers running` | the main thread rests, and subagents or background commands it started go on |
+| `finished` | the main thread rests and no helper runs |
+| `message not run` | the newest message was dropped, because the account had too many machines at work. Send it again later. Seen by `wait`, `log` and `machines --json`, which read the log; the table shows such a machine as Anthropic does |
+| `needs an answer`, `failed`, `closed` | as they say |
+| `idle (helpers unknown)` | the main thread rests and the rest is not settled |
+
+They come from Anthropic's list. Before `wait` calls a machine finished, and before `close --idle`
+closes one, tcr also reads its log, and a helper that is still out there keeps it `helpers running`.
+Where the two disagree the machine counts as at work.
 
 `machines --json` prints an array of `{id, account, launcher, created, last_event, state,
-helpers_running, last_said, started_by, task}`. `helpers_running` is `null` when it is not known,
-`last_said` is cut to 200 characters, and `started_by` is `tcr` or `elsewhere`.
+helpers_running, last_said, started_by, task}`, and reads the log of each open machine for it.
+`helpers_running` is `null` when it is not known, `last_said` is cut to 200 characters, and
+`started_by` is `tcr` or `elsewhere`.
 
 ### Which account a start takes
 
-The one with the fewest starts in the past hour, counted from its session list, so machines
-started on claude.ai or by another tool count too. Two organizations of one person share one
+The one with the fewest starts in the past hour: the machines its launchers' lists show, whoever
+fired them, and the starts tcr recorded, each once. Two organizations of one person share one
 count. Anthropic allows 30 starts an hour from one launcher and 100 from one account. An account
 that answers 429 is left alone until the time it names plus 90 seconds, and the next one is tried.
 An account that does not answer, or cannot start one, is passed over and named. A start that Anthropic
@@ -1548,7 +1569,7 @@ and never starts a launcher that has one.
 | 2 | the command line does not parse |
 | 10 | the machine is closed, or there is none |
 | 11 | the machine is busy: `wait` ran out of time or it needs an answer, or a `stop` was not confirmed |
-| 12 | every account is at its start limit |
+| 12 | every account is at its start limit, or a message did not run because the account has too many machines at work (`send`, `wait`, `log --follow`): try again later |
 | 13 | no such cloud login, or Anthropic refuses it: run `tcr cloud login` |
 
 ### Files

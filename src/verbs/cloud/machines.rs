@@ -1,22 +1,25 @@
 //! Machines: `tcr cloud machines`, `send`, `stop` and `close`, and finding the one an id means.
 //!
-//! An account's session list also holds sessions that run on somebody's own computer under
-//! Remote Control. Only a row whose `environment_kind` is [`CLOUD_KIND`] is a machine: the table
-//! leaves the others out, and `send`, `stop` and `close` refuse them.
+//! Anthropic's plain session list leaves out every session that a launcher started, and says
+//! nothing about it. So an account's machines are the lists of each of its launchers together with
+//! the plain one ([`all_sessions`]). The plain one is mostly sessions that run on somebody's own
+//! computer under Remote Control. Only a row whose `environment_kind` is [`CLOUD_KIND`] is a
+//! machine: the table leaves the others out, and `send`, `stop` and `close` refuse them.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::str::FromStr;
 
 use anyhow::{anyhow, bail};
-use futures::future::join_all;
+use futures::future::{join_all, try_join};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::time::Instant;
 
-use super::look::{GLANCE, Look, THOROUGH, Turn, next_page};
+use super::log::not_run;
+use super::look::{AT_ONCE, GLANCE, Look, THOROUGH, Turn, next_page};
 use super::{
-    BUSY, Cloud, GONE, Reply, about_machine, coded, exit_code, id_at, length, list, one_line, row,
-    shared_code, table,
+    AT_LIMIT, BUSY, Cloud, GONE, Reply, about_machine, coded, exit_code, id_at, length, list,
+    one_line, row, shared_code, table,
 };
 use crate::clients::cloud::{CloudClient, CloudError, CloudId};
 use crate::stores::cloud::{Action, Outcome, START_WINDOW_MS, StartedMachine};
@@ -24,14 +27,30 @@ use crate::stores::cloud::{Action, Outcome, START_WINDOW_MS, StartedMachine};
 /// `environment_kind` of a session on Anthropic's machines. Remote Control says `bridge`.
 const CLOUD_KIND: &str = "anthropic_cloud";
 
-/// The session list is read at most this many pages deep: 2,000 sessions an account.
+/// One list is read at most this many pages deep: 2,000 sessions.
 const MAX_PAGES: usize = 20;
+
+const MAX_SESSIONS: usize = MAX_PAGES * 100;
+
+/// The plain list is read back to sessions quiet for this many days, unless all are asked for. It
+/// is sorted by last activity, and most of it is old Remote Control sessions.
+const QUIET_DAYS: i64 = 3;
+
+/// Launchers of one account whose lists are read at the same time.
+const LISTS_AT_ONCE: usize = 10;
+
+/// What to say of a message that was dropped for want of a place.
+pub(super) const TOO_MANY_HELP: &str = "the account has too many machines at work at once. Send \
+    it again in a few minutes";
 
 /// Messages of one `send --file` on their way at the same time.
 const SENDS_AT_ONCE: usize = 4;
 
 /// The longest `last_said` of `tcr cloud machines --json`.
 const SAID_CHARS: usize = 200;
+
+/// The length of a whole id, without its prefix.
+const WHOLE_ID_CHARS: usize = 24;
 
 /// The fewest characters of an id the table shows.
 const SHORT_ID_CHARS: usize = 8;
@@ -66,6 +85,10 @@ impl MachineId {
     pub(super) fn as_api_id(&self) -> String {
         format!("cse_{}", self.0)
     }
+
+    const fn is_whole(&self) -> bool {
+        self.0.len() >= WHOLE_ID_CHARS
+    }
 }
 
 /// An id without `cse_` or `session_`.
@@ -83,11 +106,15 @@ pub(super) fn link(id: &CloudId) -> String {
 /// What a machine is doing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum State {
+    /// Started or woken while the account had too many machines at work: it runs nothing yet.
+    Waiting,
     Working,
     /// The main thread rests, and helpers it started still run.
     HelpersRunning,
     /// The turn has ended and no helper runs.
     Finished,
+    /// Its newest message was dropped, because the account had too many machines at work.
+    NotRun,
     /// The main thread rests, and whether helpers run is not known. Never taken for finished.
     Idle,
     NeedsAnswer,
@@ -98,8 +125,9 @@ pub(super) enum State {
 }
 
 impl State {
-    /// From the service's own `status`, `worker_status` and `status_bucket`, which never say that
-    /// a machine is finished ([`super::look`]).
+    /// From the service's own `status`, `worker_status` and `status_bucket`. The worker's is the
+    /// main thread's alone; the bucket is `working` while helpers run and `review_ready` once all
+    /// is done. [`Machine::settle`] holds that against the events where it matters.
     pub(super) fn read(session: &Value) -> Self {
         let [status, worker, bucket] =
             ["status", "worker_status", "status_bucket"].map(|key| session[key].as_str());
@@ -117,6 +145,12 @@ impl State {
             Self::Working
         } else if any(&["failed", "error"]) {
             Self::Failed
+        } else if bucket == Some("working") && worker.is_some_and(is_unspecified) {
+            Self::Waiting
+        } else if bucket == Some("working") && worker == Some("idle") {
+            Self::HelpersRunning
+        } else if bucket == Some("review_ready") && worker == Some("idle") {
+            Self::Finished
         } else if any(&["idle", "completed", "review_ready"]) {
             Self::Idle
         } else if any(&["running", "working", "pending", "starting"]) {
@@ -129,9 +163,11 @@ impl State {
 
     pub(super) fn words(&self) -> String {
         match self {
+            Self::Waiting => "waiting for a place".to_string(),
             Self::Working => "working".to_string(),
             Self::HelpersRunning => "helpers running".to_string(),
             Self::Finished => "finished".to_string(),
+            Self::NotRun => "message not run".to_string(),
             Self::Idle => "idle (helpers unknown)".to_string(),
             Self::NeedsAnswer => "needs an answer".to_string(),
             Self::Failed => "failed".to_string(),
@@ -140,6 +176,17 @@ impl State {
             Self::Unknown(words) => format!("unknown ({words})"),
         }
     }
+}
+
+/// Whether `worker_status` says only that no worker has reported.
+fn is_unspecified(worker: &str) -> bool {
+    matches!(worker, "WORKER_STATUS_UNSPECIFIED" | "unspecified")
+}
+
+/// The time under `key`, in epoch milliseconds.
+fn time_at(session: &Value, key: &str) -> Option<i64> {
+    let at = OffsetDateTime::parse(session[key].as_str()?, &Rfc3339).ok()?;
+    Some((at.unix_timestamp_nanos() / 1_000_000) as i64)
 }
 
 /// One session of one login.
@@ -164,10 +211,6 @@ pub(super) struct Machine {
 impl Machine {
     /// `started` is what tcr remembers of it, when tcr started it.
     fn read(login: &str, started: Option<&StartedMachine>, raw: &Value) -> Option<Self> {
-        let time = |key: &str| {
-            let at = OffsetDateTime::parse(raw[key].as_str()?, &Rfc3339).ok()?;
-            Some((at.unix_timestamp_nanos() / 1_000_000) as i64)
-        };
         Some(Self {
             login: login.to_string(),
             id: id_at(raw, "id")?,
@@ -179,8 +222,8 @@ impl Machine {
                 .or_else(|| raw["title"].as_str())
                 .unwrap_or("-")
                 .to_string(),
-            created_ms: time("created_at"),
-            last_ms: time("last_event_at").or_else(|| time("created_at")),
+            created_ms: time_at(raw, "created_at"),
+            last_ms: time_at(raw, "last_event_at").or_else(|| time_at(raw, "created_at")),
             helpers: None,
             said: None,
             launcher: raw["trigger_id"]
@@ -191,19 +234,35 @@ impl Machine {
         })
     }
 
-    /// Take in what its events say.
+    /// Take in what its events say. Where they and the service disagree, the one that has the
+    /// machine at work is believed: a finished machine may be closed.
     pub(super) fn settle(&mut self, look: Look) {
-        if self.state == State::Idle {
-            self.state = match (look.turn, look.helpers) {
-                // A message just sent is in the log before the list says the machine woke.
-                (Turn::Asked, _) => State::Working,
-                (_, Some(1..)) => State::HelpersRunning,
-                (Turn::Ended, Some(0)) => State::Finished,
-                _ => State::Idle,
-            };
+        let state = match (&self.state, look.turn, look.helpers) {
+            (State::Closed | State::Working, ..) => None,
+            _ if look.not_run => Some(State::NotRun),
+            // A message just sent is in the log before the list says the machine woke.
+            (State::Idle | State::Finished | State::HelpersRunning, Turn::Asked, _) => {
+                Some(State::Working)
+            }
+            (State::Idle | State::Finished, _, Some(1..)) => Some(State::HelpersRunning),
+            (State::Idle, Turn::Ended, Some(0)) => Some(State::Finished),
+            _ => None,
+        };
+        if let Some(state) = state {
+            self.state = state;
         }
-        self.helpers = look.helpers;
+        // Where the service says that helpers run, a log that shows none has not shown them yet.
+        self.helpers = look
+            .helpers
+            .filter(|count| *count > 0 || self.state != State::HelpersRunning);
         self.said = look.said;
+    }
+
+    /// Its events could not be read, so nothing bears out that it is finished.
+    pub(super) fn doubt(&mut self) {
+        if self.state == State::Finished {
+            self.state = State::Idle;
+        }
     }
 
     /// One object of `tcr cloud machines --json`.
@@ -258,24 +317,65 @@ impl Machine {
 pub(super) struct Count {
     pub(super) working: usize,
     pub(super) open: usize,
-    /// Created in the past hour, by tcr or by anything else.
-    pub(super) recent: usize,
 }
 
-/// What each login's session list said.
+/// What a login's lists left out.
+struct Cut {
+    what: String,
+    /// Whether machines that a launcher started are among it.
+    launchers: bool,
+}
+
+impl Cut {
+    fn plain(end: &End) -> Option<Self> {
+        let what = match end {
+            End::Whole => return None,
+            End::Quiet => format!(
+                "sessions that no launcher started and that were quiet for more than {QUIET_DAYS} \
+                 days were not read; `tcr cloud machines --all` reads them"
+            ),
+            End::Full => format!(
+                "only the newest {MAX_SESSIONS} sessions that no launcher started were read"
+            ),
+        };
+        Some(Self {
+            what,
+            launchers: false,
+        })
+    }
+
+    fn of_launcher(end: &End, launcher: &CloudId) -> Option<Self> {
+        (!matches!(end, End::Whole)).then(|| Self {
+            what: format!(
+                "only the newest {MAX_SESSIONS} machines of launcher {launcher} were read"
+            ),
+            launchers: true,
+        })
+    }
+}
+
+/// The sessions of one login, and what was not read of them.
+#[derive(Default)]
+pub(super) struct Listing {
+    pub(super) sessions: Vec<Value>,
+    cuts: Vec<Cut>,
+}
+
+/// What each login's session lists said.
+#[derive(Default)]
 pub(super) struct Fleet {
     pub(super) machines: Vec<Machine>,
     /// Logins that did not answer, with the reason.
     pub(super) failures: Vec<(String, anyhow::Error)>,
     /// Machines whose events could not be read, as [`Machine::named`] names them.
     pub(super) unread: Vec<(String, anyhow::Error)>,
-    /// Logins with more sessions than [`MAX_PAGES`] holds.
-    cut: Vec<String>,
+    /// What was not read, by login.
+    cuts: Vec<(String, Cut)>,
 }
 
 impl Fleet {
     /// The cloud machines of `login`.
-    pub(super) fn count(&self, login: &str, now_ms: i64) -> Count {
+    pub(super) fn count(&self, login: &str) -> Count {
         let mut count = Count::default();
         for machine in &self.machines {
             if machine.login != login || !machine.is_cloud {
@@ -283,13 +383,18 @@ impl Fleet {
             }
             count.working += usize::from(machine.state == State::Working);
             count.open += usize::from(machine.state != State::Closed);
-            count.recent += usize::from(
-                machine
-                    .created_ms
-                    .is_some_and(|at| at > now_ms - START_WINDOW_MS),
-            );
         }
         count
+    }
+
+    /// When each machine was created that a launcher of `login` started in the past hour, by id.
+    pub(super) fn launched(&self, login: &str, now_ms: i64) -> BTreeMap<String, i64> {
+        self.machines
+            .iter()
+            .filter(|m| m.login == login && m.launcher.is_some())
+            .filter_map(|m| Some((m.id.to_string(), m.created_ms?)))
+            .filter(|(_, at)| *at > now_ms - START_WINDOW_MS)
+            .collect()
     }
 
     /// The one session `id` means. A whole id wins over being the start of another.
@@ -316,11 +421,18 @@ impl Fleet {
                 ),
             ));
         }
-        if let (Some(login), 0 | 1) = (self.cut.first(), starting.len()) {
+        // What a plain list leaves out was not started by a launcher and is old, so it does not
+        // stand in the way of a machine that was found.
+        let doubt = self.cuts.iter().find(|(_, cut)| match starting.len() {
+            0 => true,
+            1 => cut.launchers,
+            _ => false,
+        });
+        if let Some((login, cut)) = doubt {
             bail!(
-                "'{}' cannot be settled: {login} has more sessions than were read; give the whole \
-                 id of one of its newest",
-                id.0
+                "'{}' cannot be settled: on {login}, {}. A whole id is found without the list",
+                id.0,
+                cut.what
             );
         }
         match starting.as_slice() {
@@ -359,34 +471,31 @@ impl Fleet {
             .iter()
             .map(|(machine, why)| format!("{machine}: its events were not read: {why:#}"));
         let cut = self
-            .cut
+            .cuts
             .iter()
-            .map(|login| format!("{login}: has more sessions than were read"));
+            .map(|(login, cut)| format!("{login}: {}", cut.what));
         failed.chain(unread).chain(cut).collect()
     }
 }
 
 impl Cloud {
-    /// The session lists of `logins`, fetched at the same time.
-    pub(super) async fn fleet(&self, logins: Vec<String>) -> anyhow::Result<Fleet> {
+    /// The sessions of `logins`, fetched at the same time. Without `all`, the old ones that no
+    /// launcher started are left out.
+    pub(super) async fn fleet(&self, logins: Vec<String>, all: bool) -> anyhow::Result<Fleet> {
         let started = self.store.read()?.machines;
-        let answers = join_all(logins.iter().map(|login| self.sessions_of(login))).await;
-        let mut fleet = Fleet {
-            machines: Vec::new(),
-            failures: Vec::new(),
-            unread: Vec::new(),
-            cut: Vec::new(),
-        };
+        let answers = join_all(logins.iter().map(|login| self.sessions_of(login, all))).await;
+        let mut fleet = Fleet::default();
         for (login, answer) in logins.into_iter().zip(answers) {
             match answer {
-                Ok((rows, whole)) => {
-                    fleet.machines.extend(rows.iter().filter_map(|raw| {
-                        let started = raw["id"].as_str().and_then(|id| started.get(id));
-                        Machine::read(&login, started, raw)
-                    }));
-                    if !whole {
-                        fleet.cut.push(login);
-                    }
+                Ok(listing) => {
+                    fleet
+                        .machines
+                        .extend(listing.sessions.iter().filter_map(|raw| {
+                            let started = raw["id"].as_str().and_then(|id| started.get(id));
+                            Machine::read(&login, started, raw)
+                        }));
+                    let cuts = listing.cuts.into_iter().map(|cut| (login.clone(), cut));
+                    fleet.cuts.extend(cuts);
                 }
                 Err(why) => fleet.failures.push((login, why)),
             }
@@ -394,42 +503,100 @@ impl Cloud {
         Ok(fleet)
     }
 
-    async fn sessions_of(&self, login: &str) -> anyhow::Result<(Vec<Value>, bool)> {
+    async fn sessions_of(&self, login: &str, all: bool) -> anyhow::Result<Listing> {
         let client = self.client_for(login).await?;
-        Ok(all_sessions(&client).await?)
+        Ok(all_sessions(&client, all).await?)
     }
 
-    /// The lists that can hold `ids`: one login's when it is named or known to have started them
-    /// all, else every login's.
+    /// Machine `id` of `login` as it is now, without any list, or `None` when `login` has none
+    /// such.
+    pub(super) async fn machine_at(
+        &self,
+        login: &str,
+        id: &CloudId,
+    ) -> anyhow::Result<Option<Machine>> {
+        let client = self.client_for(login).await?;
+        let body = match client.get(&format!("/v1/code/sessions/{id}")).await {
+            Ok(body) => body,
+            Err(CloudError::Refused { status: 404, .. }) => return Ok(None),
+            Err(why) => return Err(why.into()),
+        };
+        // What a list gives as a row lies one level down here.
+        let mut session = body.get("response_shape").unwrap_or(&body).clone();
+        if !session.is_object() {
+            bail!("Anthropic's answer about {id} does not read as a session");
+        }
+        session["id"] = json!(id.as_str());
+        let started = self.store.read()?.machines;
+        Ok(Machine::read(login, started.get(id.as_str()), &session))
+    }
+
+    /// Ask each login in `asked` for the machine beside it and add what is there to `fleet`.
+    pub(super) async fn look_up(&self, asked: &[(String, CloudId)], fleet: &mut Fleet) {
+        for some in asked.chunks(AT_ONCE) {
+            let answers = join_all(some.iter().map(|(login, id)| self.machine_at(login, id))).await;
+            for ((login, id), answer) in some.iter().zip(answers) {
+                match answer {
+                    Ok(Some(machine)) if !fleet.machines.iter().any(|m| m.id == *id) => {
+                        fleet.machines.push(machine);
+                    }
+                    Ok(_) => {}
+                    Err(why) => {
+                        if !fleet.failures.iter().any(|(silent, _)| silent == login) {
+                            fleet.failures.push((login.clone(), why));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// What can hold `ids`. A whole id is asked for by itself, of the login known to have started
+    /// it or else of every login. Only the start of an id needs the lists.
     pub(super) async fn fleet_for(
         &self,
         ids: &[MachineId],
         account: Option<&str>,
     ) -> anyhow::Result<Fleet> {
         let file = self.store.read()?;
-        let owners: Option<HashSet<&str>> = ids
-            .iter()
-            .map(|id| {
-                let owner = file.machines.get(&id.as_api_id())?;
-                file.login(&owner.login).ok().map(|l| l.name.as_str())
-            })
-            .collect();
-        let logins = match owners {
-            Some(owners) if account.is_none() => owners.into_iter().map(str::to_string).collect(),
-            _ => self.logins(account)?,
+        let logins = self.logins(account)?;
+        let mut asked = Vec::new();
+        let mut needs_lists = false;
+        for id in ids {
+            let full = id.as_api_id();
+            let started = file.machines.get(&full);
+            if started.is_none() && !id.is_whole() {
+                needs_lists = true;
+                continue;
+            }
+            let full: CloudId = full.parse().map_err(|why: String| anyhow!(why))?;
+            let owner = started
+                .filter(|_| account.is_none())
+                .and_then(|started| file.login(&started.login).ok());
+            match owner {
+                Some(owner) => asked.push((owner.name.clone(), full)),
+                None => asked.extend(logins.iter().map(|login| (login.clone(), full.clone()))),
+            }
+        }
+        let mut fleet = if needs_lists {
+            self.fleet(logins, false).await?
+        } else {
+            Fleet::default()
         };
-        self.fleet(logins).await
+        self.look_up(&asked, &mut fleet).await;
+        Ok(fleet)
     }
 
-    /// `tcr cloud machines`: one table over the logins, newest activity first. Each open machine
-    /// costs one small read beside the lists.
+    /// `tcr cloud machines`: one table over the logins, newest activity first. The lists say all
+    /// the table shows, but for a machine whose bucket is not known. With `json` each open machine
+    /// costs one small read more, for its helpers and its last words.
     pub async fn machines(
         &self,
         account: Option<&str>,
         all: bool,
         json: bool,
     ) -> anyhow::Result<Reply> {
-        let mut fleet = self.fleet(self.logins(account)?).await?;
+        let mut fleet = self.fleet(self.logins(account)?, all).await?;
         let ids: Vec<String> = fleet
             .machines
             .iter()
@@ -439,8 +606,10 @@ impl Cloud {
             .machines
             .retain(|m| m.is_cloud && (all || m.state != State::Closed));
         fleet.machines.sort_by_key(|m| std::cmp::Reverse(m.last_ms));
-        self.look_at(&mut fleet, GLANCE, |m| m.state != State::Closed)
-            .await;
+        self.look_at(&mut fleet, GLANCE, |m| {
+            m.state == State::Idle || (json && m.state != State::Closed)
+        })
+        .await;
         let out = if json {
             let rows: Vec<Value> = fleet.machines.iter().map(Machine::to_json).collect();
             serde_json::to_string_pretty(&rows)?
@@ -490,22 +659,39 @@ impl Cloud {
         let fleet = self.fleet_for(std::slice::from_ref(id), account).await?;
         let machine = fleet.pick(id)?;
         machine.open_cloud("send to")?;
-        let sent = self.send_to(machine, text).await;
+        let sent = match self.send_to(machine, text).await {
+            Ok(body) => {
+                let deadline = Instant::now() + self.send_wait;
+                let begun = self.begun(machine, &body, deadline).await;
+                begun.map(|begun| (body, begun))
+            }
+            Err(why) => Err(why),
+        };
         self.note_action(Action::Send, machine, &sent).await;
-        let body = sent?;
-        if json {
-            return Reply::json(&body);
+        let (body, begun) = sent?;
+        let mut reply = if json {
+            Reply::json(&body)?
+        } else {
+            Reply::of(format!(
+                "Sent to {}.\nFollow it: tcr cloud log {} --follow",
+                machine.named(),
+                machine.id
+            ))
+        };
+        if !begun {
+            reply.notes.push(
+                "It has not begun to work on it yet. If the account has too many machines at \
+                 work, `tcr cloud wait` and `tcr cloud log --follow` say so."
+                    .to_string(),
+            );
         }
-        Ok(Reply::of(format!(
-            "Sent to {}.\nFollow it: tcr cloud log {} --follow",
-            machine.named(),
-            machine.id
-        )))
+        Ok(reply)
     }
 
     /// `tcr cloud send --file`: one message a line, `id TAB text`. One result line a message, in
     /// the file's order. A line that does not read refuses the file before anything is sent; a
-    /// machine that refuses its message does not keep the others from theirs.
+    /// machine that refuses its message does not keep the others from theirs. The logs are looked
+    /// at once all are sent, so the whole file waits for its machines once.
     pub async fn send_lines(
         &self,
         lines: &str,
@@ -524,12 +710,30 @@ impl Cloud {
                 bail!("two lines are for {}; nothing was sent", machine.named());
             }
         }
-        let mut results: Vec<anyhow::Result<()>> = Vec::new();
+        let mut posted: Vec<anyhow::Result<(&Machine, Value)>> = Vec::new();
         for some in messages.chunks(SENDS_AT_ONCE) {
             let sends = some
                 .iter()
                 .map(|(id, text)| self.send_picked(&fleet, id, text));
-            results.extend(join_all(sends).await);
+            posted.extend(join_all(sends).await);
+        }
+        let deadline = Instant::now() + self.send_wait;
+        let mut begun: Vec<anyhow::Result<bool>> = Vec::new();
+        for some in posted.chunks(AT_ONCE) {
+            let looks = some.iter().map(|sent| self.begun_if_sent(sent, deadline));
+            begun.extend(join_all(looks).await);
+        }
+        let results: Vec<anyhow::Result<()>> = posted
+            .into_iter()
+            .zip(begun)
+            .map(|(sent, begun)| sent.and_then(|_| begun.map(|_| ())))
+            .collect();
+        for (id, result) in ids.iter().zip(&results) {
+            if let Ok(machine) = fleet.pick(id)
+                && machine.open_cloud("send to").is_ok()
+            {
+                self.note_action(Action::Send, machine, result).await;
+            }
         }
         let code = shared_code(
             results
@@ -564,12 +768,87 @@ impl Cloud {
         })
     }
 
-    async fn send_picked(&self, fleet: &Fleet, id: &MachineId, text: &str) -> anyhow::Result<()> {
+    async fn send_picked<'a>(
+        &self,
+        fleet: &'a Fleet,
+        id: &MachineId,
+        text: &str,
+    ) -> anyhow::Result<(&'a Machine, Value)> {
         let machine = fleet.pick(id)?;
         machine.open_cloud("send to")?;
-        let sent = self.send_to(machine, text).await;
-        self.note_action(Action::Send, machine, &sent).await;
-        sent.map(|_| ())
+        Ok((machine, self.send_to(machine, text).await?))
+    }
+
+    /// [`Self::begun`] for one result of [`Self::send_picked`]. Of a message that was not sent
+    /// there is nothing to learn.
+    async fn begun_if_sent(
+        &self,
+        sent: &anyhow::Result<(&Machine, Value)>,
+        deadline: Instant,
+    ) -> anyhow::Result<bool> {
+        match sent {
+            Ok((machine, body)) => self.begun(machine, body, deadline).await,
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// Whether `machine` has begun on the message that `sent` answers, as far as its log says by
+    /// `deadline`. Anthropic accepts a message for an account with too many machines at work and
+    /// then drops it, which only the log tells: that is the error here.
+    async fn begun(
+        &self,
+        machine: &Machine,
+        sent: &Value,
+        deadline: Instant,
+    ) -> anyhow::Result<bool> {
+        // A machine at work has its place.
+        if matches!(machine.state, State::Working | State::HelpersRunning) {
+            return Ok(true);
+        }
+        let Some(asked_at) = sequence(&sent["results"][0]) else {
+            return Ok(false);
+        };
+        loop {
+            match self.logged_after(machine, asked_at).await {
+                Ok(events) if not_run(&events) => {
+                    return Err(coded(
+                        AT_LIMIT,
+                        format!(
+                            "the message to {} did not run: {TOO_MANY_HELP}",
+                            machine.named()
+                        ),
+                    ));
+                }
+                Ok(events) => {
+                    let begun = |event: &Value| {
+                        matches!(event["event_type"].as_str(), Some("assistant" | "result"))
+                    };
+                    if events.iter().any(begun) {
+                        return Ok(true);
+                    }
+                }
+                // The message is on its way, so a failed look is not a failed send.
+                Err(why) => tracing::warn!(
+                    error = %why, machine = %machine.id,
+                    "could not look whether the machine began on the message"
+                ),
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            tokio::time::sleep(self.poll).await;
+        }
+    }
+
+    /// The events of `machine` after the one numbered `after`, newest first.
+    async fn logged_after(&self, machine: &Machine, after: u64) -> anyhow::Result<Vec<Value>> {
+        let client = self.client_for(&machine.login).await?;
+        let path = format!("/v1/code/sessions/{}/events?limit=50", machine.id);
+        let body = client.get(&path).await?;
+        let newer = list(&body, "data")
+            .iter()
+            .filter(|event| sequence(event).is_some_and(|number| number > after));
+        Ok(newer.cloned().collect())
     }
 
     async fn send_to(&self, machine: &Machine, text: &str) -> anyhow::Result<Value> {
@@ -600,6 +879,7 @@ impl Cloud {
             Ok(_) => Outcome::Ok,
             Err(why) => match why.downcast_ref() {
                 Some(CloudError::Refused { status: 429, .. }) => Outcome::Limited,
+                _ if exit_code(why) == AT_LIMIT => Outcome::Limited,
                 _ => Outcome::Failed,
             },
         };
@@ -695,9 +975,9 @@ impl Cloud {
         account: Option<&str>,
         confirm: impl FnOnce(&str) -> anyhow::Result<bool>,
     ) -> anyhow::Result<Reply> {
-        let mut fleet = self.fleet(self.logins(account)?).await?;
+        let mut fleet = self.fleet(self.logins(account)?, false).await?;
         self.look_at(&mut fleet, THOROUGH, |m| {
-            m.is_cloud && m.state == State::Idle
+            m.is_cloud && matches!(m.state, State::Idle | State::Finished)
         })
         .await;
         let idle: Vec<&Machine> = fleet
@@ -734,14 +1014,13 @@ impl Cloud {
         Ok(())
     }
 
-    /// What `machine` is doing now, from a new list and a thorough look.
-    pub(super) async fn state_now(&self, machine: &Machine) -> anyhow::Result<State> {
-        let mut fleet = self.fleet(vec![machine.login.clone()]).await?;
-        if let Some((_, why)) = fleet.failures.pop() {
-            return Err(why);
-        }
+    /// What `machine` is doing now, from a new answer about it and a thorough look.
+    async fn state_now(&self, machine: &Machine) -> anyhow::Result<State> {
+        let mut fleet = Fleet::default();
+        let now = self.machine_at(&machine.login, &machine.id).await?;
+        fleet.machines.extend(now);
         self.look_at(&mut fleet, THOROUGH, |m| {
-            m.id == machine.id && m.state == State::Idle
+            matches!(m.state, State::Idle | State::Finished)
         })
         .await;
         if let Some((_, why)) = fleet.unread.pop() {
@@ -749,10 +1028,9 @@ impl Cloud {
         }
         fleet
             .machines
-            .into_iter()
-            .find(|m| m.id == machine.id)
+            .pop()
             .map(|m| m.state)
-            .ok_or_else(|| coded(GONE, "it is no longer listed".to_string()))
+            .ok_or_else(|| coded(GONE, "it is no longer there".to_string()))
     }
 
     /// Close each of `machines` that is still finished. The list was shown to a person, who may
@@ -841,26 +1119,99 @@ const fn started_by(machine: &Machine) -> &'static str {
     if machine.ours { "tcr" } else { "elsewhere" }
 }
 
-/// Every session of the account behind `client`, and whether that is all of them.
-pub(super) async fn all_sessions(client: &CloudClient) -> Result<(Vec<Value>, bool), CloudError> {
-    let mut rows = Vec::new();
-    // A session that moves up while the pages are read is on two of them.
+/// The sessions of the account behind `client`, each once: what its launchers started, and the
+/// plain list, which holds the rest. Without `all` the plain list is read back [`QUIET_DAYS`] days.
+pub(super) async fn all_sessions(client: &CloudClient, all: bool) -> Result<Listing, CloudError> {
+    let since = (!all).then(|| crate::now_ms() - QUIET_DAYS * 24 * 60 * 60 * 1000);
+    let (mut listing, (plain, end)) =
+        try_join(launched_sessions(client), read_list(client, "", since)).await?;
+    listing.sessions.extend(plain);
+    listing.cuts.extend(Cut::plain(&end));
+    // A session that moves up while the pages of a list are read is on two of them.
     let mut seen = HashSet::new();
-    let mut cursor = String::new();
-    for _ in 0..MAX_PAGES {
-        let path = format!("/v1/code/sessions?limit=100{cursor}");
-        let body = client.get(&path).await?;
-        for session in list(&body, "data") {
-            if seen.insert(session["id"].to_string()) {
-                rows.push(session.clone());
-            }
-        }
-        match next_page(&body) {
-            Some(next) => cursor = next,
-            None => return Ok((rows, true)),
+    listing
+        .sessions
+        .retain(|session| seen.insert(session["id"].to_string()));
+    Ok(listing)
+}
+
+/// What every launcher of the account started: one list a launcher.
+async fn launched_sessions(client: &CloudClient) -> Result<Listing, CloudError> {
+    let mut listing = Listing::default();
+    let (launchers, whole) = launcher_ids(client).await?;
+    if !whole {
+        listing.cuts.push(Cut {
+            what: "the list of launchers is longer than was read, and the machines of the others \
+                   are missing"
+                .to_string(),
+            launchers: true,
+        });
+    }
+    for some in launchers.chunks(LISTS_AT_ONCE) {
+        let queries: Vec<String> = some.iter().map(|id| format!("&trigger_id={id}")).collect();
+        let lists = join_all(queries.iter().map(|query| read_list(client, query, None))).await;
+        for (launcher, answer) in some.iter().zip(lists) {
+            let (sessions, end) = answer?;
+            listing.sessions.extend(sessions);
+            listing.cuts.extend(Cut::of_launcher(&end, launcher));
         }
     }
-    Ok((rows, false))
+    Ok(listing)
+}
+
+/// The account's launchers, and whether those are all.
+async fn launcher_ids(client: &CloudClient) -> Result<(Vec<CloudId>, bool), CloudError> {
+    let mut ids = Vec::new();
+    let mut cursor = String::new();
+    for _ in 0..MAX_PAGES {
+        let path = format!("/v1/code/triggers?limit=100{cursor}");
+        let body = client.get(&path).await?;
+        ids.extend(list(&body, "data").iter().filter_map(|l| id_at(l, "id")));
+        match next_page(&body) {
+            Some(next) => cursor = next,
+            None => return Ok((ids, body["has_more"] != true)),
+        }
+    }
+    Ok((ids, false))
+}
+
+/// Where the reading of a list ended.
+enum End {
+    /// At its end.
+    Whole,
+    /// At sessions quiet since before the time asked for.
+    Quiet,
+    /// At [`MAX_PAGES`].
+    Full,
+}
+
+/// One session list, newest activity first. With `since_ms` it ends after the first page that
+/// reaches back further. `query` is added to the address.
+async fn read_list(
+    client: &CloudClient,
+    query: &str,
+    since_ms: Option<i64>,
+) -> Result<(Vec<Value>, End), CloudError> {
+    let mut sessions: Vec<Value> = Vec::new();
+    let mut cursor = String::new();
+    for _ in 0..MAX_PAGES {
+        let path = format!("/v1/code/sessions?limit=100{query}{cursor}");
+        let body = client.get(&path).await?;
+        sessions.extend_from_slice(list(&body, "data"));
+        let Some(next) = next_page(&body) else {
+            return Ok((sessions, End::Whole));
+        };
+        cursor = next;
+        let oldest = sessions
+            .last()
+            .and_then(|last| time_at(last, "last_event_at"));
+        if let (Some(since), Some(oldest)) = (since_ms, oldest)
+            && oldest < since
+        {
+            return Ok((sessions, End::Quiet));
+        }
+    }
+    Ok((sessions, End::Full))
 }
 
 /// The cloud machines among `sessions` that are working, and that are open.

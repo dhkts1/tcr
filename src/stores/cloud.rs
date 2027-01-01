@@ -60,6 +60,9 @@ pub struct CloudLogin {
 pub struct Start {
     pub account_uuid: String,
     pub at_ms: i64,
+    /// The machine it brought. `None` while it is being made, and when its answer was lost.
+    #[serde(default)]
+    pub machine: Option<String>,
 }
 
 /// Which login started a machine, and what it was asked to do.
@@ -87,7 +90,8 @@ pub enum Action {
 #[serde(rename_all = "lowercase")]
 pub enum Outcome {
     Ok,
-    /// The launcher or the account was at its hourly limit.
+    /// The launcher or the account was at its hourly limit, or the account had too many machines at
+    /// work.
     #[serde(rename = "429")]
     Limited,
     Failed,
@@ -154,11 +158,14 @@ impl CloudFile {
     }
 
     /// Starts in the past hour by the person `account_uuid` names, over all their logins.
-    pub fn starts_last_hour(&self, account_uuid: &str, now_ms: i64) -> usize {
+    pub fn starts_last_hour(
+        &self,
+        account_uuid: &str,
+        now_ms: i64,
+    ) -> impl Iterator<Item = &Start> {
         self.starts
             .iter()
-            .filter(|s| s.account_uuid == account_uuid && s.at_ms > now_ms - START_WINDOW_MS)
-            .count()
+            .filter(move |s| s.account_uuid == account_uuid && s.at_ms > now_ms - START_WINDOW_MS)
     }
 
     /// When the limit on `key` (an account UUID or a launcher id) ends, if it has not yet.

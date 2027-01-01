@@ -5,7 +5,7 @@
 //! first. One that answers 429 is set aside until the time it named, and the next one is tried,
 //! each once.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::launchers::{Repo, read_launcher};
 use super::{
-    Cloud, Reply, clock, coded, exit_code, id_at, leading_length, listed_starts, machines,
+    Cloud, Listed, Reply, clock, coded, exit_code, id_at, leading_length, listed_starts, machines,
     one_line, shared_code, starts,
 };
 use crate::clients::cloud::{CloudError, CloudId};
@@ -110,13 +110,13 @@ impl Cloud {
         let mut errors: Vec<(String, anyhow::Error)> = Vec::new();
         // With one login there is nothing to choose between.
         let listed = if candidates.len() > 1 {
-            let mut fleet = self.fleet(candidates.clone()).await?;
+            let mut fleet = self.fleet(candidates.clone(), false).await?;
             // An account that does not answer has an unknown number of starts, not none.
             errors.append(&mut fleet.failures);
             candidates.retain(|login| !errors.iter().any(|(failed, _)| failed == login));
             listed_starts(&self.store.read()?, &fleet, crate::now_ms())
         } else {
-            HashMap::new()
+            Listed::new()
         };
         let mut left = candidates;
         let mut notes = Vec::new();
@@ -124,7 +124,7 @@ impl Cloud {
         let mut waits: Vec<(String, i64)> = Vec::new();
         while let Some(reserved) = self.reserve(&mut left, &mut waits, &listed).await? {
             let login = reserved.login.clone();
-            let result = self.try_on(&login, task, &repos, launcher).await;
+            let result = self.try_on(&reserved, task, &repos, launcher).await;
             let (machine, outcome) = match &result {
                 Ok(Try::Started { id, .. }) => (Some(id), Outcome::Ok),
                 Ok(Try::Limited { .. }) => (None, Outcome::Limited),
@@ -207,7 +207,7 @@ impl Cloud {
         &self,
         left: &mut Vec<String>,
         waits: &mut Vec<(String, i64)>,
-        listed: &HashMap<String, usize>,
+        listed: &Listed,
     ) -> anyhow::Result<Option<Reserved>> {
         if left.is_empty() {
             return Ok(None);
@@ -225,6 +225,7 @@ impl Cloud {
             let start = Start {
                 account_uuid,
                 at_ms: now,
+                machine: None,
             };
             left.push(login.clone());
             if best.as_ref().is_none_or(|(fewest, _)| recent < *fewest) {
@@ -251,14 +252,15 @@ impl Cloud {
             .await
     }
 
-    /// Fire the launcher on `login`, and remember the machine or the limit.
+    /// Fire the launcher on the login `reserved` is for, and remember the machine or the limit.
     async fn try_on(
         &self,
-        login: &str,
+        reserved: &Reserved,
         task: &str,
         repos: &BTreeSet<Repo>,
         launcher: Option<&CloudId>,
     ) -> anyhow::Result<Try> {
+        let login = reserved.login.as_str();
         let client = self.client_for(login).await?;
         let launcher = match launcher {
             Some(id) => read_launcher(&client, id).await?,
@@ -286,7 +288,14 @@ impl Cloud {
                 };
                 let saved = self
                     .store
-                    .update(|file| file.machines.insert(id.to_string(), machine))
+                    .update(|file| {
+                        // From here on it is the same start as the machine in the list.
+                        if let Some(start) = file.starts.iter_mut().find(|s| **s == reserved.start)
+                        {
+                            start.machine = Some(id.to_string());
+                        }
+                        file.machines.insert(id.to_string(), machine);
+                    })
                     .await;
                 if let Err(why) = saved {
                     eprintln!("[tcr] warning: {id} runs, but tcr did not note it: {why:#}");

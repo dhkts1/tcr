@@ -1,5 +1,6 @@
-//! What a machine's newest events say that the session list does not: whether its turn ended,
-//! whether helpers still run, and the last thing it said.
+//! What a machine's newest events say that the session list does not: how many helpers still run,
+//! the last thing it said, and whether its newest message was dropped. They also check what the
+//! list does say, before a machine is called finished to `wait` or closed.
 //!
 //! `worker_status: idle` means only that the main thread rests. Subagents and background commands
 //! go on without it, and it wakes when one reports. Claude Code logs a `system` event when such a
@@ -18,7 +19,7 @@ use std::collections::HashSet;
 use futures::future::join_all;
 use serde_json::Value;
 
-use super::log::turn_end;
+use super::log::{not_run, turn_end};
 use super::machines::{Fleet, Machine};
 use super::{Cloud, list};
 use crate::clients::cloud::{CloudClient, CloudError, CloudId};
@@ -30,7 +31,7 @@ pub(super) const GLANCE: usize = 1;
 pub(super) const THOROUGH: usize = 20;
 
 /// Machines read at the same time.
-const AT_ONCE: usize = 8;
+pub(super) const AT_ONCE: usize = 8;
 
 /// Where the newest turn stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,12 +49,14 @@ pub(super) struct Look {
     pub(super) helpers: Option<usize>,
     /// The last text the machine wrote.
     pub(super) said: Option<String>,
+    /// Whether the newest message was dropped for want of a place.
+    pub(super) not_run: bool,
 }
 
 impl Cloud {
     /// Look at each machine of `fleet` that `wanted` picks, up to `pages` deep, and settle its
-    /// state. One that cannot be read keeps the state the list gave it, and the fleet's notes and
-    /// exit code say so.
+    /// state. One that cannot be read keeps the state the list gave it, unless that is finished,
+    /// and the fleet's notes and exit code say so.
     pub(super) async fn look_at(
         &self,
         fleet: &mut Fleet,
@@ -67,7 +70,10 @@ impl Cloud {
             for (machine, look) in some.iter_mut().zip(looks) {
                 match look {
                     Ok(look) => machine.settle(look),
-                    Err(why) => fleet.unread.push((machine.named(), why)),
+                    Err(why) => {
+                        machine.doubt();
+                        fleet.unread.push((machine.named(), why));
+                    }
                 }
             }
         }
@@ -107,6 +113,7 @@ async fn read(client: &CloudClient, id: &CloudId, pages: usize) -> Result<Look, 
         turn,
         helpers,
         said: last_said(&events),
+        not_run: not_run(&events),
     })
 }
 

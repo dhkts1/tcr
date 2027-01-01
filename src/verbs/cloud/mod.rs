@@ -8,7 +8,7 @@
 //! Every verb returns a [`Reply`] and prints nothing, except `log`, which hands over its text as
 //! it arrives because `--follow` runs for as long as the machine does.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::time::Duration;
 
@@ -39,6 +39,9 @@ mod wait;
 pub use launchers::{NewLauncher, Repo};
 pub use machines::MachineId;
 
+/// The longest between a start and the time its machine was created, clocks apart included.
+const START_TAKES_MS: i64 = 2 * 60 * 1000;
+
 /// How long `tcr status` waits for the session lists.
 const STATUS_WAIT: Duration = Duration::from_secs(3);
 
@@ -46,7 +49,8 @@ const STATUS_WAIT: Duration = Duration::from_secs(3);
 const GONE: i32 = 10;
 /// Exit code: the machine was not done, or did not stop, within the time given.
 const BUSY: i32 = 11;
-/// Exit code: every account is at its start limit.
+/// Exit code: every account is at its start limit, or a message was dropped because the account has
+/// too many machines at work.
 const AT_LIMIT: i32 = 12;
 /// Exit code: no such cloud login, or Anthropic refuses it.
 const LOGIN: i32 = 13;
@@ -135,6 +139,8 @@ pub struct Cloud {
     wait_poll: Duration,
     /// How long a stop waits for the machine to confirm it.
     stop_wait: Duration,
+    /// How long a send looks whether its message was dropped.
+    send_wait: Duration,
 }
 
 /// A login whose refresh token Anthropic no longer takes. Its own type because a start that
@@ -161,6 +167,7 @@ impl Cloud {
             poll: Duration::from_secs(2),
             wait_poll: Duration::from_secs(10),
             stop_wait: Duration::from_secs(30),
+            send_wait: Duration::from_secs(10),
         })
     }
 
@@ -192,7 +199,7 @@ impl Cloud {
 
     /// Every login, its machines, its starts in the past hour, and its limit if it is at one.
     pub async fn accounts(&self) -> anyhow::Result<Reply> {
-        let fleet = self.fleet(self.logins(None)?).await?;
+        let fleet = self.fleet(self.logins(None)?, false).await?;
         let file = self.store.read()?;
         let now = crate::now_ms();
         let listed = listed_starts(&file, &fleet, now);
@@ -205,7 +212,7 @@ impl Cloud {
         ])];
         for login in &file.logins {
             let silent = fleet.failures.iter().any(|(name, _)| *name == login.name);
-            let count = fleet.count(&login.name, now);
+            let count = fleet.count(&login.name);
             let shown = |count: usize| {
                 if silent {
                     "?".to_string()
@@ -290,10 +297,10 @@ impl Cloud {
         let Some(client) = self.fresh_client(file, login)? else {
             bail!("its sign-in needs renewing, which `tcr cloud machines` does");
         };
-        let (sessions, _) = tokio::time::timeout(limit, machines::all_sessions(&client))
+        let listing = tokio::time::timeout(limit, machines::all_sessions(&client, false))
             .await
             .map_err(|_| anyhow!("no answer within {limit:?}"))??;
-        Ok(sessions)
+        Ok(listing.sessions)
     }
 
     /// The environments a machine can start in.
@@ -417,27 +424,56 @@ async fn use_of(
     Some(count)
 }
 
-/// Machines each person's logins created in the past hour, by account UUID, from the session
-/// lists: a machine started on claude.ai or by another tool counts like one of tcr's.
-fn listed_starts(file: &CloudFile, fleet: &Fleet, now_ms: i64) -> HashMap<String, usize> {
-    let mut listed: HashMap<String, usize> = HashMap::new();
+/// The machines launchers started in the past hour: by account UUID, then by machine, when it was
+/// created.
+type Listed = HashMap<String, BTreeMap<String, i64>>;
+
+/// [`Listed`] from the launchers' lists, whoever fired them: a machine another tool started counts
+/// like one of tcr's.
+fn listed_starts(file: &CloudFile, fleet: &Fleet, now_ms: i64) -> Listed {
+    let mut listed = Listed::new();
     for login in &file.logins {
-        *listed.entry(login.account_uuid.clone()).or_default() +=
-            fleet.count(&login.name, now_ms).recent;
+        listed
+            .entry(login.account_uuid.clone())
+            .or_default()
+            .extend(fleet.launched(&login.name, now_ms));
     }
     listed
 }
 
-/// The starts in the past hour to hold against `account_uuid`: the larger of what the session
-/// lists show and what tcr counted, which includes starts still being made.
-fn starts(
-    file: &CloudFile,
-    listed: &HashMap<String, usize>,
-    account_uuid: &str,
-    now_ms: i64,
-) -> usize {
-    let listed = listed.get(account_uuid).copied().unwrap_or(0);
-    listed.max(file.starts_last_hour(account_uuid, now_ms))
+/// The starts in the past hour to hold against `account_uuid`: the machines listed and the starts
+/// tcr recorded, each once. A start that brought no id, because it is still being made or its
+/// answer was lost, is taken for a listed machine that tcr cannot name and that was created within
+/// [`START_TAKES_MS`] of it.
+fn starts(file: &CloudFile, listed: &Listed, account_uuid: &str, now_ms: i64) -> usize {
+    let mut machines = listed.get(account_uuid).cloned().unwrap_or_default();
+    let mut unnamed = Vec::new();
+    for start in file.starts_last_hour(account_uuid, now_ms) {
+        match &start.machine {
+            Some(id) => {
+                machines.insert(id.clone(), start.at_ms);
+            }
+            None => unnamed.push(start.at_ms),
+        }
+    }
+    let mut strange: Vec<i64> = machines
+        .iter()
+        .filter(|(id, _)| !file.machines.contains_key(*id))
+        .map(|(_, at)| *at)
+        .collect();
+    let mut count = machines.len();
+    for at in unnamed {
+        match strange
+            .iter()
+            .position(|created| (created - at).abs() <= START_TAKES_MS)
+        {
+            Some(same) => {
+                strange.swap_remove(same);
+            }
+            None => count += 1,
+        }
+    }
+    count
 }
 
 /// The array under `key`, or nothing.

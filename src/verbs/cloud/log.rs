@@ -6,8 +6,8 @@ use anyhow::Context as _;
 use serde_json::Value;
 use tokio::time::Instant;
 
-use super::machines::State;
-use super::{Cloud, GONE, MachineId, about_machine, coded, list, one_line, printable};
+use super::machines::{State, TOO_MANY_HELP};
+use super::{AT_LIMIT, Cloud, GONE, MachineId, about_machine, coded, list, one_line, printable};
 use crate::clients::cloud::CloudId;
 
 /// The events one look asks for, and the default of `--limit`.
@@ -21,6 +21,9 @@ const MAX_FAILED_LOOKS: u32 = 5;
 
 /// What the machine logs when it may not read the repository it was given.
 const CLONE_REFUSED: &str = "Authentication failed while accessing the repository";
+
+/// What the machine logs in place of running a message, when the account has too many at work.
+const TOO_MANY: &str = "Too many tasks at once";
 
 const CLONE_HELP: &str = "The machine could not clone the repository: connect GitHub at \
     https://claude.ai/code on that account. An organization with single sign-on needs a sign-in \
@@ -75,6 +78,14 @@ impl Cloud {
                 print(&format!("\n{CLONE_HELP}"));
                 helped = true;
             }
+            if not_run(events) {
+                let why = format!("the newest message did not run: {TOO_MANY_HELP}");
+                if follow {
+                    return Err(coded(AT_LIMIT, why));
+                }
+                print(&format!("\n{why}"));
+                return Ok(());
+            }
             let ended = turn_end(events);
             if ended.is_none()
                 && let Some(why) = watch.over.take()
@@ -112,16 +123,11 @@ impl Cloud {
             return;
         }
         watch.next = Instant::now() + self.wait_poll;
-        // A failed list is no news of the machine; the reads of its events report that trouble.
-        let Ok(fleet) = self.fleet(vec![login.to_string()]).await else {
+        // A failed look is no news of the machine; the reads of its events report that trouble.
+        let Ok(machine) = self.machine_at(login, id).await else {
             return;
         };
-        match fleet
-            .machines
-            .iter()
-            .find(|m| m.id == *id)
-            .map(|m| &m.state)
-        {
+        match machine.map(|m| m.state) {
             Some(State::Closed) => {
                 watch.over = Some(coded(GONE, format!("{id} is closed")));
             }
@@ -132,7 +138,10 @@ impl Cloud {
                     watch.over = Some(coded(1, format!("{id} failed")));
                 }
             }
-            _ => watch.failed = 0,
+            None => {
+                watch.over = Some(coded(GONE, format!("{id} is no longer there")));
+            }
+            Some(_) => watch.failed = 0,
         }
     }
 
@@ -161,7 +170,7 @@ impl Cloud {
 struct Watch {
     /// When to ask next.
     next: Instant,
-    /// Times in a row the list said that it failed.
+    /// Times in a row Anthropic said that it failed.
     failed: u32,
     /// Why it will log nothing more.
     over: Option<anyhow::Error>,
@@ -179,6 +188,18 @@ pub(super) fn turn_end(newest_first: &[Value]) -> Option<&Value> {
             )
         })
         .filter(|event| event["event_type"] == "result")
+}
+
+/// Whether the newest message was dropped with [`TOO_MANY`]. Anything the model wrote after that
+/// message means that it ran. The words count only where no model and no helper wrote them.
+pub(super) fn not_run(newest_first: &[Value]) -> bool {
+    newest_first
+        .iter()
+        .map(|event| (event["event_type"].as_str(), &event["payload"]))
+        .take_while(|(kind, _)| !matches!(kind, Some("user" | "assistant")))
+        .any(|(kind, payload)| {
+            !matches!(kind, Some("result" | "system")) && payload.to_string().contains(TOO_MANY)
+        })
 }
 
 /// The answer in a `result` event, with its line breaks and no other control characters.

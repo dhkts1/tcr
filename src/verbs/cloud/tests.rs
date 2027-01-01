@@ -27,8 +27,12 @@ struct World {
     hides_events: bool,
     /// What a start answers instead of starting: a status.
     breaks_starts: Option<u16>,
-    /// Whether every page of sessions says that there is an older one.
+    /// Whether every page of the plain list says that there is an older one.
     many_sessions: bool,
+    /// Whether every page of a launcher's list does.
+    many_launched: bool,
+    /// Whether a message is accepted and then dropped, for want of a place.
+    drops_messages: bool,
     /// Whether every page of events says that there is an older one.
     endless: bool,
     /// Tokens whose every call answers 500 with the token in the message.
@@ -98,8 +102,21 @@ impl World {
             ),
             ("GET", ["code", "sessions"]) => {
                 let data = self.listed(token, query);
-                let next = self.many_sessions.then_some("older");
+                let many = if query.contains("trigger_id=") {
+                    self.many_launched
+                } else {
+                    self.many_sessions
+                };
+                let next = many.then_some("older");
                 (200, json!({ "data": data, "next_cursor": next }))
+            }
+            // One session is not the row a list gives: that lies a level down.
+            ("GET", ["code", "sessions", id]) => {
+                let mut mine = self.sessions.get(token).into_iter().flatten();
+                match mine.find(|session| session["id"] == *id) {
+                    Some(session) => (200, json!({ "response_shape": session })),
+                    None => (404, json!({ "error": { "message": "not found" } })),
+                }
             }
             ("GET", ["code", "sessions", _, "events"]) if self.hides_events => {
                 (500, json!({ "error": { "message": "no events today" } }))
@@ -119,6 +136,19 @@ impl World {
                         "sequence_num": "11",
                         "payload": { "response": {
                             "subtype": "success", "request_id": payload["request_id"],
+                        }},
+                    }));
+                }
+                if payload["type"] == "user" && self.drops_messages {
+                    self.events.push(json!({
+                        "event_id": "evt_sent", "event_type": "user", "sequence_num": "10",
+                        "payload": payload,
+                    }));
+                    self.events.push(json!({
+                        "event_id": "evt_dropped", "event_type": "env_manager_log",
+                        "sequence_num": "11",
+                        "payload": { "data": {
+                            "content": "Too many tasks at once. Try again in a few minutes.",
                         }},
                     }));
                 }
@@ -280,6 +310,7 @@ impl Bench {
             poll: Duration::from_millis(10),
             wait_poll: Duration::from_millis(10),
             stop_wait: Duration::from_millis(200),
+            send_wait: Duration::from_millis(50),
         }
     }
 
@@ -323,7 +354,7 @@ impl Bench {
 const NIGHTLY: &str = "trig_nightly";
 
 /// A session as the list gives it. `worker` is its `worker_status`. A machine is one that a
-/// launcher started; a Remote Control session has no launcher.
+/// launcher started; a Remote Control session has no launcher. An idle one has all its work done.
 fn session(id: &str, kind: &str, worker: &str, last: &str) -> Value {
     let mut row = json!({
         "id": id, "title": format!("task of {id}"), "status": "active", "worker_status": worker,
@@ -332,6 +363,20 @@ fn session(id: &str, kind: &str, worker: &str, last: &str) -> Value {
     if kind == "anthropic_cloud" {
         row["trigger_id"] = json!(NIGHTLY);
     }
+    let bucket = match worker {
+        "running" => "working",
+        "idle" => "review_ready",
+        "requires_action" => "blocked",
+        _ => return row,
+    };
+    row["status_bucket"] = json!(bucket);
+    row
+}
+
+/// An idle machine whose bucket says `bucket`.
+fn idle(id: &str, bucket: &str) -> Value {
+    let mut row = session(id, "anthropic_cloud", "idle", LATE);
+    row["status_bucket"] = json!(bucket);
     row
 }
 
@@ -385,7 +430,7 @@ async fn one_table_over_the_accounts_newest_first_and_without_what_is_not_a_mach
     let lines: Vec<&str> = reply.out.lines().collect();
     assert_eq!(lines.len(), 3, "{}", reply.out);
     assert!(lines[1].starts_with("bob") && lines[1].contains("working"));
-    assert!(lines[2].starts_with("alice") && lines[2].contains("idle (helpers unknown)"));
+    assert!(lines[2].starts_with("alice") && lines[2].contains("finished"));
     assert_eq!(reply.code, 0);
 
     let all = bench.cloud().machines(None, true, false).await.unwrap();
@@ -421,6 +466,12 @@ fn states_come_from_the_services_words_and_an_unknown_one_is_never_idle() {
         State::read(&json!({ "status": status, "worker_status": worker, "status_bucket": bucket }))
     };
     assert_eq!(state("active", "running", "working"), State::Working);
+    assert_eq!(state("active", "idle", "working"), State::HelpersRunning);
+    assert_eq!(state("active", "idle", "review_ready"), State::Finished);
+    assert_eq!(state("active", "idle", "blocked"), State::NeedsAnswer);
+    let waiting = "WORKER_STATUS_UNSPECIFIED";
+    assert_eq!(state("active", waiting, "working"), State::Waiting);
+    assert_eq!(state("archived", waiting, "failed"), State::Closed);
     assert_eq!(state("active", "idle", "completed"), State::Idle);
     assert_eq!(state("active", "requires_action", ""), State::NeedsAnswer);
     assert_eq!(state("active", "idle", "failed"), State::Failed);
@@ -535,7 +586,16 @@ async fn a_send_posts_the_message_as_a_user_event() {
         .send(&id("one"), "carry on", None, false)
         .await
         .unwrap();
-    let payload = bench.world().calls.last().unwrap().1["events"][0]["payload"].clone();
+    let posted = {
+        let world = bench.world();
+        let mut calls = world.calls.iter();
+        calls
+            .find(|(call, _)| call.contains(" POST "))
+            .unwrap()
+            .1
+            .clone()
+    };
+    let payload = &posted["events"][0]["payload"];
     assert_eq!(payload["type"], "user");
     assert_eq!(payload["session_id"], "cse_one00001");
     assert_eq!(
@@ -623,10 +683,8 @@ async fn close_idle_closes_only_ended_turns_and_only_after_a_yes() {
 #[tokio::test]
 async fn a_machine_is_finished_only_when_no_helper_runs() {
     let bench = Bench::new(&[("alice", "a")]).await;
-    bench.give(
-        "alice",
-        vec![session("cse_one00001", "anthropic_cloud", "idle", LATE)],
-    );
+    // A bucket that settles nothing, so the events have to.
+    bench.give("alice", vec![idle("cse_one00001", "completed")]);
     let row = async |events: Vec<Value>, endless: bool| {
         {
             let mut world = bench.world();
@@ -678,10 +736,7 @@ async fn a_machine_is_finished_only_when_no_helper_runs() {
 #[tokio::test]
 async fn a_set_of_running_tasks_is_read_whole_or_says_nothing() {
     let bench = Bench::new(&[("alice", "a")]).await;
-    bench.give(
-        "alice",
-        vec![session("cse_one00001", "anthropic_cloud", "idle", LATE)],
-    );
+    bench.give("alice", vec![idle("cse_one00001", "completed")]);
     for (set, state, helpers) in [
         (
             json!({ "tasks": [{ "task_id": "t1" }] }),
@@ -785,28 +840,200 @@ async fn events_that_cannot_be_read_are_never_a_success() {
     assert!(err.to_string().contains("no events today"), "{err}");
 }
 
+/// The plain list is mostly old Remote Control sessions, and says nothing of a launcher's machine.
 #[tokio::test]
-async fn a_list_that_was_cut_settles_a_whole_id_and_no_prefix() {
+async fn a_plain_list_ends_at_old_sessions_says_so_and_hides_no_launchers_machine() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.give(
+        "alice",
+        vec![
+            session("cse_one00001", "anthropic_cloud", "idle", LATE),
+            session("cse_laptop01", "bridge", "idle", LATE),
+        ],
+    );
+    bench.world().many_sessions = true;
+    let cloud = bench.cloud();
+    let lists = || {
+        let listed = bench.world().called("at-alice GET /v1/code/sessions");
+        bench.world().calls.clear();
+        listed
+    };
+    let reply = cloud.machines(None, false, false).await.unwrap();
+    assert!(reply.out.contains("one00001"), "{}", reply.out);
+    let notes = reply.notes.join("\n");
+    assert!(
+        notes.contains("quiet for more than 3 days") && notes.contains("--all"),
+        "{notes}"
+    );
+    assert_eq!(lists(), 2, "one page of each list");
+
+    cloud.machines(None, true, false).await.unwrap();
+    assert_eq!(lists(), 21, "all of the plain list that is ever read");
+
+    // `Machine` holds no `Debug`, so the one that must not be there is mapped away.
+    let fleet = cloud.fleet_for(&[id("one")], None).await.unwrap();
+    assert!(fleet.pick(&id("one")).is_ok());
+    let err = fleet.pick(&id("two")).map(|_| ()).unwrap_err();
+    assert!(err.to_string().contains("were not read"), "{err}");
+
+    // A launcher's own list that was cut can hide a second match.
+    bench.world().many_launched = true;
+    let fleet = cloud.fleet_for(&[id("one")], None).await.unwrap();
+    let err = fleet.pick(&id("one")).map(|_| ()).unwrap_err();
+    assert!(err.to_string().contains(NIGHTLY), "{err}");
+}
+
+/// A machine started on the website has no launcher and is on the plain list; the others are only
+/// on their launcher's.
+#[tokio::test]
+async fn an_account_with_nine_launchers_is_listed_whole_in_eleven_requests() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    let mut sessions: Vec<Value> = (1..=9)
+        .map(|number| {
+            let name = format!("cse_by{number}00001");
+            let mut row = session(&name, "anthropic_cloud", "running", LATE);
+            row["trigger_id"] = json!(format!("trig_{number}"));
+            row
+        })
+        .collect();
+    let mut web = idle("cse_web00001", "working");
+    web.as_object_mut().unwrap().remove("trigger_id");
+    sessions.push(web);
+    {
+        let mut world = bench.world();
+        let launchers = (1..=9).map(|number| json!({ "id": format!("trig_{number}") }));
+        world
+            .launchers
+            .insert("at-alice".to_string(), launchers.collect());
+        world.sessions.insert("at-alice".to_string(), sessions);
+    }
+    let reply = bench.cloud().machines(None, false, false).await.unwrap();
+    assert_eq!(reply.out.lines().count(), 11, "{}", reply.out);
+    assert!(reply.out.contains("helpers running"), "{}", reply.out);
+    assert_eq!(reply.notes, Vec::<String>::new());
+    assert_eq!(bench.world().calls.len(), 11);
+}
+
+#[tokio::test]
+async fn a_whole_id_is_asked_for_by_itself() {
+    let bench = Bench::new(&[("alice", "a"), ("bob", "b")]).await;
+    let whole = "01AbCdEfGhJkLmNpQrStUvWx";
+    let api_id = format!("cse_{whole}");
+    bench.give(
+        "bob",
+        vec![session(&api_id, "anthropic_cloud", "idle", LATE)],
+    );
+    bench.world().events = ended("done");
+    let cloud = bench.cloud();
+    for text in [
+        whole.to_string(),
+        api_id.clone(),
+        format!("session_{whole}"),
+    ] {
+        let mut out = Vec::new();
+        cloud
+            .log(&id(&text), None, None, false, false, |line| {
+                out.push(line.to_string());
+            })
+            .await
+            .unwrap();
+        assert!(out.join("\n").ends_with("done"), "{text}: {out:?}");
+    }
+    let reply = cloud.close(&[id(whole)], None).await.unwrap();
+    assert!(reply.out.contains(&api_id), "{}", reply.out);
+
+    let other = id("01AbCdEfGhJkLmNpQrStUvXX");
+    let err = cloud.stop(&other, None).await.unwrap_err();
+    assert_eq!(exit_code(&err), GONE, "{err}");
+    for login in ["alice", "bob"] {
+        let list = format!("at-{login} GET /v1/code/sessions");
+        assert_eq!(bench.world().called(&list), 0, "{login}");
+    }
+}
+
+/// Helpers the service knows of count though the log read does not show them.
+#[tokio::test]
+async fn a_machine_the_service_says_has_helpers_is_not_finished_by_its_log() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    bench.give("alice", vec![idle("cse_one00001", "working")]);
+    bench.world().events = ended("the helpers go on");
+    let cloud = bench.cloud();
+    let reply = cloud.machines(None, false, true).await.unwrap();
+    let rows: Value = serde_json::from_str(&reply.out).unwrap();
+    assert_eq!(rows[0]["state"], "helpers running");
+    assert_eq!(rows[0]["helpers_running"], Value::Null);
+    let soon = Duration::from_millis(50);
+    let wait = cloud.wait(&[id("one")], None, false, soon, false).await;
+    assert_eq!(exit_code(&wait.unwrap_err()), BUSY);
+    let closed = cloud
+        .close_idle(None, |_| panic!("it is not finished"))
+        .await
+        .unwrap();
+    assert_eq!(closed.out, "No finished cloud machines.");
+}
+
+/// Anthropic accepts a message for an account with too many machines at work, and drops it.
+#[tokio::test]
+async fn a_message_dropped_for_want_of_a_place_is_reported_by_send_wait_and_log() {
     let bench = Bench::new(&[("alice", "a")]).await;
     bench.give(
         "alice",
         vec![session("cse_one00001", "anthropic_cloud", "idle", LATE)],
     );
-    bench.world().many_sessions = true;
+    {
+        let mut world = bench.world();
+        world.events = ended("the answer before");
+        world.drops_messages = true;
+    }
     let cloud = bench.cloud();
-    let fleet = cloud.fleet_for(&[id("one")], None).await.unwrap();
-    // `Machine` holds no `Debug`, so the one that must not be there is mapped away.
-    let err = fleet.pick(&id("one")).map(|_| ()).unwrap_err();
-    assert!(err.to_string().contains("more sessions"), "{err}");
-    assert!(fleet.pick(&id("one00001")).is_ok());
+    let one = id("one");
+    let sent = cloud.send(&one, "more", None, false).await.unwrap_err();
+    assert_eq!(exit_code(&sent), AT_LIMIT, "{sent}");
+    assert!(sent.to_string().contains("did not run"), "{sent}");
+    let file = cloud.send_lines("one\tmore", None, false).await.unwrap();
+    assert_eq!(file.code, AT_LIMIT, "{}", file.out);
+    assert_eq!(bench.record(), ["alice send 429"; 2]);
+
+    let long = Duration::from_secs(20);
+    let wait = cloud
+        .wait(std::slice::from_ref(&one), None, false, long, false)
+        .await
+        .unwrap();
+    assert_eq!(wait.code, AT_LIMIT);
+    assert!(
+        wait.out.contains("did not run") && !wait.out.contains("the answer before"),
+        "{}",
+        wait.out
+    );
+    let log = cloud.log(&one, None, None, true, false, |_| {}).await;
+    assert_eq!(exit_code(&log.unwrap_err()), AT_LIMIT);
+    let closed = cloud
+        .close_idle(None, |_| panic!("it still has work to do"))
+        .await
+        .unwrap();
+    assert_eq!(closed.out, "No finished cloud machines.");
+
+    // The same message sent again later runs, and the old refusal says nothing any more.
+    {
+        let mut world = bench.world();
+        world.drops_messages = false;
+        world
+            .events
+            .push(json!({ "event_type": "user", "payload": {} }));
+        world.events.extend(ended("the new answer"));
+    }
+    let wait = cloud.wait(&[one], None, false, long, false).await.unwrap();
+    assert_eq!(wait.code, 0);
+    assert!(wait.out.contains("the new answer"), "{}", wait.out);
 }
 
 #[tokio::test]
 async fn machines_as_json_is_one_object_a_machine() {
     let bench = Bench::new(&[("alice", "a")]).await;
-    let mut raw = session("cse_one00001", "anthropic_cloud", "idle", LATE);
-    raw["trigger_id"] = json!("trig_1");
-    bench.give("alice", vec![raw]);
+    bench.give(
+        "alice",
+        vec![session("cse_one00001", "anthropic_cloud", "idle", LATE)],
+    );
     bench.world().events = ended(&"long ".repeat(100));
     let reply = bench.cloud().machines(None, false, true).await.unwrap();
     let rows: Value = serde_json::from_str(&reply.out).unwrap();
@@ -815,7 +1042,7 @@ async fn machines_as_json_is_one_object_a_machine() {
     assert_eq!(
         rows,
         json!([{
-            "id": "cse_one00001", "account": "alice", "launcher": "trig_1",
+            "id": "cse_one00001", "account": "alice", "launcher": NIGHTLY,
             "created": "2026-01-01T00:00:00Z", "last_event": LATE, "state": "finished",
             "helpers_running": 0, "last_said": said, "started_by": "elsewhere",
             "task": "task of cse_one00001",
@@ -1033,9 +1260,9 @@ async fn following_ends_when_the_machine_is_closed() {
     assert_eq!(out.matches("connect GitHub").count(), 1, "{out}");
 }
 
-/// Once is not enough: right after a message the list can still show the failure before it.
+/// Once is not enough: right after a message the machine can still show the failure before it.
 #[tokio::test]
-async fn following_ends_when_the_list_says_failed_twice() {
+async fn following_ends_when_anthropic_says_failed_twice() {
     let bench = Bench::new(&[("alice", "a")]).await;
     let mut failed = session("cse_one00001", "anthropic_cloud", "idle", LATE);
     failed["status_bucket"] = json!("failed");
@@ -1047,8 +1274,9 @@ async fn following_ends_when_the_list_says_failed_twice() {
         .unwrap_err();
     assert_eq!(exit_code(&err), 1);
     assert_eq!(err.to_string(), "cse_one00001 failed");
-    // One list finds the machine, and two say that it failed.
-    assert_eq!(bench.world().called("at-alice GET /v1/code/sessions"), 3);
+    // Twice Anthropic says that it failed.
+    let look = "at-alice GET /v1/code/sessions/cse_one00001";
+    assert_eq!(bench.world().called(look), 2);
 }
 
 // --- start -------------------------------------------------------------------------------
@@ -1278,9 +1506,36 @@ async fn two_logins_of_one_person_share_one_limit_and_one_count() {
     file.starts.push(crate::stores::cloud::Start {
         account_uuid: "a".to_string(),
         at_ms: 1000,
+        machine: None,
     });
-    assert_eq!(file.starts_last_hour("a", 2000), 1);
-    assert_eq!(file.starts_last_hour("a", 3_602_000), 0);
+    assert_eq!(file.starts_last_hour("a", 2000).count(), 1);
+    assert_eq!(file.starts_last_hour("a", 3_602_000).count(), 0);
+}
+
+#[tokio::test]
+async fn a_start_is_counted_once_though_tcr_recorded_it_and_the_launcher_lists_it() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    let cloud = bench.cloud();
+    let started = cloud.start("x", &[], None, None, None, false).await;
+    started.unwrap();
+    let now = crate::now_ms();
+    let count = |listed: &[(&str, i64)]| {
+        let machines = listed.iter().map(|(id, at)| ((*id).to_string(), *at));
+        let listed = Listed::from([("a".to_string(), machines.collect())]);
+        starts(&cloud.store.read().unwrap(), &listed, "a", now)
+    };
+    let ours = ("cse_from_at-alice", now);
+    assert_eq!(count(&[]), 1, "the list can lag behind");
+    assert_eq!(count(&[ours]), 1);
+    assert_eq!(count(&[ours, ("cse_other", now)]), 2);
+
+    // A start whose answer was lost is the machine that turned up just then, and no older one.
+    bench.world().breaks_starts = Some(504);
+    let lost = cloud.start("x", &[], None, None, None, false).await;
+    lost.unwrap_err();
+    assert_eq!(count(&[ours]), 2);
+    assert_eq!(count(&[ours, ("cse_other", now)]), 2);
+    assert_eq!(count(&[ours, ("cse_other", now - 600_000)]), 3);
 }
 
 #[tokio::test]
