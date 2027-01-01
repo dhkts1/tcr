@@ -115,13 +115,13 @@ final class OrphanedProxyTests: XCTestCase {
 
         let controller = ServerController()
         defer { controller.stop() }
-        controller.setPanelOpen(true)
         controller.startAtLaunch(executable: script)
         guard case .supervising(let pid) = controller.state else {
             return XCTFail("not started: \(controller.state)")
         }
         XCTAssertTrue(controller.drawsServerRow, "the child may still be refused")
         XCTAssertEqual(controller.panelSentence(serving: false), "Starting tcr…")
+        controller.setPanelOpen(true)
         controller.startGraceEnded(pid: pid)
         XCTAssertTrue(controller.drawsServerRow, "the panel is open")
         controller.setPanelOpen(false)
