@@ -2,6 +2,7 @@
 //! of another program's login.
 
 pub mod claude_code_login;
+pub mod cloud;
 pub mod codex_local;
 pub mod codex_login;
 pub(crate) mod codex_token_store;

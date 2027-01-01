@@ -57,6 +57,31 @@ pub(crate) fn codex_login_parent(config_file: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
+/// The cloud logins of `tcr cloud`, beside the selected config, so `--config` moves both.
+pub fn cloud_file(config_file: &Path) -> PathBuf {
+    config_file.with_file_name("tcr-cloud.json")
+}
+
+/// The advisory lock every writer of [`cloud_file`] holds.
+pub(crate) fn cloud_lock_file(config_file: &Path) -> PathBuf {
+    config_file.with_file_name(".tcr-cloud.json.lock")
+}
+
+/// What tcr did to cloud machines, one JSON line each ([`crate::stores::cloud`]).
+pub fn cloud_record_file(config_file: &Path) -> PathBuf {
+    config_file.with_file_name("tcr-cloud-actions.jsonl")
+}
+
+/// The cloud count `tcr status` last took ([`crate::stores::cloud::CloudStore::recent_use`]).
+pub(crate) fn cloud_use_file(config_file: &Path) -> PathBuf {
+    config_file.with_file_name("tcr-cloud-use.json")
+}
+
+/// The advisory lock held while `tcr cloud start` creates a launcher.
+pub(crate) fn cloud_create_lock_file(config_file: &Path) -> PathBuf {
+    config_file.with_file_name(".tcr-cloud.json.create-lock")
+}
+
 /// The environment the paths are resolved from. Read once by
 /// [`Roots::from_env`]; a test builds one over temp dirs instead of changing
 /// this process's environment, which every other test shares.

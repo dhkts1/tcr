@@ -1,0 +1,141 @@
+//! Anthropic's cloud-machine API: the calls Claude Code's `RemoteTrigger` tool and the
+//! claude.ai/code page make, as the account whose token it is given.
+//!
+//! Measured 2027-01-01 with a real login. The token names the organization, so no organization
+//! header is sent. The `anthropic-beta` values decide the route: without them, or with
+//! `oauth-2025-04-20` beside them, the launcher routes answer 404.
+
+use std::fmt;
+use std::str::FromStr;
+use std::time::Duration;
+
+use reqwest::Method;
+use serde_json::Value;
+
+/// Where the API answers.
+pub const API_BASE: &str = "https://api.anthropic.com";
+
+const BETA: &str = "ccr-triggers-2026-01-30,ccr-byoc-2025-07-29";
+
+/// No call here streams, so one that takes this long has stalled.
+const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The longest piece of an unstructured error body worth showing.
+const ERROR_TEXT_CHARS: usize = 300;
+
+/// An id that is safe to put in a request path: letters, digits, `_` and `-`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CloudId(String);
+
+impl CloudId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for CloudId {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+        if text.is_empty() || !text.chars().all(plain) {
+            return Err(format!(
+                "'{}' is not an id: letters, digits, _ and - only",
+                text.escape_debug()
+            ));
+        }
+        Ok(Self(text.to_string()))
+    }
+}
+
+impl fmt::Display for CloudId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Why a call brought nothing back.
+#[derive(Debug, thiserror::Error)]
+pub enum CloudError {
+    /// No answer, so whether the request took effect is not known.
+    #[error("no answer from Anthropic")]
+    NoAnswer(#[source] reqwest::Error),
+    #[error("Anthropic answered HTTP {status}: {message} (request id: {request_id})")]
+    Refused {
+        status: u16,
+        message: String,
+        request_id: String,
+        /// `retry-after`, in seconds.
+        retry_after: Option<i64>,
+    },
+    #[error("Anthropic's answer was not JSON")]
+    NotJson(#[source] serde_json::Error),
+}
+
+/// One account's view of the API. No `Debug`: it holds the access token.
+pub struct CloudClient {
+    http: reqwest::Client,
+    base: String,
+    token: String,
+}
+
+impl CloudClient {
+    /// `base` is [`API_BASE`], or a local fake in a test.
+    pub fn new(http: &reqwest::Client, base: &str, token: &str) -> Self {
+        Self {
+            http: http.clone(),
+            base: base.to_string(),
+            token: token.to_string(),
+        }
+    }
+
+    pub async fn get(&self, path: &str) -> Result<Value, CloudError> {
+        self.call(Method::GET, path, None).await
+    }
+
+    pub async fn post(&self, path: &str, body: &Value) -> Result<Value, CloudError> {
+        self.call(Method::POST, path, Some(body)).await
+    }
+
+    async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, CloudError> {
+        let mut request = self
+            .http
+            .request(method, format!("{}{path}", self.base))
+            .header("Authorization", format!("Bearer {}", self.token))
+            .header("anthropic-version", "2023-06-01")
+            .header("anthropic-beta", BETA)
+            .timeout(TIMEOUT);
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        let response = request.send().await.map_err(CloudError::NoAnswer)?;
+        let status = response.status();
+        let retry_after = crate::base::http_client::parse_retry_after(response.headers());
+        let header_id = response
+            .headers()
+            .get("request-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let text = response.text().await.map_err(CloudError::NoAnswer)?;
+        if status.is_success() {
+            return serde_json::from_str(&text).map_err(CloudError::NotJson);
+        }
+        let body: Value = serde_json::from_str(&text).unwrap_or_default();
+        let message = body["error"]["message"].as_str().unwrap_or(&text);
+        // Before the cut, so a token the error echoes cannot survive it in part.
+        let message = message.replace(&self.token, "[token]");
+        Err(CloudError::Refused {
+            status: status.as_u16(),
+            message: message.chars().take(ERROR_TEXT_CHARS).collect(),
+            request_id: header_id
+                .or_else(|| body["request_id"].as_str().map(str::to_string))
+                .unwrap_or_else(|| "none given".to_string()),
+            retry_after,
+        })
+    }
+}
