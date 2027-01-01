@@ -1104,6 +1104,8 @@ pub(super) fn account_status_rows_at(
                 // server did with Codex requests in the last ten minutes.
                 codex_route: row_route,
                 codex_traffic: row_traffic,
+                // `tcr status` fills it in; no other reader of these rows counts machines.
+                cloud: None,
                 // The plan, three raw fields and one label. Real on BOTH paths
                 // like `groups`/`control` above: this is a config fact read
                 // from disk, not a serving counter, so the offline path knows
