@@ -38,6 +38,8 @@ const MAX_SESSIONS: usize = MAX_PAGES * 100;
 /// is sorted by last activity, and most of it is old Remote Control sessions.
 const QUIET_DAYS: i64 = 3;
 
+const QUIET_MS: i64 = QUIET_DAYS * 24 * 60 * 60 * 1000;
+
 /// Launchers of one account whose lists are read at the same time.
 const LISTS_AT_ONCE: usize = 10;
 
@@ -908,11 +910,38 @@ impl Cloud {
             }
             table(&rows)
         };
+        let mut notes = fleet.notes();
+        // What one launcher started is on the account that has it, and that one was asked.
+        if account.is_none() && !matches!(only, Some(Only::Launcher(_))) {
+            notes.extend(self.started_out_of_sight()?);
+        }
         Ok(Reply {
             out,
-            notes: fleet.notes(),
+            notes,
             code: fleet.code(),
         })
+    }
+
+    /// A note for each account on which tcr started machines in the last days and that is not
+    /// signed in now.
+    fn started_out_of_sight(&self) -> anyhow::Result<Vec<String>> {
+        let file = self.store.read()?;
+        let signed_in = self.accounts_in(&file);
+        let since = crate::now_ms() - QUIET_MS;
+        let mut missing: BTreeMap<&str, usize> = BTreeMap::new();
+        for started in file.machines.values().filter(|one| one.at_ms > since) {
+            if !signed_in.iter().any(|one| one.has_started(started)) {
+                *missing.entry(&started.login).or_default() += 1;
+            }
+        }
+        let notes = missing.into_iter().map(|(login, count)| {
+            format!(
+                "tcr started {} on {login} in the last {QUIET_DAYS} days, with a login that is not \
+                 here now: not shown, and may still run",
+                counted(count, "machine")
+            )
+        });
+        Ok(notes.collect())
     }
 
     /// `tcr cloud send`: a message to a machine. An idle one wakes with its files and history.
@@ -1424,7 +1453,7 @@ pub(super) async fn all_sessions(
     client: &CloudClient,
     reach: Reach,
 ) -> Result<Listing, CloudError> {
-    let quiet = crate::now_ms() - QUIET_DAYS * 24 * 60 * 60 * 1000;
+    let quiet = crate::now_ms() - QUIET_MS;
     let plain = (reach != Reach::All).then_some(quiet);
     let launched = (reach == Reach::Brief).then_some(quiet);
     let (mut listing, (plain, end)) = try_join(
