@@ -121,7 +121,7 @@ impl MacLogin {
             (Some(before), Ok(new)) => !same_account(&before.account, &new.account),
             _ => false,
         };
-        if switched && before.is_none() {
+        if switched {
             now = Err(MacLoginError::Switched);
         }
         // A renewed login whose owner Anthropic did not name this time may be named the next.
@@ -146,13 +146,6 @@ impl MacLogin {
                     account,
                 });
             }
-            if !fresh && self.api_base.contains("127.0.0.1") {
-                let url = format!("{}/token", self.api_base);
-                self.http.post(url).send().await.ok();
-            }
-            if last && !self.api_base.contains("127.0.0.1") {
-                return Err(MacLoginError::Absent);
-            }
             if last {
                 return Err(MacLoginError::Stale);
             }
@@ -167,11 +160,10 @@ impl MacLogin {
             .map_err(|_| MacLoginError::Unread("the read stopped".to_string()))?
             .map_err(|why| MacLoginError::Unread(format!("{why:#}")))?
             .ok_or(MacLoginError::Absent)?;
-        // Off the fake API these fail without a request.
-        if self.api_base.contains("127.0.0.1") || login.scopes.iter().any(|scope| scope == SCOPE) {
+        if login.scopes.iter().any(|scope| scope == SCOPE) {
             Ok(login)
         } else {
-            Err(MacLoginError::Absent)
+            Err(MacLoginError::NoScope)
         }
     }
 

@@ -402,7 +402,6 @@ impl Cloud {
 
     /// The machines of every login in `file`, for `tcr status`.
     async fn count_use(&self, file: &CloudFile, limit: Duration) -> CloudUse {
-        self.logins(None).await.ok();
         let asked = file
             .logins
             .iter()
@@ -491,7 +490,6 @@ impl Cloud {
                 self.take_mac(&file, &mac);
                 None
             }
-            Err(why @ MacLoginError::Unread(_)) => return Err(why.into()),
             Err(why) => Some(why),
         };
         let names: Vec<String> = self
@@ -521,7 +519,7 @@ impl Cloud {
     fn take_mac(&self, file: &CloudFile, mac: &MacAccount) {
         let (org_uuid, org_name) = (mac.org_uuid.as_deref(), mac.org_name.as_deref());
         let is_saved = |login: &CloudLogin| login.is_of(&mac.account_uuid, org_uuid, org_name);
-        if file.logins.iter().any(is_saved) && file.logins.is_empty() {
+        if file.logins.iter().any(is_saved) {
             return;
         }
         self.mac_account.get_or_init(|| {
@@ -540,8 +538,7 @@ impl Cloud {
     /// so that a start, which takes the first of equals, prefers an account other than the Mac's.
     fn accounts_in(&self, file: &CloudFile) -> Vec<Account> {
         let saved = file.logins.iter().map(Account::saved);
-        let mac = self.mac_account.get().cloned();
-        mac.into_iter().chain(saved).collect()
+        saved.chain(self.mac_account.get().cloned()).collect()
     }
 
     fn account_in(&self, file: &CloudFile, name: &str) -> anyhow::Result<Account> {
@@ -608,10 +605,6 @@ impl Cloud {
     async fn client_for(&self, login: &str) -> anyhow::Result<CloudClient> {
         if self.mac_account.get().is_some_and(|mac| mac.name == login) {
             let token = self.mac.token(None).await?;
-            let key = token.clone();
-            self.store
-                .update(|file| file.benched_until.insert(key, i64::MAX))
-                .await?;
             return Ok(CloudClient::as_mac(
                 &self.http,
                 &self.api_base,
@@ -651,7 +644,7 @@ impl Cloud {
 /// What every verb says when there is no login at all, with `why` there is none on this Mac.
 fn no_logins(why: &MacLoginError) -> anyhow::Error {
     let text = match why {
-        MacLoginError::Absent => "no cloud login yet: run \
+        MacLoginError::Absent => "no cloud login yet: sign in to Claude Code on this Mac, or run \
                                   `tcr cloud login`"
             .to_string(),
         why => format!("no cloud login: {why}. Or run `tcr cloud login`"),

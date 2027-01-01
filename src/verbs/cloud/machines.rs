@@ -638,7 +638,7 @@ impl Cloud {
             if owner.is_none() && logins.is_empty() {
                 logins = self.logins(account).await?;
             }
-            if owner.is_none() && account.is_some() {
+            if owner.is_none() && account.is_none() {
                 let why = self.may_be_hidden(started).await;
                 hidden.extend(why.map(|why| (id.clone(), why)));
             }
