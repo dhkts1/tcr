@@ -1499,7 +1499,7 @@ tcr cloud close ID...
 |---|---|
 | `login` | sign an account in through the browser. Separate from `tcr login`: these calls need a scope a pool login does not have. Signing in again replaces that account's sign-in, and its pool login keeps working |
 | `accounts` | each account's machines: working (main thread), with helpers running, and open; its starts in the past hour, and when its start limit ends. `?` is not known, and `3+` starts are those tcr recorded while the account does not answer. The last column says where the login comes from |
-| `machines` | the open machines of every account, newest activity first, each with its state. `--all` adds the closed ones and the old ones, below. An account that does not answer is named under the table and the exit code is not 0 |
+| `machines` | the open machines of every account, newest activity first, each with its state. `--all` adds the closed ones and the old ones, below. An account that does not answer is named under the table and the exit code is not 0, and so it is with this Mac's login when it has run out or could not be read |
 | `start "task"` (or `run`) | start a machine, with the repositories of each `--repo`. `--wait` waits when every account is at its limit, for at most `--max-wait` (2h), `--launcher ID` uses that launcher |
 | `log ID` | one line an event, then the final answer. `--follow` prints until the turn ends or the machine is closed or fails, `--limit N` reads that many events (100) |
 | `send ID "text"` | give a machine a message; an idle one wakes with its files and history. `--file F` sends one message a line, each an id, a tab and the text (`-` is standard input), and prints one result a line. It looks up to 10 seconds whether the message was dropped (exit code 12) |
@@ -1515,9 +1515,10 @@ tcr cloud close ID...
 **This Mac's login.** The account Claude Code is signed in with needs no `tcr cloud login`. tcr reads
 that login from the Keychain at each run (or from the file `TCR_CLAUDE_CODE_CREDENTIALS` names, and
 elsewhere than on a Mac only from there), asks Anthropic whose it is, and never saves or renews it: a
-renewal would sign Claude Code out. When it has run out, open Claude Code once. A login that cannot be
-read or used is named on standard error and the other accounts go on. When the same account was also
-saved with `tcr cloud login`, the saved login is used.
+renewal would sign Claude Code out. When it has run out, open Claude Code once; `wait` goes on and
+finds the renewed login by itself. A login that cannot be read or used is named on standard error and
+the other accounts go on. When the same account was also saved with `tcr cloud login`, the saved login
+is used, and this Mac's only once Anthropic no longer takes that one.
 
 **An ID** is a whole one (`cse_…` or `session_…`), a claude.ai/code link, or the start of one. A
 start that fits several machines is refused with the list. A whole id is asked for by itself; the
@@ -1594,12 +1595,12 @@ and never starts a launcher that has one.
 | code | meaning |
 |---|---|
 | 0 | done |
-| 1 | any other failure, or several different ones |
+| 1 | any other failure, or several different ones. Also when this Mac's login could not be read, was changed to another account meanwhile, or Anthropic did not say whose it is: that can pass by itself |
 | 2 | the command line does not parse |
 | 10 | the machine is closed, or there is none |
 | 11 | the machine is busy: `wait` ran out of time or it needs an answer, or a `stop` was not confirmed |
 | 12 | every account is at its start limit, or a message did not run because the organization has too many machines at work (`send`, `wait`, `log --follow`): try again later |
-| 13 | no such cloud login, or Anthropic refuses it: run `tcr cloud login`, or for this Mac's login open Claude Code once. Also an ID that may belong to an account not signed in now |
+| 13 | no such cloud login, or Anthropic refuses it: run `tcr cloud login`, or for this Mac's login open Claude Code once. Also a machine that was started on an account not signed in now, or not the one `--account` names: it may still run, so do not start its task again |
 | 14 | the account has no GitHub connection, which a start with `--repo` needs: connect it at claude.ai/code as that account, with the login's organization chosen there. The login is fine |
 
 ### Files

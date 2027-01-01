@@ -175,15 +175,27 @@ impl Cloud {
         json: bool,
     ) -> anyhow::Result<Reply> {
         let repos: BTreeSet<Repo> = repos.iter().cloned().collect();
+        let mut fleet = None;
         let mut candidates = match launcher {
             Some(id) => vec![self.launcher_owner(id, account).await?.0],
+            // Several to choose from, whatever the login of this Mac turns out to be.
+            None if account.is_none() && self.store.read()?.logins.len() > 1 => {
+                let listed = self.fleet(None, Reach::Recent).await?;
+                if let Some(why) = &listed.no_mac {
+                    self.tell(why);
+                }
+                fleet.insert(listed).logins.clone()
+            }
             None => self.logins(account).await?,
         };
         // Accounts passed over, with the reason.
         let mut errors: Vec<(String, anyhow::Error)> = Vec::new();
         // With one login there is nothing to choose between.
         let room = if candidates.len() > 1 {
-            let mut fleet = self.fleet(candidates.clone(), Reach::Recent).await?;
+            let mut fleet = match fleet {
+                Some(fleet) => fleet,
+                None => self.fleet(None, Reach::Recent).await?,
+            };
             // An account that does not answer has an unknown number of starts, not none.
             errors.append(&mut fleet.failures);
             candidates.retain(|login| !errors.iter().any(|(failed, _)| failed == login));

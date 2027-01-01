@@ -42,9 +42,12 @@ impl Cloud {
         // Right after a message a machine can still show the failure it is to recover from.
         let mut failed_before: BTreeSet<CloudId> = BTreeSet::new();
         loop {
-            // A sign-in that is gone does not come back by waiting; anything else may.
+            // A sign-in that is gone does not come back by waiting. Anything else may, and the
+            // login of this Mac does when Claude Code is opened.
             if let Some(at) = fleet.failures.iter().position(|(login, why)| {
-                watched.values().any(|l| l == login) && exit_code(why) == LOGIN
+                watched.values().any(|l| l == login)
+                    && exit_code(why) == LOGIN
+                    && !self.is_mac(login)
             }) {
                 return Err(fleet.failures.swap_remove(at).1);
             }
@@ -101,6 +104,7 @@ impl Cloud {
                 .collect();
             tokio::time::sleep(self.wait_poll.min(left)).await;
             fleet = Fleet::default();
+            self.mac.look_again().await;
             self.look_up(&asked, &mut fleet).await;
         }
     }

@@ -3,7 +3,7 @@
 //! tcr reads it and never renews it: a refresh token works once, so a renewal here would sign
 //! Claude Code out. It is read at each run and held in memory only. A token that has expired, or
 //! that Anthropic refuses, is read once more, because Claude Code may have renewed it; after that
-//! only opening Claude Code helps.
+//! only opening Claude Code helps, and [`MacLogin::look_again`] finds that out.
 //!
 //! Whose login it is comes from Anthropic's answer for the token, not from a file on this Mac:
 //! limits are counted by account, and a file can be left over from another sign-in.
@@ -72,7 +72,17 @@ pub struct MacLogin {
     read: Arc<Read>,
     http: reqwest::Client,
     api_base: String,
-    held: Mutex<Option<Result<Known, MacLoginError>>>,
+    held: Mutex<Held>,
+}
+
+/// What is known of the login so far.
+#[derive(Default)]
+struct Held {
+    now: Option<Result<Known, MacLoginError>>,
+    /// Whose it was at first. This run goes on as nobody else.
+    account: Option<MacAccount>,
+    /// The last token found to be of no more use.
+    spent: Option<String>,
 }
 
 impl MacLogin {
@@ -87,7 +97,7 @@ impl MacLogin {
             read: Arc::new(read),
             http: http.clone(),
             api_base: api_base.to_string(),
-            held: Mutex::new(None),
+            held: Mutex::default(),
         }
     }
 
@@ -101,11 +111,21 @@ impl MacLogin {
         Ok(self.known(refused).await?.token)
     }
 
+    /// Forget that the login had run out or was another account's, so the next call reads it anew.
+    /// For a verb that waits. A Keychain that refused is not asked again: each time could open a
+    /// dialog.
+    pub async fn look_again(&self) {
+        let mut held = self.held.lock().await;
+        if let Some(Err(MacLoginError::Stale | MacLoginError::Switched)) = held.now {
+            held.now = None;
+        }
+    }
+
     /// The login held, read anew when its token has run out or is `refused`. Calls made at the
-    /// same time share one read, and a login found useless stays so for this run.
+    /// same time share one read, and a login found useless stays so until [`Self::look_again`].
     async fn known(&self, refused: Option<&str>) -> Result<Known, MacLoginError> {
         let mut held = self.held.lock().await;
-        let before = match &*held {
+        let spent = match &held.now {
             Some(Ok(known))
                 if refused != Some(known.token.as_str())
                     && !is_expired(known.expires_at, crate::now_ms()) =>
@@ -113,20 +133,24 @@ impl MacLogin {
                 return Ok(known.clone());
             }
             Some(Err(why)) => return Err(why.clone()),
-            Some(Ok(known)) => Some(known.clone()),
-            None => None,
+            Some(Ok(known)) => Some(known.token.clone()),
+            None => held.spent.clone(),
         };
-        let mut now = self.load(before.as_ref().map(|b| b.token.clone())).await;
-        let switched = match (&before, &now) {
-            (Some(before), Ok(new)) => !same_account(&before.account, &new.account),
+        let mut now = self.load(spent.clone()).await;
+        let switched = match (&held.account, &now) {
+            (Some(first), Ok(new)) => !same_account(first, &new.account),
             _ => false,
         };
         if switched {
             now = Err(MacLoginError::Switched);
         }
+        held.spent = spent;
         // A renewed login whose owner Anthropic did not name this time may be named the next.
-        if before.is_none() || !matches!(now, Err(MacLoginError::Unnamed(_))) {
-            *held = Some(now.clone());
+        if held.account.is_none() || !matches!(now, Err(MacLoginError::Unnamed(_))) {
+            held.now = Some(now.clone());
+        }
+        if let Ok(known) = &now {
+            held.account = Some(known.account.clone());
         }
         now
     }

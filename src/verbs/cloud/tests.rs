@@ -392,6 +392,7 @@ impl Bench {
             store: CloudStore::beside(&self.config()),
             mac: Arc::new(mac),
             mac_account: OnceLock::new(),
+            replaced: OnceLock::new(),
             mac_told: AtomicBool::new(false),
             http,
             api_base: self.base.clone(),

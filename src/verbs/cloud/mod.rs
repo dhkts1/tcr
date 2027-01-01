@@ -107,12 +107,12 @@ pub fn exit_code(why: &anyhow::Error) -> i32 {
     }
 }
 
-/// [`exit_code`] for the login of this Mac. That Anthropic did not say whose it is can pass by
-/// itself, so it does not ask for a sign-in.
+/// [`exit_code`] for the login of this Mac: [`LOGIN`] when only the person can mend it, by a sign-in
+/// or by opening Claude Code. The rest can pass by itself.
 const fn mac_code(why: &MacLoginError) -> i32 {
     match why {
-        MacLoginError::Unnamed(_) => 1,
-        _ => LOGIN,
+        MacLoginError::Absent | MacLoginError::NoScope | MacLoginError::Stale => LOGIN,
+        MacLoginError::Switched | MacLoginError::Unread(_) | MacLoginError::Unnamed(_) => 1,
     }
 }
 
@@ -214,6 +214,12 @@ impl Account {
             source: Source::Saved,
         }
     }
+
+    /// Whether `started` was made with this login. A name can pass to another organization.
+    fn has_started(&self, started: &StartedMachine) -> bool {
+        self.name == started.login
+            && (started.org_uuid.is_none() || started.org_uuid == self.org_uuid)
+    }
 }
 
 /// The verbs, over one store and one API.
@@ -224,6 +230,8 @@ pub struct Cloud {
     /// The account of `mac`, once it was read and when no saved login is of the same one. Kept for
     /// the whole run, so its name cannot pass to a login that is saved meanwhile.
     mac_account: OnceLock<Account>,
+    /// The saved login that is dead and that `mac`, of the same account, stands in for.
+    replaced: OnceLock<String>,
     /// Whether it was said that `mac` cannot be used.
     mac_told: AtomicBool,
     http: reqwest::Client,
@@ -260,6 +268,7 @@ impl Cloud {
             store: CloudStore::beside(config_file),
             mac: Arc::new(MacLogin::new(&http, API_BASE, read_login_for_launch)),
             mac_account: OnceLock::new(),
+            replaced: OnceLock::new(),
             mac_told: AtomicBool::new(false),
             http,
             api_base: API_BASE.to_string(),
@@ -299,7 +308,7 @@ impl Cloud {
 
     /// Every login, its machines, its starts in the past hour, and its limit if it is at one.
     pub async fn accounts(&self) -> anyhow::Result<Reply> {
-        let fleet = self.fleet(self.logins(None).await?, Reach::Recent).await?;
+        let fleet = self.fleet(None, Reach::Recent).await?;
         let file = self.store.read()?;
         let now = crate::now_ms();
         let accounts = self.accounts_in(&file);
@@ -502,13 +511,7 @@ impl Cloud {
         {
             return Ok(vec![name.to_string()]);
         }
-        let no_mac = match self.mac.account().await {
-            Ok(mac) => {
-                self.take_mac(&file, &mac);
-                None
-            }
-            Err(why) => Some(why),
-        };
+        let no_mac = self.find_mac(&file).await.err();
         let names: Vec<String> = self
             .accounts_in(&file)
             .into_iter()
@@ -517,13 +520,22 @@ impl Cloud {
         if names.is_empty() {
             return Err(no_logins(&no_mac.unwrap_or(MacLoginError::Absent)));
         }
-        if let Some(why) = &no_mac {
-            self.tell(why);
+        let Some(name) = account else {
+            if let Some(why) = &no_mac {
+                self.tell(why);
+            }
+            return Ok(names);
+        };
+        if names.iter().any(|one| one == name) {
+            return Ok(vec![name.to_string()]);
         }
-        match account {
-            None => Ok(names),
-            Some(name) if names.iter().any(|one| one == name) => Ok(vec![name.to_string()]),
-            Some(name) => Err(NoLogin(format!(
+        match no_mac.filter(|why| *why != MacLoginError::Absent) {
+            // It may be the one that was named.
+            Some(why) => Err(coded(
+                mac_code(&why),
+                format!("no saved cloud login is called '{name}', and {why}"),
+            )),
+            None => Err(NoLogin(format!(
                 "no cloud login is called '{name}'; there is {}. `tcr cloud login` adds one",
                 names.join(", ")
             ))
@@ -531,14 +543,25 @@ impl Cloud {
         }
     }
 
-    /// Count the account of this Mac among the others, unless a saved login is of the same one:
-    /// that one is used then, because tcr can renew it.
+    /// The name of this Mac's account, counted among the others from here on. `None` when a saved
+    /// login is of the same one: that one is used then, because tcr can renew it.
+    async fn find_mac(&self, file: &CloudFile) -> Result<Option<String>, MacLoginError> {
+        match self.mac.account().await {
+            Ok(mac) if file.logins.iter().any(|login| is_saved_as(login, &mac)) => Ok(None),
+            Ok(mac) => {
+                self.take_mac(file, &mac);
+                Ok(self.mac_account.get().map(|mac| mac.name.clone()))
+            }
+            Err(why) => match self.mac_account.get() {
+                // Found before, so what is asked of it fails under its name.
+                Some(mac) => Ok(Some(mac.name.clone())),
+                None => Err(why),
+            },
+        }
+    }
+
     fn take_mac(&self, file: &CloudFile, mac: &MacAccount) {
         let (org_uuid, org_name) = (mac.org_uuid.as_deref(), mac.org_name.as_deref());
-        let is_saved = |login: &CloudLogin| login.is_of(&mac.account_uuid, org_uuid, org_name);
-        if file.logins.iter().any(is_saved) {
-            return;
-        }
         self.mac_account.get_or_init(|| {
             let taken = file.logins.iter().map(|login| login.name.clone()).collect();
             Account {
@@ -554,7 +577,13 @@ impl Cloud {
     /// The saved logins, then the one of this Mac if [`Self::logins`] has found it. It stands last
     /// so that a start, which takes the first of equals, prefers an account other than the Mac's.
     fn accounts_in(&self, file: &CloudFile) -> Vec<Account> {
-        let saved = file.logins.iter().map(Account::saved);
+        let saved = file.logins.iter().map(|login| {
+            let mut one = Account::saved(login);
+            if self.replaced.get() == Some(&one.name) {
+                one.source = Source::ThisMac;
+            }
+            one
+        });
         saved.chain(self.mac_account.get().cloned()).collect()
     }
 
@@ -576,10 +605,9 @@ impl Cloud {
     /// Code can be signed in to another organization of the same person since.
     async fn owner(&self, file: &CloudFile, started: &StartedMachine) -> Option<String> {
         let find = || {
-            self.accounts_in(file).into_iter().find(|one| {
-                one.name == started.login
-                    && (started.org_uuid.is_none() || started.org_uuid == one.org_uuid)
-            })
+            self.accounts_in(file)
+                .into_iter()
+                .find(|one| one.has_started(started))
         };
         if let Some(owner) = find() {
             return Some(owner.name);
@@ -589,21 +617,92 @@ impl Cloud {
         find().map(|owner| owner.name)
     }
 
-    /// Why a machine that no login has may still be there, if there is a reason to think so.
-    async fn may_be_hidden(&self, started: Option<&StartedMachine>) -> Option<String> {
-        let started = started.map(|started| {
-            format!(
-                "it was started on {}, which is not signed in here now",
-                started.login
-            )
+    /// Why the machine `id` may be there though none of the logins asked has it, with the exit code
+    /// of that. `None` when it is gone: a script starts the task of such a machine again.
+    /// `account` is the only login asked, if one was named.
+    async fn may_be_hidden(
+        &self,
+        file: &CloudFile,
+        id: &MachineId,
+        account: Option<&str>,
+    ) -> Option<(i32, String)> {
+        let signed_in = self.accounts_in(file);
+        let was_asked = |one: &Account| account.is_none_or(|name| name == one.name);
+        let mut recorded = file
+            .machines
+            .iter()
+            .filter(|(machine, _)| id.begins(machine))
+            .map(|(_, started)| started)
+            .peekable();
+        let is_recorded = recorded.peek().is_some();
+        let elsewhere = recorded.find(|started| {
+            !signed_in
+                .iter()
+                .any(|one| was_asked(one) && one.has_started(started))
         });
-        let no_mac = self.mac.account().await.err();
-        let no_mac = no_mac.filter(|why| *why != MacLoginError::Absent);
-        let whys: Vec<String> = started
+        if is_recorded && elsewhere.is_none() {
+            return None;
+        }
+        // A login that was named is saved or was identified, so the Mac's hides nothing then.
+        let no_mac = match account {
+            Some(_) => None,
+            None => self.mac.account().await.err(),
+        };
+        let no_mac = no_mac.filter(|why| match why {
+            MacLoginError::Absent => false,
+            // It has started no machine, unless the record says so.
+            MacLoginError::NoScope => elsewhere.is_some(),
+            _ => true,
+        });
+        let elsewhere = elsewhere.map(|started| {
+            let login = &started.login;
+            let organization = if signed_in.iter().any(|one| one.name == *login) {
+                " in another organization"
+            } else {
+                ""
+            };
+            let state = match (account, &no_mac) {
+                (Some(_), _) => ", which was not asked",
+                (None, None) => ", which is not signed in here now",
+                // It may be the login that `no_mac` is about.
+                (None, Some(_)) => "",
+            };
+            format!("it was started on {login}{organization}{state}")
+        });
+        let code = no_mac.as_ref().map_or(LOGIN, mac_code);
+        let whys: Vec<String> = elsewhere
             .into_iter()
             .chain(no_mac.map(|why| why.to_string()))
             .collect();
-        (!whys.is_empty()).then(|| whys.join("; "))
+        (!whys.is_empty()).then(|| (code, whys.join("; ")))
+    }
+
+    /// Whether calls as `login` are made with the login of this Mac.
+    fn is_mac(&self, login: &str) -> bool {
+        self.mac_account.get().is_some_and(|mac| mac.name == login)
+            || self.replaced.get().is_some_and(|name| name == login)
+    }
+
+    async fn mac_client(&self) -> Result<CloudClient, MacLoginError> {
+        let token = self.mac.token(None).await?;
+        Ok(CloudClient::as_mac(
+            &self.http,
+            &self.api_base,
+            &token,
+            &self.mac,
+        ))
+    }
+
+    /// The API as the login of this Mac, if that is of the same account as `dead`, a saved one that
+    /// Anthropic no longer takes.
+    async fn stand_in(&self, dead: &CloudLogin) -> Option<CloudClient> {
+        let mac = self.mac.account().await.ok()?;
+        if !is_saved_as(dead, &mac) {
+            return None;
+        }
+        let client = self.mac_client().await.ok()?;
+        self.replaced.get_or_init(|| dead.name.clone());
+        Some(client)
     }
 
     /// The API as `login`, unless its token in `file` is about to expire.
@@ -620,19 +719,16 @@ impl Cloud {
     ///
     /// The token of this Mac's login is read and never refreshed ([`MacLogin`]).
     async fn client_for(&self, login: &str) -> anyhow::Result<CloudClient> {
-        if self.mac_account.get().is_some_and(|mac| mac.name == login) {
-            let token = self.mac.token(None).await?;
-            return Ok(CloudClient::as_mac(
-                &self.http,
-                &self.api_base,
-                &token,
-                &self.mac,
-            ));
+        if self.is_mac(login) {
+            return Ok(self.mac_client().await?);
         }
         if let Some(client) = self.fresh_client(&self.store.read()?, login)? {
             return Ok(client);
         }
         let mut locked = self.store.lock().await?;
+        if self.is_mac(login) {
+            return Ok(self.mac_client().await?);
+        }
         if let Some(client) = self.fresh_client(&locked.file, login)? {
             return Ok(client);
         }
@@ -640,7 +736,9 @@ impl Cloud {
         let tokens = match refresh_access_token_at(&self.http, &spent, &self.token_endpoint).await {
             Ok(tokens) => tokens,
             Err(OAuthError::AuthRejected { .. }) => {
-                return Err(DeadLogin(login.to_string()).into());
+                // Under the lock still, so that calls at the same time ask for one refresh.
+                let stand_in = self.stand_in(locked.file.login(login)?).await;
+                return stand_in.ok_or_else(|| DeadLogin(login.to_string()).into());
             }
             Err(OAuthError::Transient(why)) => bail!(
                 "could not refresh the cloud login '{login}': {}",
@@ -656,6 +754,15 @@ impl Cloud {
         locked.save()?;
         Ok(client)
     }
+}
+
+/// Whether the saved `login` is of the same account and organization as the one of this Mac.
+fn is_saved_as(login: &CloudLogin, mac: &MacAccount) -> bool {
+    login.is_of(
+        &mac.account_uuid,
+        mac.org_uuid.as_deref(),
+        mac.org_name.as_deref(),
+    )
 }
 
 /// What every verb says when there is no login at all, with `why` there is none on this Mac.
@@ -830,9 +937,28 @@ fn task_words(text: &str) -> String {
     one_line(&blank_keys(text), TASK_CHARS)
 }
 
-/// How the keys people paste into a task begin: those of Anthropic and `OpenAI`, GitHub, Slack and
-/// AWS.
-const KEY_STARTS: [&str; 6] = ["sk-", "ghp_", "gho_", "github_pat_", "xox", "AKIA"];
+/// How the keys people paste into a task begin: those of Anthropic and `OpenAI`, GitHub, GitLab,
+/// Slack, AWS and Google, and a JSON web token.
+const KEY_STARTS: [&str; 12] = [
+    "sk-",
+    "ghp_",
+    "gho_",
+    "ghs_",
+    "ghu_",
+    "github_pat_",
+    "glpat-",
+    "xox",
+    "AKIA",
+    ASIA,
+    "AIza",
+    "eyJ",
+];
+
+/// The one start that is a word too.
+const ASIA: &str = "ASIA";
+
+/// The fewest letters and digits in a row that no word or name of a branch has with a digit in it.
+const KEY_RUN: usize = 16;
 
 /// `text` on one line, with `[key]` for each word that looks like a key, and for what follows
 /// `Bearer`.
@@ -842,7 +968,11 @@ fn blank_keys(text: &str) -> String {
         .split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|word| !word.is_empty())
         .map(|word| {
-            let blank = after_bearer || holds_key(word);
+            // A sign by itself, as in `Bearer : x`, is not what follows.
+            if !word.contains(char::is_alphanumeric) {
+                return word;
+            }
+            let blank = after_bearer || holds_bearer(word) || holds_key(word);
             after_bearer = word
                 .trim_end_matches(|c: char| !c.is_alphanumeric())
                 .to_lowercase()
@@ -853,15 +983,47 @@ fn blank_keys(text: &str) -> String {
     words.join(" ")
 }
 
-/// Whether a key begins in `word`: at its start, or after a sign such as `=` or a quote. The `sk-`
-/// of `task-list` is none.
+/// Whether `word` has both `Bearer` and its key, as `Bearer:x`, `Bearer=x` or `Bearer%20x`. A
+/// `bearer-token` is a word.
+fn holds_bearer(word: &str) -> bool {
+    let word = word.to_ascii_lowercase();
+    word.match_indices("bearer").any(|(at, bearer)| {
+        let rest = &word[at + bearer.len()..];
+        rest.find(char::is_alphanumeric)
+            .is_some_and(|key| rest[..key].contains([':', '=', '%']))
+    })
+}
+
+/// Whether a key begins in `word`: at its start or after a sign such as `=` or a quote, and
+/// anywhere if it is as long as keys are. The `sk-` of `task-list` is none.
 fn holds_key(word: &str) -> bool {
     KEY_STARTS.iter().any(|start| {
         word.match_indices(start).any(|(at, _)| {
-            let before = word[..at].chars().next_back();
-            before.is_none_or(|c| !c.is_alphanumeric())
+            (*start != ASIA && ends_apart(&word[..at])) || is_long_key(&word[at + start.len()..])
         })
     })
+}
+
+/// Whether what comes after `before` is a word of its own: after nothing, a sign, or a sign that
+/// is written out, as `%3D` or a `\n` of two characters.
+fn ends_apart(before: &str) -> bool {
+    let Some(last) = before.chars().next_back() else {
+        return true;
+    };
+    !last.is_alphanumeric()
+        || matches!(before.as_bytes(), [.., b'%', high, low]
+            if high.is_ascii_hexdigit() && low.is_ascii_hexdigit())
+        || [r"\n", r"\r", r"\t"]
+            .iter()
+            .any(|sign| before.ends_with(sign))
+}
+
+/// Whether `rest`, as far as it can be of one key, has [`KEY_RUN`] letters and digits in a row.
+fn is_long_key(rest: &str) -> bool {
+    let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-'));
+    rest[..end.unwrap_or(rest.len())]
+        .split(['_', '-'])
+        .any(|run| run.len() >= KEY_RUN && run.contains(|c: char| c.is_ascii_digit()))
 }
 
 /// `text` with its line breaks and no other control characters, for the same reason.
