@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use tcr::base::config;
 
+pub(crate) mod cloud;
 pub(crate) mod peer;
 pub(crate) mod run;
 pub(crate) mod server;

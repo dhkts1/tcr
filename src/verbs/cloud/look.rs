@@ -1,0 +1,173 @@
+//! What a machine's newest events say that the session list does not: whether its turn ended,
+//! whether helpers still run, and the last thing it said.
+//!
+//! `worker_status: idle` means only that the main thread rests. Subagents and background commands
+//! go on without it, and it wakes when one reports. Claude Code logs a `system` event when such a
+//! task starts (`task_started`) and when it ends (`task_notification`), and may log the whole set
+//! of running ones (`background_tasks_changed`). A task that started and has not ended is a
+//! running helper. That none run is known only from such a set or from the whole log, so a long
+//! log read in part says "unknown" and never "none".
+
+use std::collections::HashSet;
+
+use futures::future::join_all;
+use serde_json::Value;
+
+use super::log::turn_end;
+use super::machines::{Fleet, Machine};
+use super::{Cloud, list};
+use crate::clients::cloud::{CloudClient, CloudError, CloudId};
+
+/// Event pages read for one row of a table: one, so the table stays cheap.
+pub(super) const GLANCE: usize = 1;
+
+/// Event pages read before a machine is called finished: 10,000 events.
+pub(super) const THOROUGH: usize = 20;
+
+/// Machines read at the same time.
+const AT_ONCE: usize = 8;
+
+/// Where the newest turn stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Turn {
+    Ended,
+    /// A message is waiting for the machine, or it is on its way through one.
+    Asked,
+    /// The events do not say.
+    Unclear,
+}
+
+pub(super) struct Look {
+    pub(super) turn: Turn,
+    /// How many helpers run, or `None` when the events read do not settle it.
+    pub(super) helpers: Option<usize>,
+    /// The last text the machine wrote.
+    pub(super) said: Option<String>,
+}
+
+impl Cloud {
+    /// Look at each machine of `fleet` that `wanted` picks, up to `pages` deep, and settle its
+    /// state. One that cannot be read keeps the state the list gave it.
+    pub(super) async fn look_at(
+        &self,
+        fleet: &mut Fleet,
+        pages: usize,
+        wanted: impl Fn(&Machine) -> bool,
+    ) {
+        let mut machines: Vec<&mut Machine> =
+            fleet.machines.iter_mut().filter(|m| wanted(m)).collect();
+        for some in machines.chunks_mut(AT_ONCE) {
+            let looks = join_all(some.iter().map(|m| self.look(&m.login, &m.id, pages))).await;
+            for (machine, look) in some.iter_mut().zip(looks) {
+                match look {
+                    Ok(look) => machine.settle(look),
+                    Err(why) => {
+                        tracing::debug!(error = %why, "a machine's events were not read");
+                    }
+                }
+            }
+        }
+    }
+
+    async fn look(&self, login: &str, id: &CloudId, pages: usize) -> anyhow::Result<Look> {
+        let client = self.client_for(login).await?;
+        Ok(read(&client, id, pages).await?)
+    }
+}
+
+async fn read(client: &CloudClient, id: &CloudId, pages: usize) -> Result<Look, CloudError> {
+    // Deep reads take bigger pages than a glance, which wants only the last few lines.
+    let size = if pages == GLANCE { 100 } else { 500 };
+    let mut events: Vec<Value> = Vec::new();
+    let mut cursor = String::new();
+    let mut helpers = None;
+    for _ in 0..pages {
+        let path = format!("/v1/code/sessions/{id}/events?limit={size}{cursor}");
+        let body = client.get(&path).await?;
+        events.extend_from_slice(list(&body, "data"));
+        let next = next_page(&body);
+        helpers = running_helpers(&events, next.is_none());
+        match next {
+            Some(next) if helpers.is_none() => cursor = next,
+            _ => break,
+        }
+    }
+    let turn = if turn_end(&events).is_some() {
+        Turn::Ended
+    } else if newest_of_a_turn(&events) == Some("user") {
+        Turn::Asked
+    } else {
+        Turn::Unclear
+    };
+    Ok(Look {
+        turn,
+        helpers,
+        said: last_said(&events),
+    })
+}
+
+/// The `&cursor=` of the page after `body`, or `None` at the end. Only a missing cursor ends a
+/// list; a page can be empty.
+pub(super) fn next_page(body: &Value) -> Option<String> {
+    let next = body["next_cursor"]
+        .as_str()
+        .filter(|next| !next.is_empty())?;
+    let next: String = form_urlencoded::byte_serialize(next.as_bytes()).collect();
+    Some(format!("&cursor={next}"))
+}
+
+fn newest_of_a_turn(newest_first: &[Value]) -> Option<&str> {
+    newest_first
+        .iter()
+        .filter_map(|event| event["event_type"].as_str())
+        .find(|kind| matches!(*kind, "result" | "assistant" | "user"))
+}
+
+/// How many helpers run. `whole` says that `newest_first` is the whole log. A count above zero is
+/// certain and may be low; zero is given only when it is certain.
+fn running_helpers(newest_first: &[Value], whole: bool) -> Option<usize> {
+    let mut ended: HashSet<&str> = HashSet::new();
+    let mut running: HashSet<&str> = HashSet::new();
+    let mut certain = whole;
+    for event in newest_first {
+        let payload = &event["payload"];
+        let task = payload["task_id"].as_str();
+        match (payload["subtype"].as_str(), task) {
+            (Some("task_notification"), Some(task)) => {
+                ended.insert(task);
+            }
+            (Some("task_started"), Some(task)) if !ended.contains(task) => {
+                running.insert(task);
+            }
+            (Some("background_tasks_changed"), _) if payload["tasks"].is_array() => {
+                let listed = list(payload, "tasks")
+                    .iter()
+                    .filter_map(|task| task["task_id"].as_str());
+                running.extend(listed.filter(|task| !ended.contains(task)));
+                certain = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    (certain || !running.is_empty()).then_some(running.len())
+}
+
+/// The newest text in a result or an assistant message.
+fn last_said(newest_first: &[Value]) -> Option<String> {
+    newest_first.iter().find_map(|event| {
+        let payload = &event["payload"];
+        match event["event_type"].as_str()? {
+            "result" => payload["result"].as_str().map(str::to_string),
+            "assistant" => {
+                let texts: Vec<&str> = list(&payload["message"], "content")
+                    .iter()
+                    .filter_map(|block| block["text"].as_str())
+                    .collect();
+                (!texts.is_empty()).then(|| texts.join("\n"))
+            }
+            _ => None,
+        }
+        .filter(|text| !text.trim().is_empty())
+    })
+}

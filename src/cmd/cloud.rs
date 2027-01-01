@@ -1,0 +1,397 @@
+//! `tcr cloud`: the arguments, and printing what [`tcr::verbs::cloud`] answers.
+
+use std::io::{IsTerminal as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context as _, bail};
+use clap::Subcommand;
+use tcr::clients::cloud::CloudId;
+use tcr::verbs::cloud::{Cloud, MachineId, NewLauncher, Reply, Repo, parse_length};
+
+use super::ConfigFile;
+
+/// How long `tcr cloud wait` waits unless told.
+const DEFAULT_WAIT: Duration = Duration::from_secs(30 * 60);
+
+#[derive(clap::Args)]
+pub(crate) struct CloudArgs {
+    #[command(subcommand)]
+    action: CloudAction,
+}
+
+#[derive(Subcommand)]
+enum CloudAction {
+    /// List the open cloud machines of every account, newest activity first.
+    Machines(MachinesArgs),
+    /// Start a machine on a task, on the account with the fewest starts in the past
+    /// hour. An account at its limit is set aside and the next one tried.
+    #[command(visible_alias = "run")]
+    Start(StartArgs),
+    /// Print what a machine has done, one line an event, and its final answer.
+    Log(LogArgs),
+    /// Send a machine a message. An idle one wakes, with its files and history.
+    Send(SendArgs),
+    /// Wait until machines are finished, the helpers they started included, and print
+    /// the last thing each said.
+    Wait(WaitArgs),
+    /// Interrupt what a machine is doing. It stays open for more work.
+    Stop(StopArgs),
+    /// Close machines.
+    Close(CloseArgs),
+    /// Sign an account in through the browser for cloud machines. Separate from
+    /// `tcr login`, and signing in again replaces that account's sign-in.
+    Login(LoginArgs),
+    /// List the accounts signed in for cloud machines, with their machines and limits.
+    Accounts(LoginArgs),
+    /// List the environments an account can start machines in.
+    Environments(ReadArgs),
+    /// Manage launchers, what a machine is started from.
+    Launcher(LauncherArgs),
+}
+
+/// `login` and `accounts`: where the sign-ins are.
+#[derive(clap::Args)]
+struct LoginArgs {
+    #[command(flatten)]
+    config: ConfigFile,
+}
+
+/// The flags of every verb that reads one account.
+#[derive(clap::Args)]
+struct ReadArgs {
+    #[command(flatten)]
+    config: ConfigFile,
+    /// The cloud account, by the exact name `tcr cloud accounts` shows.
+    #[arg(long)]
+    account: Option<String>,
+    /// Print Anthropic's answer as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct MachinesArgs {
+    #[command(flatten)]
+    read: ReadArgs,
+    /// Show closed machines too.
+    #[arg(long)]
+    all: bool,
+}
+
+#[derive(clap::Args)]
+struct StartArgs {
+    /// What the machine is to do.
+    task: String,
+    /// A GitHub repository the machine gets, as OWNER/REPO. Repeat it for more.
+    #[arg(long, conflicts_with = "launcher")]
+    repo: Vec<Repo>,
+    /// Fire this launcher instead of the one tcr keeps for the repositories.
+    #[arg(long)]
+    launcher: Option<CloudId>,
+    /// When every account is at its limit, wait for the first to be free.
+    #[arg(long)]
+    wait: bool,
+    #[command(flatten)]
+    read: ReadArgs,
+}
+
+#[derive(clap::Args)]
+struct LogArgs {
+    /// A machine id, the start of one, or its claude.ai/code link.
+    id: MachineId,
+    /// Keep printing new events until the machine's turn ends.
+    #[arg(long, conflicts_with = "json")]
+    follow: bool,
+    /// How many of the newest events to read (100 when not given).
+    #[arg(long)]
+    limit: Option<u32>,
+    #[command(flatten)]
+    read: ReadArgs,
+}
+
+#[derive(clap::Args)]
+struct SendArgs {
+    /// A machine id, the start of one, or its claude.ai/code link.
+    #[arg(required_unless_present = "file", conflicts_with = "file")]
+    id: Option<MachineId>,
+    /// The message.
+    #[arg(required_unless_present = "file", conflicts_with = "file")]
+    text: Option<String>,
+    /// Send one message a line from this file, each an id, a tab and the text. `-`
+    /// reads standard input.
+    #[arg(long)]
+    file: Option<PathBuf>,
+    #[command(flatten)]
+    read: ReadArgs,
+}
+
+#[derive(clap::Args)]
+struct WaitArgs {
+    /// Machine ids, the starts of some, or their claude.ai/code links.
+    #[arg(required = true)]
+    ids: Vec<MachineId>,
+    /// Return when the first of them is finished, not all.
+    #[arg(long)]
+    any: bool,
+    /// Give up after this long, such as 90s or 1h30m (30m when not given).
+    #[arg(long, value_parser = parse_length)]
+    timeout: Option<Duration>,
+    #[command(flatten)]
+    read: ReadArgs,
+}
+
+#[derive(clap::Args)]
+struct StopArgs {
+    /// A machine id, the start of one, or its claude.ai/code link.
+    id: MachineId,
+    #[command(flatten)]
+    config: ConfigFile,
+    /// The cloud account, by the exact name `tcr cloud accounts` shows.
+    #[arg(long)]
+    account: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct CloseArgs {
+    /// Machine ids, the starts of some, or their claude.ai/code links.
+    #[arg(required_unless_present = "idle", conflicts_with = "idle")]
+    ids: Vec<MachineId>,
+    /// Close every finished machine, after showing them and asking. One whose helpers
+    /// still run, or may, stays open.
+    #[arg(long)]
+    idle: bool,
+    /// With `--idle`, do not ask.
+    #[arg(long, requires = "idle")]
+    yes: bool,
+    #[command(flatten)]
+    config: ConfigFile,
+    /// The cloud account, by the exact name `tcr cloud accounts` shows.
+    #[arg(long)]
+    account: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct LauncherArgs {
+    #[command(subcommand)]
+    action: LauncherAction,
+}
+
+#[derive(Subcommand)]
+enum LauncherAction {
+    /// List an account's launchers.
+    List(ReadArgs),
+    /// Create a launcher with no schedule and no connectors.
+    Create(LauncherCreateArgs),
+    /// Show one launcher.
+    Get(LauncherGetArgs),
+    /// Change one launcher.
+    Update(LauncherUpdateArgs),
+}
+
+#[derive(clap::Args)]
+struct LauncherCreateArgs {
+    /// A GitHub repository its machines get, as OWNER/REPO. Repeat it for more.
+    #[arg(long)]
+    repo: Vec<Repo>,
+    /// Its name. Without one it is the launcher `tcr cloud start` uses for these
+    /// repositories.
+    #[arg(long)]
+    name: Option<String>,
+    /// The model its machines run.
+    #[arg(long)]
+    model: Option<String>,
+    /// The environment its machines run in. Needed only when the account has several.
+    #[arg(long)]
+    environment: Option<CloudId>,
+    #[command(flatten)]
+    read: ReadArgs,
+}
+
+#[derive(clap::Args)]
+struct LauncherGetArgs {
+    /// The launcher's id.
+    id: CloudId,
+    #[command(flatten)]
+    read: ReadArgs,
+}
+
+#[derive(clap::Args)]
+struct LauncherUpdateArgs {
+    /// The launcher's id.
+    id: CloudId,
+    /// The change, as the JSON object Anthropic's API takes. It may be partial.
+    #[arg(long)]
+    body: String,
+    #[command(flatten)]
+    read: ReadArgs,
+}
+
+/// `tcr cloud …`. An error is printed as `main` prints one, and then ends the process with the
+/// code `docs/cli.md` gives its kind, which an error returned from `main` cannot.
+pub(crate) async fn run_cloud(args: CloudArgs) -> anyhow::Result<()> {
+    if let Err(why) = act(args).await {
+        eprintln!("Error: {why:?}");
+        std::process::exit(tcr::verbs::cloud::exit_code(&why));
+    }
+    Ok(())
+}
+
+async fn act(args: CloudArgs) -> anyhow::Result<()> {
+    let cloud = |config: &ConfigFile| Cloud::new(&config.path());
+    let reply = match args.action {
+        CloudAction::Machines(a) => {
+            cloud(&a.read.config)?
+                .machines(a.read.account.as_deref(), a.all, a.read.json)
+                .await?
+        }
+        CloudAction::Start(a) => {
+            cloud(&a.read.config)?
+                .start(
+                    &a.task,
+                    &a.repo,
+                    a.launcher.as_ref(),
+                    a.read.account.as_deref(),
+                    a.wait,
+                    a.read.json,
+                )
+                .await?
+        }
+        CloudAction::Log(a) => {
+            return cloud(&a.read.config)?
+                .log(
+                    &a.id,
+                    a.read.account.as_deref(),
+                    a.limit,
+                    a.follow,
+                    a.read.json,
+                    |text| println!("{text}"),
+                )
+                .await;
+        }
+        CloudAction::Send(a) => {
+            let cloud = cloud(&a.read.config)?;
+            let account = a.read.account.as_deref();
+            match (&a.id, &a.text, &a.file) {
+                (Some(id), Some(text), None) => cloud.send(id, text, account, a.read.json).await?,
+                (None, None, Some(file)) => {
+                    let lines = read_lines(file)?;
+                    cloud.send_lines(&lines, account, a.read.json).await?
+                }
+                _ => bail!("give an id and a message, or --file"),
+            }
+        }
+        CloudAction::Wait(a) => {
+            cloud(&a.read.config)?
+                .wait(
+                    &a.ids,
+                    a.read.account.as_deref(),
+                    a.any,
+                    a.timeout.unwrap_or(DEFAULT_WAIT),
+                    a.read.json,
+                )
+                .await?
+        }
+        CloudAction::Stop(a) => cloud(&a.config)?.stop(&a.id, a.account.as_deref()).await?,
+        CloudAction::Close(a) if a.idle => {
+            cloud(&a.config)?
+                .close_idle(a.account.as_deref(), |list| confirm_close(list, a.yes))
+                .await?
+        }
+        CloudAction::Close(a) => {
+            cloud(&a.config)?
+                .close(&a.ids, a.account.as_deref())
+                .await?
+        }
+        CloudAction::Login(a) => cloud(&a.config)?.login().await?,
+        CloudAction::Accounts(a) => cloud(&a.config)?.accounts().await?,
+        CloudAction::Environments(a) => {
+            cloud(&a.config)?
+                .environments(a.account.as_deref(), a.json)
+                .await?
+        }
+        CloudAction::Launcher(a) => run_launcher(a.action).await?,
+    };
+    print(&reply);
+    if reply.code != 0 {
+        std::process::exit(reply.code);
+    }
+    Ok(())
+}
+
+async fn run_launcher(action: LauncherAction) -> anyhow::Result<Reply> {
+    let cloud = |config: &ConfigFile| Cloud::new(&config.path());
+    match action {
+        LauncherAction::List(a) => {
+            cloud(&a.config)?
+                .launchers(a.account.as_deref(), a.json)
+                .await
+        }
+        LauncherAction::Create(a) => {
+            let new = NewLauncher {
+                repos: a.repo,
+                name: a.name,
+                model: a.model,
+                environment: a.environment,
+            };
+            cloud(&a.read.config)?
+                .create_launcher(new, a.read.account.as_deref(), a.read.json)
+                .await
+        }
+        LauncherAction::Get(a) => {
+            cloud(&a.read.config)?
+                .launcher(&a.id, a.read.account.as_deref(), a.read.json)
+                .await
+        }
+        LauncherAction::Update(a) => {
+            let change: serde_json::Value =
+                serde_json::from_str(&a.body).context("--body is not JSON")?;
+            if !change.is_object() {
+                bail!("--body must be a JSON object");
+            }
+            cloud(&a.read.config)?
+                .update_launcher(&a.id, &change, a.read.account.as_deref(), a.read.json)
+                .await
+        }
+    }
+}
+
+fn print(reply: &Reply) {
+    if !reply.out.is_empty() {
+        println!("{}", reply.out);
+    }
+    for note in &reply.notes {
+        eprintln!("{note}");
+    }
+}
+
+/// The whole of `file`, or of standard input for `-`.
+fn read_lines(file: &Path) -> anyhow::Result<String> {
+    if file == Path::new("-") {
+        return std::io::read_to_string(std::io::stdin()).context("reading standard input");
+    }
+    std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))
+}
+
+/// Show `list` and ask. `yes` shows it and asks nothing.
+fn confirm_close(list: &str, yes: bool) -> anyhow::Result<bool> {
+    eprintln!("{list}");
+    if yes {
+        return Ok(true);
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("nothing was closed: there is no terminal to ask on, so pass --yes");
+    }
+    eprint!("Close them? [y/N] ");
+    std::io::stderr()
+        .flush()
+        .context("could not show the question")?;
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .context("could not read the answer")?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}

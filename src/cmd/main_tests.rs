@@ -711,3 +711,52 @@ mod routing_cli_tests {
         ));
     }
 }
+
+/// `tcr cloud`: every form the docs give parses, `run` is `start`, and the forms that could
+/// close or start the wrong thing do not.
+#[test]
+fn the_cloud_verbs_parse_as_documented() {
+    for line in [
+        "tcr cloud login",
+        "tcr cloud accounts",
+        "tcr cloud machines --all --json",
+        "tcr cloud start task --repo owner/one --repo owner/two",
+        "tcr cloud run task --launcher trig_1 --account alice@example.com",
+        "tcr cloud log cse_1 --follow",
+        "tcr cloud send https://claude.ai/code/session_1 text",
+        "tcr cloud stop session_1",
+        "tcr cloud close cse_1 cse_2",
+        "tcr cloud send --file - --json",
+        "tcr cloud wait cse_1 cse_2 --any --timeout 1h30m",
+        "tcr cloud start task --wait",
+        "tcr cloud close --idle --yes",
+        "tcr cloud environments",
+        "tcr cloud launcher list",
+        "tcr cloud launcher create --repo owner/one --environment env_1",
+        "tcr cloud launcher get trig_1",
+        "tcr cloud launcher update trig_1 --body {}",
+    ] {
+        let argv: Vec<&str> = line.split(' ').collect();
+        if let Err(e) = Cli::try_parse_from(&argv) {
+            panic!("`{line}` must parse: {e}");
+        }
+    }
+    for line in [
+        "tcr cloud close",
+        "tcr cloud send cse_1",
+        "tcr cloud send cse_1 text --file tasks.tsv",
+        "tcr cloud wait",
+        "tcr cloud wait cse_1 --timeout 30",
+        "tcr cloud close --idle cse_1",
+        "tcr cloud close cse_1 --yes",
+        "tcr cloud start task --repo not-a-repo",
+        "tcr cloud start task --repo owner/one --launcher trig_1",
+        "tcr cloud stop ../cse_1/..",
+    ] {
+        let argv: Vec<&str> = line.split(' ').collect();
+        assert!(
+            Cli::try_parse_from(&argv).is_err(),
+            "`{line}` must not parse"
+        );
+    }
+}

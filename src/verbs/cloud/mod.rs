@@ -1,0 +1,538 @@
+//! `tcr cloud`: Claude cloud machines (claude.ai/code sessions) on any account signed in for it.
+//!
+//! A machine runs on Anthropic's side and is paid by the account that started it; nothing here
+//! goes through the proxy. The work is split by what it acts on: [`machines`] lists, sends to,
+//! stops and closes machines, [`log`] reads one, [`start`] starts one on the account with the
+//! most room, and [`launchers`] holds the launchers a start fires.
+//!
+//! Every verb returns a [`Reply`] and prints nothing, except `log`, which hands over its text as
+//! it arrives because `--follow` runs for as long as the machine does.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::{Context as _, anyhow, bail};
+use futures::future::join_all;
+use serde_json::Value;
+use tcr_status_wire::CloudUse;
+use time::OffsetDateTime;
+
+use self::machines::Fleet;
+use crate::clients::cloud::{API_BASE, CloudClient, CloudError, CloudId};
+use crate::clients::oauth::{
+    OAuthError, Profile, TOKEN_ENDPOINT, Tokens, is_expiring_soon, refresh_access_token_at,
+};
+use crate::stores::cloud::{
+    Action, ActionLine, CloudFile, CloudLogin, CloudStore, NoLogin, Outcome, no_logins,
+};
+
+mod launchers;
+mod log;
+mod look;
+mod machines;
+mod start;
+#[cfg(test)]
+mod tests;
+mod wait;
+
+pub use launchers::{NewLauncher, Repo};
+pub use machines::MachineId;
+
+/// How long `tcr status` waits for the session lists.
+const STATUS_WAIT: Duration = Duration::from_secs(3);
+
+/// Exit code: the machine is closed, or there is none.
+const GONE: i32 = 10;
+/// Exit code: the machine was not done, or did not stop, within the time given.
+const BUSY: i32 = 11;
+/// Exit code: every account is at its start limit.
+const AT_LIMIT: i32 = 12;
+/// Exit code: no such cloud login, or Anthropic refuses it.
+const LOGIN: i32 = 13;
+
+/// An error with an exit code of its own.
+#[derive(Debug, thiserror::Error)]
+#[error("{why}")]
+struct Coded {
+    code: i32,
+    why: String,
+}
+
+fn coded(code: i32, why: String) -> anyhow::Error {
+    Coded { code, why }.into()
+}
+
+/// The exit code for `why`: 1 unless it is one of the kinds a script can act on.
+pub fn exit_code(why: &anyhow::Error) -> i32 {
+    if let Some(coded) = why.downcast_ref::<Coded>() {
+        return coded.code;
+    }
+    if why.is::<DeadLogin>() || why.is::<NoLogin>() {
+        return LOGIN;
+    }
+    if why.is::<start::AllAtLimit>() {
+        return AT_LIMIT;
+    }
+    match why.downcast_ref() {
+        Some(CloudError::Refused { status: 401, .. }) => LOGIN,
+        Some(CloudError::Refused { status: 404, .. }) => GONE,
+        Some(CloudError::Refused { status: 409, .. }) => BUSY,
+        _ => 1,
+    }
+}
+
+/// One exit code for several results: 0 when all are 0, the code the failures share, else 1.
+fn shared_code(codes: impl IntoIterator<Item = i32>) -> i32 {
+    codes
+        .into_iter()
+        .filter(|code| *code != 0)
+        .reduce(|one, other| if one == other { one } else { 1 })
+        .unwrap_or(0)
+}
+
+/// What a verb has to say.
+#[derive(Debug, Default)]
+pub struct Reply {
+    /// For stdout.
+    pub out: String,
+    /// For stderr, one line each.
+    pub notes: Vec<String>,
+    /// The exit code. Not 0 when part of the work failed, though `out` holds the rest.
+    pub code: i32,
+}
+
+impl Reply {
+    fn of(out: impl Into<String>) -> Self {
+        Self {
+            out: out.into(),
+            ..Self::default()
+        }
+    }
+
+    fn json(value: &Value) -> anyhow::Result<Self> {
+        Ok(Self::of(serde_json::to_string_pretty(value)?))
+    }
+}
+
+/// The verbs, over one store and one API.
+pub struct Cloud {
+    store: CloudStore,
+    http: reqwest::Client,
+    api_base: String,
+    token_endpoint: String,
+    /// Between two looks at a machine that is being stopped or followed.
+    poll: Duration,
+    /// Between two looks at the machines `wait` waits for.
+    wait_poll: Duration,
+    /// How long a stop waits for the machine to confirm it.
+    stop_wait: Duration,
+}
+
+/// A login whose refresh token Anthropic no longer takes. Its own type because a start that
+/// chooses its own account passes over one.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Anthropic no longer accepts the cloud login '{0}': run `tcr cloud login` and sign in as it"
+)]
+struct DeadLogin(String);
+
+impl Cloud {
+    /// The live API, and the logins beside `config_file`.
+    pub fn new(config_file: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            store: CloudStore::beside(config_file),
+            // No ambient proxy: inside a `tcr run` shell it is tcr itself, which would put one of
+            // its pool accounts on the request.
+            http: crate::base::http_client::builder()
+                .no_proxy()
+                .build()
+                .context("building the HTTP client")?,
+            api_base: API_BASE.to_string(),
+            token_endpoint: TOKEN_ENDPOINT.to_string(),
+            poll: Duration::from_secs(2),
+            wait_poll: Duration::from_secs(10),
+            stop_wait: Duration::from_secs(30),
+        })
+    }
+
+    /// Sign an account in through the browser and save it for the other verbs.
+    pub async fn login(&self) -> anyhow::Result<Reply> {
+        let (tokens, profile) = crate::verbs::login::cloud_sign_in().await?;
+        let name = self.save_login(tokens, profile).await?;
+        Ok(Reply::of(format!("Saved the cloud login '{name}'.")))
+    }
+
+    async fn save_login(&self, tokens: Tokens, profile: Profile) -> anyhow::Result<String> {
+        let (Some(name), Some(account_uuid)) = (profile.email, profile.account_uuid) else {
+            bail!("Anthropic did not say whose login this is, so it was not saved; sign in again");
+        };
+        let refresh_token = tokens
+            .refresh_token
+            .context("the sign-in brought no refresh token")?;
+        let login = CloudLogin {
+            name,
+            account_uuid,
+            org_uuid: profile.org_uuid,
+            org_name: profile.org_name,
+            access_token: tokens.access_token,
+            refresh_token,
+            expires_at: tokens.expires_at_ms,
+        };
+        self.store.update(|file| file.save_login(login)).await
+    }
+
+    /// Every login, its machines, its starts in the past hour, and its limit if it is at one.
+    pub async fn accounts(&self) -> anyhow::Result<Reply> {
+        let fleet = self.fleet(self.logins(None)?).await?;
+        let file = self.store.read()?;
+        let now = crate::now_ms();
+        let listed = listed_starts(&file, &fleet, now);
+        let mut rows = vec![row([
+            "ACCOUNT",
+            "WORKING",
+            "OPEN",
+            "STARTS (1H)",
+            "AT ITS LIMIT UNTIL",
+        ])];
+        for login in &file.logins {
+            let silent = fleet.failures.iter().any(|(name, _)| *name == login.name);
+            let count = fleet.count(&login.name, now);
+            let shown = |count: usize| {
+                if silent {
+                    "?".to_string()
+                } else {
+                    count.to_string()
+                }
+            };
+            rows.push(vec![
+                login.name.clone(),
+                shown(count.working),
+                shown(count.open),
+                starts(&file, &listed, &login.account_uuid, now).to_string(),
+                file.benched(&login.account_uuid, now)
+                    .map_or_else(|| "-".to_string(), |until| clock(until, now)),
+            ]);
+        }
+        Ok(Reply {
+            out: table(&rows),
+            notes: fleet.notes(),
+            code: fleet.code(),
+        })
+    }
+
+    /// Add a line to the action record. The action itself is done by now, so a record that cannot
+    /// be written is a warning and not its failure.
+    async fn record(
+        &self,
+        action: Action,
+        account: &str,
+        machine: Option<&CloudId>,
+        outcome: Outcome,
+    ) {
+        let line = ActionLine {
+            t: crate::now_ms(),
+            account: account.to_string(),
+            machine: machine.map(ToString::to_string),
+            action,
+            outcome,
+        };
+        if let Err(why) = self.store.record(&line).await {
+            eprintln!("[tcr] warning: the cloud action record was not written: {why:#}");
+        }
+    }
+
+    /// The machines of every login, for `tcr status`. `None` with no cloud login.
+    async fn in_use(&self, limit: Duration) -> Option<CloudUse> {
+        let file = match self.store.read() {
+            Ok(file) => file,
+            Err(why) => {
+                return Some(CloudUse {
+                    error: Some(format!("{why:#}")),
+                    ..CloudUse::default()
+                });
+            }
+        };
+        if file.logins.is_empty() {
+            return None;
+        }
+        let now = crate::now_ms();
+        if let Some(recent) = self.store.recent_use(now) {
+            return Some(recent);
+        }
+        let asked = file
+            .logins
+            .iter()
+            .map(|login| self.sessions_within(&file, &login.name, limit));
+        let answers = join_all(asked).await;
+        let mut cloud = CloudUse::default();
+        let mut errors = Vec::new();
+        for (login, answer) in file.logins.iter().zip(answers) {
+            match answer {
+                Ok(sessions) => {
+                    let (working, open) = machines::working_and_open(&sessions);
+                    cloud.accounts += 1;
+                    cloud.working += working;
+                    cloud.open += open;
+                }
+                Err(why) => {
+                    let why = one_line(&format!("{why:#}"), 120);
+                    errors.push(format!("{}: {why}", login.name));
+                }
+            }
+        }
+        cloud.error = (!errors.is_empty()).then(|| errors.join("; "));
+        if let Err(why) = self.store.save_use(now, &cloud) {
+            tracing::warn!(error = %why, "the cloud count was not kept for the next status");
+        }
+        Some(cloud)
+    }
+
+    /// The sessions of `login`, if they arrive within `limit`.
+    ///
+    /// It never refreshes a token: the limit could cut a refresh off after Anthropic has spent
+    /// the old token and before the new one is saved, and the login would be dead.
+    async fn sessions_within(
+        &self,
+        file: &CloudFile,
+        login: &str,
+        limit: Duration,
+    ) -> anyhow::Result<Vec<Value>> {
+        let Some(client) = self.fresh_client(file, login)? else {
+            bail!("its sign-in needs renewing, which `tcr cloud machines` does");
+        };
+        let (sessions, _) = tokio::time::timeout(limit, machines::all_sessions(&client))
+            .await
+            .map_err(|_| anyhow!("no answer within {limit:?}"))??;
+        Ok(sessions)
+    }
+
+    /// The environments a machine can start in.
+    pub async fn environments(&self, account: Option<&str>, json: bool) -> anyhow::Result<Reply> {
+        let client = self.client_for(&self.one_login(account)?).await?;
+        let body = client.get("/v1/environment_providers").await?;
+        if json {
+            return Reply::json(&body);
+        }
+        let mut rows = vec![row(["ID", "NAME", "KIND", "STATE"])];
+        for environment in list(&body, "environments") {
+            rows.push(row(["environment_id", "name", "kind", "state"]
+                .map(|key| environment[key].as_str().unwrap_or("-"))));
+        }
+        Ok(Reply::of(table(&rows)))
+    }
+
+    /// The login `account` names, or the only one there is.
+    fn one_login(&self, account: Option<&str>) -> anyhow::Result<String> {
+        let names = self.logins(account)?;
+        match names.as_slice() {
+            [only] => Ok(only.clone()),
+            several => Err(anyhow!(
+                "there are several cloud logins; name one with --account: {}",
+                several.join(", ")
+            )),
+        }
+    }
+
+    /// The login `account` names, or all of them. Never empty.
+    fn logins(&self, account: Option<&str>) -> anyhow::Result<Vec<String>> {
+        let file = self.store.read()?;
+        if let Some(name) = account {
+            return Ok(vec![file.login(name)?.name.clone()]);
+        }
+        if file.logins.is_empty() {
+            return Err(no_logins());
+        }
+        Ok(file.logins.into_iter().map(|login| login.name).collect())
+    }
+
+    /// The API as `login`, unless its token in `file` is about to expire.
+    fn fresh_client(&self, file: &CloudFile, login: &str) -> anyhow::Result<Option<CloudClient>> {
+        let login = file.login(login)?;
+        let fresh = !is_expiring_soon(Some(login.expires_at), crate::now_ms());
+        Ok(fresh.then(|| CloudClient::new(&self.http, &self.api_base, &login.access_token)))
+    }
+
+    /// The API as `login`, with a token that is good for at least five more minutes.
+    ///
+    /// A refresh happens under the store's lock and starts by reading the file again: of two
+    /// processes that find the same token expired, the second finds the first one's new token.
+    async fn client_for(&self, login: &str) -> anyhow::Result<CloudClient> {
+        if let Some(client) = self.fresh_client(&self.store.read()?, login)? {
+            return Ok(client);
+        }
+        let mut locked = self.store.lock().await?;
+        if let Some(client) = self.fresh_client(&locked.file, login)? {
+            return Ok(client);
+        }
+        let spent = locked.file.login(login)?.refresh_token.clone();
+        let tokens = match refresh_access_token_at(&self.http, &spent, &self.token_endpoint).await {
+            Ok(tokens) => tokens,
+            Err(OAuthError::AuthRejected { .. }) => {
+                return Err(DeadLogin(login.to_string()).into());
+            }
+            Err(OAuthError::Transient(why)) => bail!(
+                "could not refresh the cloud login '{login}': {}",
+                why.replace(&spent, "[token]")
+            ),
+        };
+        let client = CloudClient::new(&self.http, &self.api_base, &tokens.access_token);
+        if let Some(row) = locked.file.logins.iter_mut().find(|row| row.name == login) {
+            row.access_token = tokens.access_token;
+            row.refresh_token = tokens.refresh_token.unwrap_or(spent);
+            row.expires_at = tokens.expires_at_ms;
+        }
+        locked.save()?;
+        Ok(client)
+    }
+}
+
+/// What `tcr status` says about cloud machines. `None` with no cloud login beside `config_file`,
+/// and then nothing is asked and nothing is written.
+pub(crate) async fn in_use(config_file: &Path) -> Option<CloudUse> {
+    match Cloud::new(config_file) {
+        Ok(cloud) => cloud.in_use(STATUS_WAIT).await,
+        Err(why) => {
+            tracing::warn!(error = %why, "cloud machines are not counted");
+            None
+        }
+    }
+}
+
+/// Machines each person's logins created in the past hour, by account UUID, from the session
+/// lists: a machine started on claude.ai or by another tool counts like one of tcr's.
+fn listed_starts(file: &CloudFile, fleet: &Fleet, now_ms: i64) -> HashMap<String, usize> {
+    let mut listed: HashMap<String, usize> = HashMap::new();
+    for login in &file.logins {
+        *listed.entry(login.account_uuid.clone()).or_default() +=
+            fleet.count(&login.name, now_ms).recent;
+    }
+    listed
+}
+
+/// The starts in the past hour to hold against `account_uuid`: the larger of what the session
+/// lists show and what tcr counted, which includes starts still being made.
+fn starts(
+    file: &CloudFile,
+    listed: &HashMap<String, usize>,
+    account_uuid: &str,
+    now_ms: i64,
+) -> usize {
+    let listed = listed.get(account_uuid).copied().unwrap_or(0);
+    listed.max(file.starts_last_hour(account_uuid, now_ms))
+}
+
+/// The array under `key`, or nothing.
+fn list<'a>(body: &'a Value, key: &str) -> &'a [Value] {
+    body[key].as_array().map_or_default(Vec::as_slice)
+}
+
+/// The id under `key`, when it is there and safe in a request path.
+fn id_at(body: &Value, key: &str) -> Option<CloudId> {
+    body[key].as_str()?.parse().ok()
+}
+
+/// One table row of cleaned cells.
+fn row<const N: usize>(cells: [&str; N]) -> Vec<String> {
+    cells.map(|cell| one_line(cell, 60)).to_vec()
+}
+
+/// Columns two spaces apart, each as wide as its widest cell, with no trailing spaces.
+fn table(rows: &[Vec<String>]) -> String {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    let widest = |column: usize| {
+        rows.iter()
+            .filter_map(|row| row.get(column))
+            .map(|cell| cell.chars().count())
+            .max()
+            .unwrap_or(0)
+    };
+    let widths: Vec<usize> = (0..columns).map(widest).collect();
+    rows.iter()
+        .map(|row| {
+            let line: String = row
+                .iter()
+                .zip(widths.iter().copied())
+                .map(|(cell, width)| format!("{cell:<width$}  "))
+                .collect();
+            line.trim_end().to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `text` on one line of at most `max` characters. Control characters become spaces: titles and
+/// logs come from a machine that ran somebody's code, and an escape sequence must not reach the
+/// terminal.
+fn one_line(text: &str, max: usize) -> String {
+    let spaced: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let line = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= max {
+        return line;
+    }
+    let cut: String = line.chars().take(max.saturating_sub(1)).collect();
+    format!("{cut}…")
+}
+
+/// `text` with its line breaks and no other control characters, for the same reason.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|c| matches!(c, '\n' | '\t') || !c.is_control())
+        .collect()
+}
+
+/// A length of time as `1h2m`, `13m27s` or `8s`, rounded up to the second.
+fn length(ms: i64) -> String {
+    let seconds = ms.max(0).saturating_add(999) / 1000;
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    match (hours, minutes) {
+        (0, 0) => format!("{seconds}s"),
+        (0, _) => format!("{minutes}m{seconds}s"),
+        _ => format!("{hours}h{minutes}m"),
+    }
+}
+
+/// The length `text` starts with, as `13m27s`, `30m` or `1h`, in milliseconds.
+fn leading_length(text: &str) -> Option<i64> {
+    let mut total: i64 = 0;
+    let mut number: Option<i64> = None;
+    for c in text.chars() {
+        if let Some(digit) = c.to_digit(10) {
+            let tens = number.unwrap_or(0).saturating_mul(10);
+            number = Some(tens.saturating_add(i64::from(digit)));
+            continue;
+        }
+        let unit = match c {
+            'h' => 3_600_000,
+            'm' => 60_000,
+            's' => 1000,
+            _ => break,
+        };
+        total = total.saturating_add(number.take()?.saturating_mul(unit));
+    }
+    (total > 0).then_some(total)
+}
+
+/// A time limit as typed: `90s`, `30m`, `1h30m`.
+pub fn parse_length(text: &str) -> Result<Duration, String> {
+    let whole = text.ends_with(['h', 'm', 's'])
+        && text
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, 'h' | 'm' | 's'));
+    leading_length(text)
+        .filter(|_| whole)
+        .map(|ms| Duration::from_millis(ms.unsigned_abs()))
+        .ok_or_else(|| "give a time such as 90s, 30m or 1h30m".to_string())
+}
+
+/// A moment to come, as `14:03 UTC (in 13m27s)`.
+fn clock(at_ms: i64, now_ms: i64) -> String {
+    let wait = length(at_ms - now_ms);
+    OffsetDateTime::from_unix_timestamp(at_ms / 1000).map_or_else(
+        |_| format!("in {wait}"),
+        |at| format!("{:02}:{:02} UTC (in {wait})", at.hour(), at.minute()),
+    )
+}

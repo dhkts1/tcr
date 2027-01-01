@@ -1,0 +1,325 @@
+//! `tcr cloud start`: fire a launcher with a task, on the account with the most room.
+//!
+//! Anthropic allows 30 starts an hour from one launcher and 100 from one account, and answers 429
+//! past either with the time to wait. The account with the fewest starts in the past hour goes
+//! first. One that answers 429 is set aside until the time it named, and the next one is tried,
+//! each once.
+
+use std::collections::{BTreeSet, HashMap};
+use std::time::Duration;
+
+use anyhow::anyhow;
+use serde_json::{Value, json};
+
+use super::launchers::{Repo, read_launcher};
+use super::{
+    Cloud, DeadLogin, LOGIN, Reply, clock, coded, id_at, leading_length, listed_starts, machines,
+    one_line, starts,
+};
+use crate::clients::cloud::{CloudError, CloudId};
+use crate::stores::cloud::{Action, Outcome, Start, StartedMachine};
+
+/// Added to the time a 429 names, which was about a minute too short in practice.
+const SPARE_WAIT_MS: i64 = 90 * 1000;
+
+/// How long a limit is taken to last when the answer names no time.
+const UNNAMED_WAIT_MS: i64 = 10 * 60 * 1000;
+
+/// A start counted for a login before it is made, so that starts running at once spread out.
+struct Reserved {
+    login: String,
+    start: Start,
+}
+
+/// No account can start a machine before `first_ms`.
+#[derive(Debug, thiserror::Error)]
+#[error("every cloud account is at its limit. The first is free at {free_at}:\n{lines}")]
+pub(super) struct AllAtLimit {
+    first_ms: i64,
+    free_at: String,
+    lines: String,
+}
+
+/// How one login's try went.
+enum Try {
+    Started {
+        id: CloudId,
+        body: Value,
+    },
+    /// Its launcher or its account is at its limit until then.
+    Limited {
+        until_ms: i64,
+        /// Whether Anthropic said so just now, and not at an earlier start.
+        asked: bool,
+    },
+    /// The launcher was fired and the answer does not say what came of it.
+    Unsure(anyhow::Error),
+}
+
+impl Cloud {
+    /// `tcr cloud start "task"`. With `wait`, a start no account is free for waits for the first
+    /// that will be.
+    pub async fn start(
+        &self,
+        task: &str,
+        repos: &[Repo],
+        launcher: Option<&CloudId>,
+        account: Option<&str>,
+        wait: bool,
+        json: bool,
+    ) -> anyhow::Result<Reply> {
+        loop {
+            let why = match self.start_once(task, repos, launcher, account, json).await {
+                Ok(reply) => return Ok(reply),
+                Err(why) => why,
+            };
+            let Some(limit) = why.downcast_ref::<AllAtLimit>().filter(|_| wait) else {
+                return Err(why);
+            };
+            let now = crate::now_ms();
+            eprintln!(
+                "[tcr] every account is at its limit; waiting until {}",
+                clock(limit.first_ms, now)
+            );
+            let ms = limit.first_ms.saturating_sub(now).max(0).unsigned_abs();
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+    }
+
+    async fn start_once(
+        &self,
+        task: &str,
+        repos: &[Repo],
+        launcher: Option<&CloudId>,
+        account: Option<&str>,
+        json: bool,
+    ) -> anyhow::Result<Reply> {
+        let repos: BTreeSet<Repo> = repos.iter().cloned().collect();
+        let candidates = match launcher {
+            Some(id) => vec![self.launcher_owner(id, account).await?.0],
+            None => self.logins(account)?,
+        };
+        // With one login there is nothing to choose between.
+        let listed = if candidates.len() > 1 {
+            let fleet = self.fleet(candidates.clone()).await?;
+            listed_starts(&self.store.read()?, &fleet, crate::now_ms())
+        } else {
+            HashMap::new()
+        };
+        let mut left = candidates.clone();
+        let mut notes = Vec::new();
+        // Each login that cannot start one now, and when it can.
+        let mut waits: Vec<(String, i64)> = Vec::new();
+        while let Some(reserved) = self.reserve(&mut left, &mut waits, &listed).await? {
+            let login = reserved.login.clone();
+            let result = self.try_on(&login, task, &repos, launcher).await;
+            let (machine, outcome) = match &result {
+                Ok(Try::Started { id, .. }) => (Some(id), Outcome::Ok),
+                Ok(Try::Limited { .. }) => (None, Outcome::Limited),
+                Ok(Try::Unsure(_)) | Err(_) => (None, Outcome::Failed),
+            };
+            if !matches!(result, Ok(Try::Limited { asked: false, .. })) {
+                self.record(Action::Start, &login, machine, outcome).await;
+            }
+            match result {
+                Ok(Try::Started { id, body }) => {
+                    let out = if json {
+                        notes.push(format!("started on {login}"));
+                        serde_json::to_string_pretty(&body)?
+                    } else {
+                        format!(
+                            "Account: {login}\nMachine: {id}\nWatch:   {}",
+                            machines::link(&id)
+                        )
+                    };
+                    return Ok(Reply {
+                        out,
+                        notes,
+                        code: 0,
+                    });
+                }
+                Ok(Try::Limited { until_ms, .. }) => {
+                    self.release(&reserved).await?;
+                    notes.push(format!(
+                        "{login} is at its limit until {}",
+                        clock(until_ms, crate::now_ms())
+                    ));
+                    waits.push((login, until_ms));
+                }
+                // The machine may be running, so its start stays counted, and trying the next
+                // account could start a second one.
+                Ok(Try::Unsure(why)) => {
+                    return Err(why.context(format!(
+                        "a machine may have started on {login}; look at `tcr cloud machines` \
+                         before you start it again"
+                    )));
+                }
+                Err(why) => {
+                    self.release(&reserved).await?;
+                    if why.downcast_ref::<DeadLogin>().is_none() || candidates.len() == 1 {
+                        return Err(why.context(format!("starting a machine on {login}")));
+                    }
+                    notes.push(format!("{why:#}"));
+                }
+            }
+        }
+        let now = crate::now_ms();
+        let Some(first) = waits.iter().map(|(_, until)| *until).min() else {
+            // Every one was passed over for a sign-in Anthropic refuses.
+            return Err(coded(
+                LOGIN,
+                format!(
+                    "no cloud account can start a machine:\n  {}",
+                    notes.join("\n  ")
+                ),
+            ));
+        };
+        let lines: Vec<String> = waits
+            .iter()
+            .map(|(login, until)| format!("  {login} until {}", clock(*until, now)))
+            .collect();
+        Err(AllAtLimit {
+            first_ms: first,
+            free_at: clock(first, now),
+            lines: lines.join("\n"),
+        }
+        .into())
+    }
+
+    /// Take the login with the fewest starts in the past hour out of `left` and count one start
+    /// for it. A login whose account is at its limit moves from `left` to `waits` instead.
+    async fn reserve(
+        &self,
+        left: &mut Vec<String>,
+        waits: &mut Vec<(String, i64)>,
+        listed: &HashMap<String, usize>,
+    ) -> anyhow::Result<Option<Reserved>> {
+        if left.is_empty() {
+            return Ok(None);
+        }
+        let now = crate::now_ms();
+        let mut locked = self.store.lock().await?;
+        let mut best: Option<(usize, Reserved)> = None;
+        for login in std::mem::take(left) {
+            let account_uuid = locked.file.login(&login)?.account_uuid.clone();
+            if let Some(until) = locked.file.benched(&account_uuid, now) {
+                waits.push((login, until));
+                continue;
+            }
+            let recent = starts(&locked.file, listed, &account_uuid, now);
+            let start = Start {
+                account_uuid,
+                at_ms: now,
+            };
+            left.push(login.clone());
+            if best.as_ref().is_none_or(|(fewest, _)| recent < *fewest) {
+                best = Some((recent, Reserved { login, start }));
+            }
+        }
+        let Some((_, reserved)) = best else {
+            return Ok(None);
+        };
+        left.retain(|login| *login != reserved.login);
+        locked.file.starts.push(reserved.start.clone());
+        locked.save()?;
+        Ok(Some(reserved))
+    }
+
+    /// Uncount a start that was not made.
+    async fn release(&self, reserved: &Reserved) -> anyhow::Result<()> {
+        self.store
+            .update(|file| {
+                if let Some(index) = file.starts.iter().position(|s| *s == reserved.start) {
+                    file.starts.remove(index);
+                }
+            })
+            .await
+    }
+
+    /// Fire the launcher on `login`, and remember the machine or the limit.
+    async fn try_on(
+        &self,
+        login: &str,
+        task: &str,
+        repos: &BTreeSet<Repo>,
+        launcher: Option<&CloudId>,
+    ) -> anyhow::Result<Try> {
+        let client = self.client_for(login).await?;
+        let launcher = match launcher {
+            Some(id) => read_launcher(&client, id).await?,
+            None => self.kept_launcher(&client, repos).await?,
+        };
+        let file = self.store.read()?;
+        if let Some(until_ms) = file.benched(launcher.id.as_str(), crate::now_ms()) {
+            return Ok(Try::Limited {
+                until_ms,
+                asked: false,
+            });
+        }
+        launcher.ready()?;
+        let path = format!("/v1/code/triggers/{}/run", launcher.id);
+        match client.post(&path, &json!({ "text": task })).await {
+            Ok(body) => {
+                let Some(id) = id_at(&body, "session_id") else {
+                    return Ok(Try::Unsure(anyhow!("the answer names no machine: {body}")));
+                };
+                let machine = StartedMachine {
+                    login: login.to_string(),
+                    launcher: launcher.id.to_string(),
+                    task: one_line(task, 80),
+                    at_ms: crate::now_ms(),
+                };
+                let saved = self
+                    .store
+                    .update(|file| file.machines.insert(id.to_string(), machine))
+                    .await;
+                if let Err(why) = saved {
+                    eprintln!("[tcr] warning: {id} runs, but tcr did not note it: {why:#}");
+                }
+                Ok(Try::Started { id, body })
+            }
+            Err(CloudError::Refused {
+                status: 429,
+                message,
+                retry_after,
+                ..
+            }) => {
+                let wait_ms = named_wait(&message)
+                    .or_else(|| retry_after.map(|seconds| seconds.saturating_mul(1000)))
+                    .unwrap_or(UNNAMED_WAIT_MS);
+                let until_ms = crate::now_ms()
+                    .saturating_add(wait_ms)
+                    .saturating_add(SPARE_WAIT_MS);
+                let key = if names_the_launcher(&message) {
+                    launcher.id.to_string()
+                } else {
+                    file.login(login)?.account_uuid.clone()
+                };
+                self.store
+                    .update(|file| file.benched_until.insert(key, until_ms))
+                    .await?;
+                Ok(Try::Limited {
+                    until_ms,
+                    asked: true,
+                })
+            }
+            Err(why @ CloudError::Refused { .. }) => Err(why.into()),
+            Err(why) => Ok(Try::Unsure(why.into())),
+        }
+    }
+}
+
+/// Whether a 429 is about the launcher ("This scheduled task has been fired too many times") and
+/// not the account behind it. Another organization of the same person can then still start one.
+fn names_the_launcher(message: &str) -> bool {
+    let message = message.to_lowercase();
+    ["scheduled task", "routine", "trigger"]
+        .iter()
+        .any(|word| message.contains(&format!("this {word}")))
+}
+
+/// The wait a 429 names, as in "Try again in 13m27s.", in milliseconds.
+fn named_wait(message: &str) -> Option<i64> {
+    let (_, rest) = message.split_once("ry again in ")?;
+    leading_length(rest)
+}
