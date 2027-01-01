@@ -142,10 +142,7 @@ impl Cloud {
         for note in notes {
             eprintln!("[tcr] warning: {note}");
         }
-        Ok(Fleet {
-            machines: fleet.machines,
-            ..Fleet::default()
-        })
+        Ok(fleet.machines_alone())
     }
 }
 

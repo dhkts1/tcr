@@ -575,6 +575,14 @@ impl Fleet {
         }
     }
 
+    /// The machines, without what is left to say of the rest.
+    pub(super) fn machines_alone(self) -> Self {
+        Self {
+            machines: self.machines,
+            ..Self::default()
+        }
+    }
+
     /// Drop every machine that is not one `only` means. A launcher that no account has is an
     /// error: a mistyped id would else read as one with no machines.
     pub(super) fn keep_only(&mut self, only: &Only) -> anyhow::Result<()> {
@@ -1290,16 +1298,14 @@ impl Cloud {
             .collect();
         let mut reply = if idle.is_empty() {
             Reply::of(format!("No finished cloud machines{}.", of_only(only)))
+        } else if confirm(&format!(
+            "Finished machines to close: {}\n{}",
+            idle.len(),
+            fleet.by_launcher(&idle)
+        ))? {
+            self.archive_finished(&idle).await
         } else {
-            if confirm(&format!(
-                "Finished machines to close: {}\n{}",
-                idle.len(),
-                fleet.by_launcher(&idle)
-            ))? {
-                self.archive_finished(&idle).await
-            } else {
-                Reply::of("Closed nothing.")
-            }
+            Reply::of("Closed nothing.")
         };
         reply.notes.extend(fleet.notes());
         reply.code = shared_code([reply.code, fleet.code()]);
