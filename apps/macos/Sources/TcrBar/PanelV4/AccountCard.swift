@@ -326,7 +326,7 @@ struct AccountCard<Actions: View>: View {
                 .foregroundStyle(Tok.ink)
                 .lineLimit(1)
                 .layoutPriority(1)
-            if let domain, signInAgain == nil || fits(signInAgain) {
+            if let domain, signInAgain.map({ fits($0, beside: domain) }) ?? true {
                 Text(domain)
                     .font(V4.font(V4.nameSize, .medium))
                     .foregroundStyle(Tok.dim)
@@ -336,8 +336,10 @@ struct AccountCard<Actions: View>: View {
             }
             if let signInAgain {
                 // In the plan's place, so the header keeps its size. Where the two do not fit
-                // together the handle goes: it is in this row's help.
+                // together the handle goes, and then a word and the end of the name, never the
+                // day: the name is whole in this row's help.
                 SignInAgainLink(text: signInAgain, account: account.name, action: onSignIn)
+                    .fixedSize()
             } else if let plan = drawnPlanName {
                 // ABOVE the handle, not below it. Being drawn at all already
                 // means it fits beside a handle shrunk to its floor
@@ -365,18 +367,22 @@ struct AccountCard<Actions: View>: View {
         // A usage offer rides beside the plan, `Ultra · 2x`, and is what gives way
         // first: a card with no room for both still names its plan.
         let withPromo = account.usagePromo.map { "\(plan) · \($0.label)" }
-        return [withPromo, plan].compactMap { $0 }.first { fits($0) }
+        return [withPromo, plan].compactMap { $0 }.first { fits($0, beside: domain) }
     }
 
     /// Whether `plan`, or what is said in its place, fits whole beside the name and a handle
     /// shrunk to its floor.
-    private func fits(_ plan: String?) -> Bool {
+    private func fits(_ plan: String, beside domain: String?) -> Bool {
         NameRowFit.drawsPlan(
-            localPart: localPart, domain: domain, plan: plan ?? "", available: nameRowWidth,
+            localPart: localPart, domain: domain, plan: plan, available: nameRowWidth,
             nameSize: V4.nameSize, planSize: V4.muteSize, gap: V4.tabGap)
     }
 
-    private var signInAgain: String? { account.signInAgainText() }
+    private var signInAgain: String? {
+        account.signInAgainText().flatMap {
+            fits($0, beside: nil) ? $0 : account.signInAgainText(short: true)
+        }
+    }
 
     /// What the header leaves the name row, in points.
     ///

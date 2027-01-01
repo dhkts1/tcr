@@ -645,11 +645,12 @@ struct FleetView: View {
     @ViewBuilder
     private func hoverCardBody(_ row: FleetSectionRow) -> some View {
         if case .loaded(let fleet) = poller.state {
+            let signIn = { reloginAccount(row.account) }
             AccountHoverCardContent(
                 row: row, now: Date(), snapshotMode: snapshotMode,
                 namesProvider: fleet.holdsCodex,
                 reset: cardReset(row.account, in: fleet),
-                onSignIn: { reloginAccount(row.account) }
+                onSignIn: signIn
             ) {
                 v4AccountRow(row.account, in: fleet, actionsOnly: true)
             } menu: {

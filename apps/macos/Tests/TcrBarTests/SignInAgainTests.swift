@@ -26,6 +26,10 @@ final class SignInAgainTests: XCTestCase {
             account.signInAgainText(
                 timeZone: try XCTUnwrap(TimeZone(identifier: "America/Los_Angeles"))),
             "sign in again by 30 Jan")
+        XCTAssertEqual(
+            account.signInAgainText(
+                short: true, timeZone: try XCTUnwrap(TimeZone(identifier: "Asia/Jerusalem"))),
+            "sign in by 31 Jan")
         XCTAssertTrue(
             account.cardSummaryLabel(now: Date()).contains(", sign in again by 3"),
             account.cardSummaryLabel(now: Date()))

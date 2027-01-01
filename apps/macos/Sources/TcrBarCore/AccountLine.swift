@@ -212,14 +212,17 @@ extension Account {
     /// `"sign in again by 31 Jan"`, for an account whose login ends within a week
     /// (``signInAgainByMs``), in the reader's own time zone; `nil` for every other. An account
     /// that needs a re-login already says that instead.
-    public func signInAgainText(timeZone: TimeZone = .current) -> String? {
+    ///
+    /// `short` leaves out a word, `"sign in by 31 Jan"`, for a card whose name leaves no room:
+    /// the day is what must stay.
+    public func signInAgainText(short: Bool = false, timeZone: TimeZone = .current) -> String? {
         guard let signInAgainByMs, health != .needsRelogin else { return nil }
         let format = DateFormatter()
         format.locale = Locale(identifier: "en_US_POSIX")
         format.timeZone = timeZone
         format.dateFormat = "d MMM"
         let day = Date(timeIntervalSince1970: TimeInterval(signInAgainByMs) / 1000)
-        return "sign in again by \(format.string(from: day))"
+        return "sign in \(short ? "" : "again ")by \(format.string(from: day))"
     }
 
     /// Every text ``liveSignal(now:)`` can draw on a LIVE line, each countdown
