@@ -369,3 +369,35 @@ impl CloudClient {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{loopback, stub_upstream};
+
+    /// Calls made together are given up at the first error, which must not come before the refusal
+    /// is kept: nobody would then finish that.
+    #[tokio::test]
+    async fn a_refusal_is_kept_before_any_call_answers() {
+        let refuse = || async { axum::http::StatusCode::UNAUTHORIZED };
+        let base = stub_upstream::http(axum::Router::new().fallback(refuse)).url();
+        let kept = Arc::new(AtomicBool::new(false));
+        let keep = Arc::clone(&kept);
+        let note = move || -> BoxFuture<'static, ()> {
+            let keep = Arc::clone(&keep);
+            Box::pin(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                keep.store(true, Ordering::Relaxed);
+            })
+        };
+        let client = CloudClient::new(&loopback::client(), &base, "at-made-up").when_refused(
+            "sign in again".to_string(),
+            note,
+            None,
+        );
+        let calls = futures::future::try_join(client.get("/one"), client.get("/two"));
+        let why = calls.await.unwrap_err();
+        assert!(why.to_string().contains("sign in again"), "{why}");
+        assert!(kept.load(Ordering::Relaxed));
+    }
+}
