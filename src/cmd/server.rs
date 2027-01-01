@@ -166,9 +166,6 @@ pub(crate) async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
     // `migration_persist_target` for what gates the write.
     if let Some(path) = migration_persist_target(&config, &persist_path) {
         match config::save(path, &config) {
-            Ok(()) if !config.migrated_legacy_throttle => {
-                tracing::info!(target: "tcr", "wrote down when the logins in the config end");
-            }
             Ok(()) => {
                 let msg = format!(
                     "migrated the legacy `throttle` config key to `accountThrottle`/\
@@ -181,8 +178,9 @@ pub(crate) async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
             Err(err) => {
                 tracing::warn!(target: "tcr",
                     error = %err,
-                    "mended the config in memory, but failed to persist that to disk; it will \
-                     re-run at every future boot until this is fixed"
+                    "auto-migrated the legacy `throttle` key in memory, but failed to \
+                     persist the migration to disk; it will re-run at every future boot \
+                     until this is fixed"
                 );
                 eprintln!(
                     "[tcr] warning: could not persist the auto-migrated config to {}: {err}",
@@ -190,6 +188,11 @@ pub(crate) async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
                 );
             }
         }
+    }
+
+    let settled = config.settled_login_terms.clone();
+    if !settled.is_empty() {
+        config::save(&config_path, &config)?;
     }
 
     // Spelled out rather than built from `ServeOptions::new`, which is
@@ -255,6 +258,8 @@ pub(crate) async fn run_server(args: ServerArgs) -> anyhow::Result<()> {
         }
     };
     let bound = handle.addr();
+    // After the bind: a process that stood down must not touch the file another one serves from.
+    handle.manager().save_login_terms(&settled);
 
     // Fan control: a binary-only side effect like the caches above, because
     // `fan.json` is one shared file and the helper takes one holder. Started
@@ -548,7 +553,7 @@ fn migration_persist_target<'a>(
     config: &Config,
     persist_path: &'a Option<PathBuf>,
 ) -> Option<&'a Path> {
-    if config.should_save_migration() {
+    if config.should_save_throttle_migration() {
         persist_path.as_deref()
     } else {
         None

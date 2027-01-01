@@ -73,7 +73,7 @@ impl Config {
         Self {
             quarantined_accounts: Vec::new(),
             migrated_legacy_throttle: false,
-            settled_login_terms: false,
+            settled_login_terms: Vec::new(),
             renamed_accounts: Vec::new(),
             rename_write_error: None,
             proxy: ProxyConfig::default(),

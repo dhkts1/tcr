@@ -56,4 +56,23 @@ impl Manager {
         }
         outcome
     }
+
+    /// Write down when the logins end that [`config::load`] worked out, in a file that did not say.
+    /// Only for a process that serves. The accounts in memory have it already.
+    pub fn save_login_terms(&self, settled: &[config::SettledTerms]) {
+        let Some(path) = self.config_path.as_deref().filter(|_| !settled.is_empty()) else {
+            return;
+        };
+        let saved =
+            self.write_through(path, |path| config::save_login_terms(path, settled), |_| {});
+        match saved {
+            Ok(config::DocEdit::Updated) => {
+                tracing::info!("wrote down when the logins in the config end");
+            }
+            Ok(config::DocEdit::Unchanged) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "could not write down when the logins end");
+            }
+        }
+    }
 }

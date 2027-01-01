@@ -815,15 +815,57 @@ fn a_load_settles_when_each_login_ends() {
     assert_eq!(terms(&config, 2), inferred);
     assert_eq!(terms(&config, 3), None);
     assert_eq!(terms(&config, 4).unwrap().scopes, "s");
-    assert!(config.should_save_migration());
-    save(&path, &config).unwrap();
+    save_login_terms(&path, &config.settled_login_terms).unwrap();
     let again = load(&path).unwrap();
     assert_eq!(terms(&again, 0), inferred);
-    assert!(!again.should_save_migration(), "it is saved once");
+    assert!(again.settled_login_terms.is_empty(), "it is saved once");
 
     // The last day, as the file has it from before.
     write(&[row("year", 3, &ends(3))]);
     let last = load(&path).unwrap();
     assert_eq!(terms(&last, 0).unwrap().ends_at, Some(now + 3 * HOUR_MS));
+    fs::remove_file(&path).ok();
+}
+
+/// Writing the ends down is not a save of the config that was loaded: a token renewed on disk
+/// since stays, a row the loader set aside stays and keeps nobody else from being written, and no
+/// other key moves, known or not.
+#[test]
+fn the_ends_are_written_into_the_file_as_it_is_now() {
+    let ends = crate::now_ms() + 200 * 24 * 60 * 60 * 1000;
+    let path = tmp_path("login-terms-written");
+    let row = |name: &str| {
+        serde_json::json!({
+            "name": name, "accessToken": format!("at-{name}"), "refreshToken": "rt",
+            "expiresAt": ends, "models": ["x"],
+        })
+    };
+    let mut doc = serde_json::json!({
+        "pacing": { "unknown": 1 }, "accountThrottle": { "minSpacingMs": 5, "unknown": 2 },
+        "unknown": { "a": [1, null] },
+        "accounts": [
+            row("alice"), { "name": "key", "type": "apikey", "apiKey": "made-up" }, row("bob"),
+            { "name": "carol", "accessToken": "at-carol", "refreshToken": "rt", "expiresAt": ends,
+              "loginTerms": { "scopes": "s", "endsAt": ends, "unknown": 3 } },
+        ],
+    });
+    fs::write(&path, doc.to_string()).unwrap();
+    let config = load(&path).unwrap();
+    assert_eq!(config.quarantined_accounts, ["key"]);
+
+    // A refresh by another process after the load.
+    doc["accounts"][2]["accessToken"] = "at-bob-renewed".into();
+    doc["accounts"][2]["refreshToken"] = "rt-bob-renewed".into();
+    fs::write(&path, doc.to_string()).unwrap();
+    let wrote = save_login_terms(&path, &config.settled_login_terms).unwrap();
+    assert_eq!(wrote, DocEdit::Updated);
+    doc["accounts"][0]["loginTerms"] = serde_json::json!({ "endsAt": ends });
+    let now: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(now, doc);
+
+    let bytes = fs::read(&path).unwrap();
+    let wrote = save_login_terms(&path, &config.settled_login_terms).unwrap();
+    assert_eq!(wrote, DocEdit::Unchanged);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
     fs::remove_file(&path).ok();
 }

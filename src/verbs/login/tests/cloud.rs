@@ -66,6 +66,8 @@ struct Setup {
     account: Option<&'static str>,
     /// A proxy runs, and has given up its first account.
     gave_up: bool,
+    /// The one login of `tcr-cloud.json`.
+    saved: Option<Value>,
 }
 
 impl Ran {
@@ -127,6 +129,7 @@ async fn login_with(setup: Setup) -> Ran {
         held,
         account,
         gave_up,
+        saved,
     } = setup;
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("tcr.json");
@@ -134,6 +137,10 @@ async fn login_with(setup: Setup) -> Ran {
     let port = if gave_up { live } else { DEAD_PORT };
     let seed = json!({ "proxy": { "port": port }, "accounts": accounts }).to_string();
     std::fs::write(&config, &seed).unwrap();
+    if let Some(saved) = saved {
+        let file = json!({ "version": 1, "logins": [saved] }).to_string();
+        std::fs::write(dir.path().join("tcr-cloud.json"), file).unwrap();
+    }
     let proxy = gave_up.then(|| {
         let proxy = serve_live_proxy(listener, &seed, Some(config.clone()));
         proxy.mark_error(0);
@@ -360,4 +367,40 @@ async fn no_cloud_keeps_the_login_it_replaces_for_cloud_machines() {
     let ran = login_over(accounts, false, StatusCode::UNAUTHORIZED).await;
     assert_eq!(ran.events(), ["browser", "waiting", "saved"]);
     assert!(ran.file("tcr-cloud.json").is_none());
+}
+
+/// It does not shorten what is saved for cloud machines: a login that ends later stays, unless
+/// Anthropic has refused it.
+#[tokio::test]
+async fn no_cloud_leaves_a_later_login_for_cloud_machines() {
+    for (refused, kept) in [(false, "at-later"), (true, "at-held")] {
+        let mut accounts = held_for(20);
+        accounts[0]["loginTerms"] = json!({
+            "scopes": "user:sessions:claude_code", "endsAt": accounts[0]["expiresAt"],
+        });
+        let later = crate::now_ms() + 28 * DAY_MS;
+        let ends = if refused {
+            accounts[0]["expiresAt"].as_i64().unwrap()
+        } else {
+            later
+        };
+        let ran = login_with(Setup {
+            accounts,
+            no_cloud: true,
+            saved: Some(json!({
+                "name": "alice", "accountUuid": ALICE, "orgUuid": ORG, "accessToken": "at-later",
+                "refreshToken": "rt-later", "expiresAt": later, "longLived": true,
+                "refused": refused,
+            })),
+            ..Setup::default()
+        })
+        .await;
+        let text = ran.lines[2]["text"].as_str().unwrap();
+        assert!(text.contains(&format!("until {}", day_of(ends))), "{text}");
+        let saved = ran.file("tcr-cloud.json").unwrap();
+        assert_eq!(saved["logins"].as_array().unwrap().len(), 1);
+        assert_eq!(saved["logins"][0]["accessToken"], kept);
+        assert_eq!(saved["logins"][0]["expiresAt"], ends);
+        assert_eq!(ran.account()["accessToken"], "at-new");
+    }
 }

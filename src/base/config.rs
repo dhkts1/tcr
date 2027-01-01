@@ -34,7 +34,8 @@ pub use color::{ColorSource, best_readable_apca, derive_group_color, validate_he
 pub(crate) use edit::{CODEX_SYNC_PENDING_KEY, save_codex_token_sync_pending};
 pub use edit::{
     ControlWrite, DisabledWrite, DocEdit, Edit, GroupWrite, PlanWrite, RequestKeyWrite,
-    read_request_key, save_control_account, save_disabled, save_group_membership, save_plan,
+    read_request_key, save_control_account, save_disabled, save_group_membership, save_login_terms,
+    save_plan,
 };
 pub use file::save;
 pub(crate) use file::{Durability, read_document, write_atomic, write_atomic_with};
@@ -450,6 +451,14 @@ pub struct LoginTerms {
     /// `None` for one that is renewed every few hours, whose end nobody says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ends_at: Option<i64>,
+}
+
+/// The terms [`load`] worked out for a row, and the access token they are true of.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettledTerms {
+    pub access_token: String,
+    /// `None` when the row's terms were another login's and nothing takes their place.
+    pub terms: Option<LoginTerms>,
 }
 
 impl LoginTerms {
@@ -1257,11 +1266,11 @@ pub struct Config {
     /// migrated install self-heals instead of re-warning on every start.
     #[serde(skip)]
     pub migrated_legacy_throttle: bool,
-    /// Set when [`load`] filled in or dropped the [`Account::login_terms`] of a row. The boot path
-    /// writes the file back then, as for [`Self::migrated_legacy_throttle`]: on its last day a
-    /// login no longer shows that it is one that ends.
+    /// The rows whose [`Account::login_terms`] [`load`] filled in or dropped. A server that
+    /// serves writes these to the file ([`save_login_terms`]): on its last day a login no longer
+    /// shows that it is one that ends.
     #[serde(skip)]
-    pub settled_login_terms: bool,
+    pub settled_login_terms: Vec<SettledTerms>,
     /// The renames [`load`] applied on this load because two `accounts[]`
     /// entries carried the same `name`. Empty on every load of an already-unique
     /// config, which after the first migration is every load.

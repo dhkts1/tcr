@@ -96,7 +96,8 @@ async fn is_refused(server: SignInServer<'_>, row: &Account) -> bool {
 }
 
 /// Before a login for messages alone takes the place of the one this account has: save that one in
-/// `tcr-cloud.json` if it has cloud machines. The sentence that says so.
+/// `tcr-cloud.json` if it has cloud machines, unless a login that ends later is saved there
+/// already. The sentence that says so.
 pub(super) async fn keep_for_machines(
     server: SignInServer<'_>,
     config_path: &Path,
@@ -114,9 +115,21 @@ pub(super) async fn keep_for_machines(
         return Ok(None);
     }
     login.pool_row = None;
-    let until = login.long_lived.then_some(login.expires_at);
-    CloudStore::beside(config_path)
-        .update(|file| file.save_login(login))
+    let until = CloudStore::beside(config_path)
+        .update(|file| {
+            let later = file.logins.iter().find(|saved| {
+                let (org_uuid, org_name) = (login.org_uuid.as_deref(), login.org_name.as_deref());
+                saved.is_of(&login.account_uuid, org_uuid, org_name)
+                    && !saved.refused
+                    && saved.expires_at > login.expires_at.max(i64::MAX)
+            });
+            let kept = later.unwrap_or(&login);
+            let until = kept.long_lived.then_some(kept.expires_at);
+            if later.is_none() {
+                file.save_login(login);
+            }
+            until
+        })
         .await?;
     let until = until.map_or_default(|at| format!(", until {}", day_of(at)));
     Ok(Some(format!(

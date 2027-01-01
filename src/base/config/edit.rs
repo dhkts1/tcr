@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::file::{read_document, write_atomic};
-use super::{Account, ConfigError, ControlAccountRef, ProxyConfig};
+use super::{Account, ConfigError, ControlAccountRef, ProxyConfig, SettledTerms};
 
 /// What [`save_request_key`] found and did.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,6 +301,37 @@ pub fn save_disabled(
     disabled: bool,
 ) -> Result<DisabledWrite, ConfigError> {
     edit_document(path, |doc| Ok(merge_disabled(doc, target, disabled)))
+}
+
+/// Write the login terms [`super::load`] worked out into the file at `path`, and nothing else: the
+/// shape of [`save_disabled`], for its reason.
+///
+/// A row is known by its access token. One whose token was renewed or replaced since the load has
+/// terms of its own, or none that were worked out from what it holds now, so it is left alone.
+pub fn save_login_terms(path: &Path, settled: &[SettledTerms]) -> Result<DocEdit, ConfigError> {
+    edit_document(path, |doc| {
+        let mut edit = DocEdit::Unchanged;
+        let rows = doc.get_mut("accounts").and_then(Value::as_array_mut);
+        for row in rows.into_iter().flatten().filter_map(Value::as_object_mut) {
+            let token = row.get("accessToken").and_then(Value::as_str);
+            let Some(known) = settled
+                .iter()
+                .find(|one| token.is_some() && !one.access_token.is_empty())
+            else {
+                continue;
+            };
+            let terms = known.terms.as_ref().map(serde_json::to_value).transpose()?;
+            if row.get("loginTerms") == terms.as_ref() {
+                continue;
+            }
+            match terms {
+                Some(terms) => row.insert("loginTerms".to_string(), terms),
+                None => row.remove("loginTerms"),
+            };
+            edit = DocEdit::Updated;
+        }
+        Ok(edit)
+    })
 }
 
 /// Set or remove `disabled` on the one entry in `doc` matching `target`. Reports
