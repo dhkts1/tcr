@@ -1568,7 +1568,7 @@ drops a message to a machine at rest. An organization seen to do that in the las
 after every other account, and a start there says that it may wait.
 
 An account that answers 429 is left alone until the time it names plus 90 seconds, and the next one is tried.
-An account that does not answer, or cannot start one, is passed over and named. A start that Anthropic
+An account that does not answer, or cannot start one, is passed over and named; so is one without a GitHub connection when the start has a repository. A start that Anthropic
 answers with a 5xx or not at all may have gone through, so it is not tried again.
 
 A machine starts from a **launcher**, which holds its repositories, model and standing prompt. tcr
@@ -1587,6 +1587,7 @@ and never starts a launcher that has one.
 | 11 | the machine is busy: `wait` ran out of time or it needs an answer, or a `stop` was not confirmed |
 | 12 | every account is at its start limit, or a message did not run because the organization has too many machines at work (`send`, `wait`, `log --follow`): try again later |
 | 13 | no such cloud login, or Anthropic refuses it: run `tcr cloud login` |
+| 14 | the account has no GitHub connection, which a start with `--repo` needs: connect it at claude.ai/code as that account, with the login's organization chosen there. The login is fine |
 
 ### Files
 

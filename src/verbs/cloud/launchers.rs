@@ -11,7 +11,7 @@ use std::str::FromStr;
 use anyhow::{Context as _, anyhow, bail};
 use serde_json::{Value, json};
 
-use super::{Cloud, Reply, id_at, list, one_line, row, table};
+use super::{Cloud, Reply, about_launcher, id_at, list, one_line, row, table};
 use crate::clients::cloud::{CloudClient, CloudError, CloudId};
 
 const DEFAULT_MODEL: &str = "claude-opus-5-6";
@@ -190,7 +190,8 @@ impl Cloud {
         let client = self.client_for(&login).await?;
         let body = client
             .post(&format!("/v1/code/triggers/{id}"), change)
-            .await?;
+            .await
+            .map_err(about_launcher)?;
         launcher_reply(&body, json)
     }
 
@@ -254,7 +255,8 @@ impl Cloud {
                     },
                 }),
             )
-            .await?;
+            .await
+            .map_err(about_launcher)?;
         let launcher = Launcher::read(&created)
             .context("Anthropic's answer to the create names no launcher")?;
         clear_connectors(client, &launcher.id).await?;
