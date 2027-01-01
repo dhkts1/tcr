@@ -1515,8 +1515,9 @@ tcr cloud close ID...
 **This Mac's login.** The account Claude Code is signed in with needs no `tcr cloud login`. tcr reads
 that login from the Keychain at each run (or from the file `TCR_CLAUDE_CODE_CREDENTIALS` names, and
 elsewhere than on a Mac only from there), asks Anthropic whose it is, and never saves or renews it: a
-renewal would sign Claude Code out. When it has run out, open Claude Code once; `wait` goes on and
-finds the renewed login by itself. A login that cannot be read or used is named on standard error and
+renewal would sign Claude Code out. When it has run out, open Claude Code once. A `wait` under way goes on
+and finds the renewed login by itself; one that begins with a login that has run out ends with exit
+code 13. A login that cannot be read or used is named on standard error and
 the other accounts go on. When the same account was also saved with `tcr cloud login`, the saved login
 is used, and this Mac's only once Anthropic no longer takes that one.
 
