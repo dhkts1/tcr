@@ -15,13 +15,14 @@
 //! That list's name is not public, so any other list in the event is taken for it.
 
 use std::collections::HashSet;
+use std::time::Duration;
 
 use futures::future::join_all;
 use serde_json::Value;
 
 use super::log::{NoPlace, not_run, turn_end};
 use super::machines::{Fleet, Machine};
-use super::{Cloud, TASK_CHARS, list, one_line};
+use super::{Cloud, list, task_words};
 use crate::clients::cloud::{CloudClient, CloudError, CloudId};
 
 /// Event pages read for one row of a table: one, so the table stays cheap.
@@ -30,11 +31,18 @@ pub(super) const GLANCE: usize = 1;
 /// Event pages read before a machine is called finished: 10,000 events.
 pub(super) const THOROUGH: usize = 20;
 
-/// Event pages of 1,000 read to find the task of one machine.
-const TASK_PAGES: usize = 5;
-
 /// Machines read at the same time.
 pub(super) const AT_ONCE: usize = 8;
+
+/// Machines read at the same time for a table: as many as an organization has at work.
+const GLANCES_AT_ONCE: usize = 32;
+
+/// Events of a glance, and of one that is to reach back to the task.
+const GLANCE_EVENTS: usize = 100;
+const TASK_EVENTS: usize = 1000;
+
+/// The longest wait after a 429 before the reads go on.
+const SLOW_DOWN: Duration = Duration::from_secs(5);
 
 /// Where the newest turn stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,13 +66,20 @@ pub(super) struct Look {
     /// When the newest event was logged, by the main thread or by a helper.
     pub(super) last_event: Option<String>,
     /// The first words of its task, when the log was read back to its beginning.
-    pub(super) task: Option<String>,
+    task: Option<String>,
+    /// Whether it was.
+    whole: bool,
 }
 
 impl Cloud {
     /// Look at each machine of `fleet` that `wanted` picks, up to `pages` deep, and settle its
     /// state. One that cannot be read keeps the state the list gave it, unless that is finished,
     /// and the fleet's notes and exit code say so.
+    ///
+    /// A glance at a machine at work also looks for its task, when all that is known is the title:
+    /// that is its launcher's name. What it finds is kept, and so is the title when the log is too
+    /// long, so no log is read for this twice. Finished machines can be hundreds, so they keep the
+    /// title unless the task was learned while they worked.
     pub(super) async fn look_at(
         &self,
         fleet: &mut Fleet,
@@ -75,83 +90,90 @@ impl Cloud {
         let mut no_place = Vec::new();
         let mut machines: Vec<&mut Machine> =
             fleet.machines.iter_mut().filter(|m| wanted(m)).collect();
-        for some in machines.chunks_mut(AT_ONCE) {
-            let looks = join_all(some.iter().map(|m| self.look(&m.login, &m.id, pages))).await;
-            for (machine, look) in some.iter_mut().zip(looks) {
+        let mut at_once = if pages == GLANCE {
+            GLANCES_AT_ONCE
+        } else {
+            AT_ONCE
+        };
+        while !machines.is_empty() {
+            let rest = machines.split_off(at_once.min(machines.len()));
+            let some = std::mem::replace(&mut machines, rest);
+            let looks = join_all(some.iter().map(|m| self.look(m, pages))).await;
+            let mut again = Vec::new();
+            let mut wait = Duration::ZERO;
+            for (machine, look) in some.into_iter().zip(looks) {
                 match look {
                     Ok(look) => {
-                        if let Some(task) = &look.task
-                            && machine.learn_task(task)
+                        let for_task = pages == GLANCE && wants_task(machine);
+                        let title = || (for_task && !look.whole).then(|| machine.task.clone());
+                        if let Some(task) = look.task.clone().or_else(title)
+                            && machine.learn_task(&task)
                         {
-                            tasks.push((machine.id.to_string(), task.clone()));
+                            tasks.push((machine.id.to_string(), task));
                         }
                         if let Some(refusal) = look.not_run {
                             no_place.push((machine.login.clone(), refusal));
                         }
                         machine.settle(look);
                     }
-                    Err(why) => {
-                        machine.doubt();
-                        fleet.unread.push((machine.named(), why));
-                    }
+                    Err(why) => match slow_down(&why) {
+                        Some(asked) if at_once > 1 => {
+                            wait = wait.max(asked.unwrap_or(self.poll).min(SLOW_DOWN));
+                            again.push(machine);
+                        }
+                        _ => {
+                            machine.doubt();
+                            fleet.unread.push((machine.named(), why));
+                        }
+                    },
                 }
+            }
+            if !again.is_empty() {
+                // Halved each time, so it ends: one at a time, a refusal is a failed read.
+                at_once /= 2;
+                tokio::time::sleep(wait).await;
+                again.append(&mut machines);
+                machines = again;
             }
         }
         self.remember(tasks, no_place).await;
     }
 
-    /// Find the tasks of the machines at work whose title is only their launcher's name. Each is
-    /// kept, so its log is read for this once. There can be hundreds of finished ones, so those
-    /// keep the title unless the task was learned while they worked.
-    pub(super) async fn learn_tasks(&self, fleet: &mut Fleet) {
-        let mut tasks = Vec::new();
-        let mut machines: Vec<&mut Machine> = fleet
-            .machines
-            .iter_mut()
-            .filter(|m| m.lacks_task() && m.state.is_at_work())
-            .collect();
-        for some in machines.chunks_mut(AT_ONCE) {
-            let found = join_all(some.iter().map(|m| self.find_task(&m.login, &m.id))).await;
-            for (machine, task) in some.iter_mut().zip(found) {
-                match task {
-                    Ok(task) => tasks.extend(
-                        task.filter(|task| machine.learn_task(task))
-                            .map(|task| (machine.id.to_string(), task)),
-                    ),
-                    Err(why) => tracing::warn!(
-                        error = %why, machine = %machine.id, "its task could not be read"
-                    ),
-                }
-            }
-        }
-        self.remember(tasks, Vec::new()).await;
-    }
-
-    async fn find_task(&self, login: &str, id: &CloudId) -> anyhow::Result<Option<String>> {
-        let client = self.client_for(login).await?;
-        let mut events: Vec<Value> = Vec::new();
-        let mut cursor = String::new();
-        for _ in 0..TASK_PAGES {
-            let path = format!("/v1/code/sessions/{id}/events?limit=1000{cursor}");
-            let body = client.get(&path).await?;
-            events.extend_from_slice(list(&body, "data"));
-            match next_page(&body) {
-                Some(next) => cursor = next,
-                None => return Ok(task_of(&events)),
-            }
-        }
-        Ok(None)
-    }
-
-    async fn look(&self, login: &str, id: &CloudId, pages: usize) -> anyhow::Result<Look> {
-        let client = self.client_for(login).await?;
-        Ok(read(&client, id, pages).await?)
+    async fn look(&self, machine: &Machine, pages: usize) -> anyhow::Result<Look> {
+        let client = self.client_for(&machine.login).await?;
+        let size = match pages {
+            GLANCE if wants_task(machine) => TASK_EVENTS,
+            GLANCE => GLANCE_EVENTS,
+            _ => 500,
+        };
+        Ok(read(&client, &machine.id, pages, size).await?)
     }
 }
 
-async fn read(client: &CloudClient, id: &CloudId, pages: usize) -> Result<Look, CloudError> {
-    // Deep reads take bigger pages than a glance, which wants only the last few lines.
-    let size = if pages == GLANCE { 100 } else { 500 };
+/// Whether a glance at `machine` is to find its task.
+const fn wants_task(machine: &Machine) -> bool {
+    machine.lacks_task() && machine.state.is_at_work()
+}
+
+/// Whether `why` is a 429, and the wait it asks for if it names one.
+fn slow_down(why: &anyhow::Error) -> Option<Option<Duration>> {
+    match why.downcast_ref()? {
+        CloudError::Refused {
+            status: 429,
+            retry_after,
+            ..
+        } => Some(retry_after.map(|seconds| Duration::from_secs(seconds.max(0).unsigned_abs()))),
+        _ => None,
+    }
+}
+
+/// Up to `pages` pages of `size` events.
+async fn read(
+    client: &CloudClient,
+    id: &CloudId,
+    pages: usize,
+    size: usize,
+) -> Result<Look, CloudError> {
     let mut events: Vec<Value> = Vec::new();
     let mut cursor = String::new();
     let mut helpers = None;
@@ -185,6 +207,7 @@ async fn read(client: &CloudClient, id: &CloudId, pages: usize) -> Result<Look, 
             .and_then(|event| event["created_at"].as_str())
             .map(str::to_string),
         task: whole.then(|| task_of(&events)).flatten(),
+        whole,
     })
 }
 
@@ -296,7 +319,7 @@ fn task_of(newest_first: &[Value]) -> Option<String> {
                 },
                 str::to_string,
             );
-            let text = one_line(&text, TASK_CHARS);
+            let text = task_words(&text);
             (!text.is_empty()).then_some(text)
         })
         .last()

@@ -1520,9 +1520,9 @@ a session that runs on somebody's own computer under Remote Control.
 **What is listed.** Anthropic's plain session list leaves out every machine a launcher started, so
 tcr asks for the list of each launcher of an account as well: one request for the launchers, and at
 least one for each of them and one for the plain list. The plain list is mostly Remote Control
-sessions, newest activity first, so it is read only back to those quiet for 3 days. The first page
-of a list with several is read twice, because a machine that wakes meanwhile moves there. An older
-machine that no launcher started, which means one from the website, is then missing, and a line
+sessions, newest activity first, so it is read only back to those quiet for 3 days. For
+`close --idle` and the start of an ID, the first page of a list with several is read twice, because a
+machine that wakes meanwhile moves there. An older machine that no launcher started, which means one from the website, is then missing, and a line
 under the output says that the list was cut. `machines --all` reads the whole list, up to 2,000
 sessions.
 
@@ -1534,13 +1534,18 @@ sessions.
 | `working` | the main thread works |
 | `helpers running` | the main thread rests, and subagents or background commands it started go on |
 | `finished` | the main thread rests and no helper runs |
-| `message not run` | the newest message was dropped, because the organization had too many machines at work. Send it again later. Seen by `wait`, `log` and `machines --json`, which read the log; the table shows such a machine as Anthropic does |
+| `message not run` | the newest message was dropped, because the organization had too many machines at work. Send it again later. Seen by `wait`, `log` and `machines --json`, which read the log; the table shows it only for a machine whose log it read |
 | `needs an answer`, `failed`, `closed` | as they say |
 | `idle (helpers unknown)` | the main thread rests and the rest is not settled |
 
-TASK is the first words of the task. The list has only the launcher's name, so tcr reads the log of
-a machine at work once for it and remembers it; a machine that finished before tcr saw it keeps the
-launcher's name. LAST ACTIVITY counts the helpers' too.
+TASK is the first words of the task. The list has only the launcher's name, so tcr reads the last
+1,000 events of a machine at work once for it and remembers it. A machine with a longer log, or one
+that finished before tcr saw it, keeps the launcher's name. A word that looks like a key is shown and
+kept as `[key]`. LAST ACTIVITY counts the helpers' too.
+
+An account with 9 launchers and 28 machines at work, 8 of them with helpers running, costs 39 requests
+the first time: 11 for the lists and one for each machine at work. After that it costs 19, because only
+the machines with helpers are read again. A list adds one for each further page of 100.
 
 States come from Anthropic's list. Before `wait` calls a machine finished, and before `close --idle`
 closes one, tcr also reads its log, and a helper that is still out there keeps it `helpers running`.
