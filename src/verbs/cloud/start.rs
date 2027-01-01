@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use super::launchers::{Repo, read_launcher};
 use super::machines::Fleet;
 use super::{
-    Account, Cloud, Listed, Reply, START_TAKES_MS, clock, coded, exit_code, id_at, leading_length,
-    listed_starts, machines, one_line, shared_code, starts,
+    Account, Cloud, Listed, Reply, START_TAKES_MS, about_launcher, clock, coded, exit_code, id_at,
+    leading_length, listed_starts, machines, one_line, shared_code, starts,
 };
 use crate::clients::cloud::{CloudError, CloudId};
 use crate::stores::cloud::{Action, CloudFile, Outcome, Start, StartedMachine};
@@ -422,7 +422,7 @@ impl Cloud {
                 })
             }
             // A 5xx can come from a gateway that gave up on a start that went through.
-            Err(why @ CloudError::Refused { status: ..500, .. }) => Err(why.into()),
+            Err(why @ CloudError::Refused { status: ..500, .. }) => Err(about_launcher(why)),
             Err(why) => Ok(Try::Unsure(why.into())),
         }
     }

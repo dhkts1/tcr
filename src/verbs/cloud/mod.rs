@@ -71,6 +71,8 @@ const BUSY: i32 = 11;
 const AT_LIMIT: i32 = 12;
 /// Exit code: no such cloud login, or Anthropic refuses it.
 const LOGIN: i32 = 13;
+/// Exit code: the account has no GitHub connection, which a start with a repository needs.
+const GITHUB: i32 = 14;
 
 /// An error with an exit code of its own.
 #[derive(Debug, thiserror::Error)]
@@ -121,6 +123,21 @@ fn about_machine(why: CloudError) -> anyhow::Error {
         return coded(GONE, why.to_string());
     }
     why.into()
+}
+
+/// An error of a call that saves or fires a launcher. Without a GitHub connection Anthropic answers
+/// 401 to one with a repository. The sign-in is fine then, and another one would change nothing.
+fn about_launcher(why: CloudError) -> anyhow::Error {
+    if !why.is_github_missing() {
+        return why.into();
+    }
+    coded(
+        GITHUB,
+        format!(
+            "connect GitHub for this account: open https://claude.ai/code as it, choose this \
+             login's organization there and connect GitHub. The cloud login itself is fine. {why}"
+        ),
+    )
 }
 
 /// One exit code for several results: 0 when all are 0, the code the failures share, else 1.

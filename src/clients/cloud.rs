@@ -76,6 +76,20 @@ pub enum CloudError {
 }
 
 impl CloudError {
+    /// Whether it says that the account has no GitHub connection. Anthropic answers 401 to that as
+    /// to a refused login, and only the words of the answer tell the two apart.
+    pub fn is_github_missing(&self) -> bool {
+        matches!(
+            self,
+            Self::Refused { status: 401, message, .. }
+                if message.to_lowercase().contains("connect your github")
+        )
+    }
+
+    fn is_login_refused(&self) -> bool {
+        matches!(self, Self::Refused { status: 401, .. })
+    }
+
     /// A 401 to the login of this Mac, with `why` nothing more can be done about it here.
     fn of_mac(self, why: &MacLoginError) -> Self {
         match self {
@@ -93,10 +107,6 @@ impl CloudError {
             other => other,
         }
     }
-}
-
-const fn is_unauthorized(answer: &Result<Value, CloudError>) -> bool {
-    matches!(answer, Err(CloudError::Refused { status: 401, .. }))
 }
 
 /// `text` with a space for each control character: an error is printed to a terminal, and a code in
@@ -153,7 +163,8 @@ impl CloudClient {
         body: Option<&Value>,
     ) -> Result<Value, CloudError> {
         let first = self.send(method.clone(), path, body, &self.token).await;
-        let Some(mac) = self.mac.as_ref().filter(|_| is_unauthorized(&first)) else {
+        let refused = first.as_ref().is_err_and(CloudError::is_login_refused);
+        let Some(mac) = self.mac.as_ref().filter(|_| refused) else {
             return first;
         };
         let (answer, why) = match mac.token(Some(&self.token)).await {
@@ -163,7 +174,13 @@ impl CloudClient {
             ),
             Err(why) => (first, why),
         };
-        answer.map_err(|refused| refused.of_mac(&why))
+        answer.map_err(|error| {
+            if error.is_login_refused() {
+                error.of_mac(&why)
+            } else {
+                error
+            }
+        })
     }
 
     async fn send(
