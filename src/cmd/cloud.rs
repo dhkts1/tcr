@@ -7,7 +7,10 @@ use std::time::Duration;
 use anyhow::{Context as _, bail};
 use clap::Subcommand;
 use tcr::clients::cloud::CloudId;
-use tcr::verbs::cloud::{Cloud, MachineId, NewLauncher, Only, Reply, Repo, parse_length};
+use tcr::verbs::cloud::{
+    BaseUrl, Cloud, MachineId, NewEnvironment, NewLauncher, Only, Reply, Repo, SecretHeader,
+    parse_length,
+};
 
 use super::ConfigFile;
 
@@ -58,8 +61,12 @@ enum CloudAction {
     /// List the accounts signed in for cloud machines, with their machines and limits. The
     /// one Claude Code is signed in with on this Mac is among them without a sign-in here.
     Accounts(LoginArgs),
-    /// List the environments an account can start machines in.
+    /// List the environments an account can start machines in, and the one its new
+    /// launchers use.
     Environments(ReadArgs),
+    /// Make an environment whose machines send their model calls to an address of
+    /// yours, or choose the one an account's new launchers use.
+    Environment(EnvironmentArgs),
     /// Manage launchers, what a machine is started from.
     Launcher(LauncherArgs),
 }
@@ -223,6 +230,50 @@ struct CloseArgs {
 }
 
 #[derive(clap::Args)]
+struct EnvironmentArgs {
+    #[command(subcommand)]
+    action: EnvironmentAction,
+}
+
+#[derive(Subcommand)]
+enum EnvironmentAction {
+    /// Make one, and make the account's new launchers in it from then on.
+    Create(EnvironmentCreateArgs),
+    /// Make the account's new launchers in this one from now on.
+    Use(EnvironmentUseArgs),
+}
+
+#[derive(clap::Args)]
+struct EnvironmentCreateArgs {
+    /// Its name.
+    #[arg(long)]
+    name: String,
+    /// The https address its machines send their model calls to.
+    #[arg(long)]
+    base_url: BaseUrl,
+    /// A file with the header its machines send with each call, one line, `Name: value`.
+    /// `-` reads standard input. tcr does not print or keep the header.
+    #[arg(long)]
+    header_file: PathBuf,
+    #[command(flatten)]
+    config: ConfigFile,
+    /// The cloud account, by the exact name `tcr cloud accounts` shows.
+    #[arg(long)]
+    account: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct EnvironmentUseArgs {
+    /// The environment's id.
+    id: CloudId,
+    #[command(flatten)]
+    config: ConfigFile,
+    /// The cloud account, by the exact name `tcr cloud accounts` shows.
+    #[arg(long)]
+    account: Option<String>,
+}
+
+#[derive(clap::Args)]
 struct LauncherArgs {
     #[command(subcommand)]
     action: LauncherAction,
@@ -252,7 +303,8 @@ struct LauncherCreateArgs {
     /// The model its machines run.
     #[arg(long)]
     model: Option<String>,
-    /// The environment its machines run in. Needed only when the account has several.
+    /// The environment its machines run in, when it is not to be the one the account's
+    /// new launchers use.
     #[arg(long)]
     environment: Option<CloudId>,
     #[command(flatten)]
@@ -367,6 +419,7 @@ async fn act(args: CloudArgs) -> anyhow::Result<()> {
                 .environments(a.account.as_deref(), a.json)
                 .await?
         }
+        CloudAction::Environment(a) => run_environment(a.action).await?,
         CloudAction::Launcher(a) => run_launcher(a.action).await?,
     };
     print(&reply);
@@ -374,6 +427,28 @@ async fn act(args: CloudArgs) -> anyhow::Result<()> {
         std::process::exit(reply.code);
     }
     Ok(())
+}
+
+async fn run_environment(action: EnvironmentAction) -> anyhow::Result<Reply> {
+    match action {
+        EnvironmentAction::Create(a) => {
+            let header = SecretHeader::read(&read_lines(&a.header_file)?)
+                .with_context(|| format!("reading {}", a.header_file.display()))?;
+            let new = NewEnvironment {
+                name: a.name,
+                base_url: a.base_url,
+                header,
+            };
+            Cloud::new(&a.config.path())?
+                .create_environment(new, a.account.as_deref())
+                .await
+        }
+        EnvironmentAction::Use(a) => {
+            Cloud::new(&a.config.path())?
+                .use_environment(&a.id, a.account.as_deref())
+                .await
+        }
+    }
 }
 
 async fn run_launcher(action: LauncherAction) -> anyhow::Result<Reply> {

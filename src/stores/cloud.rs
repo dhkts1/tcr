@@ -153,6 +153,11 @@ pub struct CloudFile {
     /// its limit ends.
     #[serde(default)]
     pub benched_until: BTreeMap<String, i64>,
+    /// The environment chosen for new launchers, by id. Not in the login's own row, which a new
+    /// sign-in replaces and the login of this Mac does not have. The key is the person's with the
+    /// organization's, because an environment belongs to one member.
+    #[serde(default)]
+    pub environments: BTreeMap<String, String>,
     /// By full session id.
     #[serde(default)]
     pub machines: BTreeMap<String, StartedMachine>,
@@ -168,6 +173,7 @@ impl Default for CloudFile {
             logins: Vec::new(),
             starts: Vec::new(),
             benched_until: BTreeMap::new(),
+            environments: BTreeMap::new(),
             machines: BTreeMap::new(),
             tasks: BTreeMap::new(),
         }
