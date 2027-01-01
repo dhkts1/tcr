@@ -45,7 +45,7 @@ final class SignInAgainTests: XCTestCase {
 
     /// The words take the room of the 7-day meter and the signal, which they are drawn over. On
     /// the widest day they stay inside it at both densities, so they never cover the 5-hour meter.
-    func testTheWordsFitTheRoomTheyTakeOnALine() {
+    func testTheWordsFitTheRoomTheyTakeOnALine() throws {
         // `V4`'s tokens, as ``AccountLineFitTests`` has them.
         let room = AccountLineFit.Room(looseWidth: 372 - 2 * 10 - 2 * 8, groupInset: 8)
         for (name, label, percent) in [(13.0, 11.0, 12.0), (15.0, 12.0, 13.0)] {
@@ -56,11 +56,15 @@ final class SignInAgainTests: XCTestCase {
             let free =
                 AccountLineFit.meterWidth(bar: AccountLineFit.barWidth(room, m), m) + m.gap
                 + AccountLineFit.signalColumn(m)
-            for month in ["Jan", "Mar", "May", "Nov"] {
+            // 28 January 2027, and the 28th of March, May and November.
+            for days in [0, 59, 120, 304] as [Int64] {
+                let account = try row(
+                    #","signInAgainByMs":\#(1_801_094_400_000 + days * 86_400_000)"#)
+                let words = try XCTUnwrap(
+                    account.signInAgainText(timeZone: try XCTUnwrap(TimeZone(identifier: "UTC"))))
+                XCTAssertTrue(words.contains(" 28 "), words)
                 XCTAssertLessThanOrEqual(
-                    NameRowFit.textWidth(
-                        "sign in again by 28 \(month)", size: m.signalSize, weight: .regular),
-                    free, month)
+                    NameRowFit.textWidth(words, size: m.signalSize, weight: .regular), free, words)
             }
         }
     }
