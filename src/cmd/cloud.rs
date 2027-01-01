@@ -146,7 +146,8 @@ struct StartArgs {
 struct LogArgs {
     /// A machine id, the start of one, or its claude.ai/code link.
     id: MachineId,
-    /// Keep printing new events until the machine's turn ends.
+    /// Keep printing new events until the machine's turn ends. Helpers it started may
+    /// go on after that; `tcr cloud wait` waits for them too.
     #[arg(long, conflicts_with = "json")]
     follow: bool,
     /// How many of the newest events to read (100 when not given).
@@ -432,6 +433,7 @@ async fn act(args: CloudArgs) -> anyhow::Result<()> {
 async fn run_environment(action: EnvironmentAction) -> anyhow::Result<Reply> {
     match action {
         EnvironmentAction::Create(a) => {
+            warn_if_shared(&a.header_file);
             let header = SecretHeader::read(&read_lines(&a.header_file)?)
                 .with_context(|| format!("reading {}", a.header_file.display()))?;
             let new = NewEnvironment {
@@ -494,6 +496,22 @@ fn print(reply: &Reply) {
     }
     for note in &reply.notes {
         eprintln!("{note}");
+    }
+}
+
+/// Say so when others on this computer can read `file`, which holds a key. What is no file, such as a
+/// pipe, has no such readers, and a file that is not there fails when it is read.
+fn warn_if_shared(file: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Ok(found) = std::fs::metadata(file) else {
+        return;
+    };
+    if found.is_file() && found.permissions().mode() & 0o044 != 0 {
+        eprintln!(
+            "[tcr] warning: others on this computer can read {path}, which holds a key: \
+             chmod 600 {path}",
+            path = file.display()
+        );
     }
 }
 
