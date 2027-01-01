@@ -142,6 +142,7 @@ impl Cloud {
     ) -> anyhow::Result<(Fleet, Reply)> {
         let mut fleet = self.fleet(account, Reach::Sure).await?;
         fleet.keep_only(only)?;
+        fleet.machines.retain(|m| m.cloud("wait for").is_ok());
         self.look_at(&mut fleet, THOROUGH, |m| m.state == State::Idle)
             .await;
         let mut notes = fleet.notes();

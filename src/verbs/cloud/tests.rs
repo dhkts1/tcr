@@ -1998,6 +1998,16 @@ async fn a_wait_with_nothing_at_work_is_done_unless_a_machine_may_still_be() {
         waited.unwrap()
     };
     let one = || Only::Repo(repo("owner/one"));
+    // On somebody's own computer, so nothing a wait is for.
+    let mut laptop = session("cse_laptop01", "bridge", "dreaming", LATE);
+    laptop["config"] = json!({ "sources": [
+        { "type": "git_repository", "url": "https://github.com/owner/one" },
+    ]});
+    {
+        let mut world = bench.world();
+        let sessions = world.sessions.get_mut("at-alice").unwrap();
+        sessions.push(laptop);
+    }
     let done = wait(one(), false).await;
     assert_eq!(done.out, "no machine of owner/one is at work");
     assert_eq!((done.code, done.notes.len()), (0, 0));
