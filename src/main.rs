@@ -809,6 +809,10 @@ struct LoginArgs {
     /// stdin: that is the one input this mode has no way to supply.
     #[arg(long, conflicts_with = "token")]
     non_interactive: bool,
+    /// Sign in for messages alone, for a year. Without it the login serves cloud machines too
+    /// (`tcr cloud`) and ends after 30 days, the most Anthropic gives a login that may start them.
+    #[arg(long)]
+    no_cloud: bool,
     /// Name this account explicitly, overriding the name login would mint for
     /// it. Refused if some other account already has that name — names are
     /// unique, and taking one from an existing row is how a login overwrites
@@ -1559,15 +1563,16 @@ async fn run_login(args: LoginArgs) -> anyhow::Result<()> {
         println!("Logged in as '{name}'.");
         return Ok(());
     }
-    let result = login::login(
-        &config_path,
-        args.force,
-        args.account.as_deref(),
-        args.name.as_deref(),
-        ui,
-    )
-    .await
-    .context("OAuth login failed");
+    let options = login::LoginOptions {
+        force: args.force,
+        account: args.account.as_deref(),
+        name: args.name.as_deref(),
+        cloud: !args.no_cloud,
+        can_leave_out: false,
+    };
+    let result = login::login(&config_path, options, ui)
+        .await
+        .context("OAuth login failed");
     finish_login(result, args.non_interactive)
 }
 

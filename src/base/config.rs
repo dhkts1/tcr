@@ -422,9 +422,63 @@ pub struct Account {
     /// the key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_home: Option<String>,
+    /// What the browser sign-in behind a Claude row was granted. They belong to the credential:
+    /// whatever replaces that replaces them, with nothing when it says nothing. Absent on a row
+    /// of an older tcr, a setup token and an import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_terms: Option<LoginTerms>,
     /// Any per-account keys we do not model (e.g. `models`, `upstream`, `sx`).
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+/// The scope Anthropic's routes for cloud machines ask for.
+pub const CLOUD_SCOPE: &str = "user:sessions:claude_code";
+
+/// A token that is good for longer than this was granted for weeks or a year. One that is
+/// renewed lives 8 hours.
+const LONG_LIVED_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// What one browser sign-in was granted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginTerms {
+    /// The scopes, separated by spaces, as they were asked for.
+    pub scopes: String,
+    /// Epoch milliseconds at which the login ends for good: its refresh token is dead by then.
+    /// `None` for one that is renewed every few hours, whose end nobody says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends_at: Option<i64>,
+}
+
+impl LoginTerms {
+    /// The terms of a sign-in that asked for `scopes` and got a token good until `expires_at`.
+    pub fn granted(scopes: &str, expires_at: i64, now_ms: i64) -> Self {
+        Self {
+            scopes: scopes.to_string(),
+            ends_at: (expires_at - now_ms > LONG_LIVED_MS).then_some(expires_at),
+        }
+    }
+
+    /// Whether the login may have cloud machines.
+    pub fn covers_cloud(&self) -> bool {
+        self.scopes.split(' ').any(|scope| scope == CLOUD_SCOPE)
+    }
+}
+
+/// When the login of a Claude row ends for good, epoch milliseconds. Its terms say, and without
+/// any the token does, as far as it can: one with no refresh token ends with itself, and one good
+/// for more than a day is no token that is renewed.
+pub fn login_ends_at(
+    terms: Option<&LoginTerms>,
+    has_refresh_token: bool,
+    expires_at: Option<i64>,
+    now_ms: i64,
+) -> Option<i64> {
+    match terms {
+        Some(terms) => terms.ends_at,
+        None => expires_at.filter(|at| !has_refresh_token || at - now_ms > LONG_LIVED_MS),
+    }
 }
 
 impl Account {
@@ -462,6 +516,7 @@ impl Account {
             egress: Egress::Local,
             egress_strict: false,
             codex_home: None,
+            login_terms: None,
             extra: Map::new(),
         }
     }

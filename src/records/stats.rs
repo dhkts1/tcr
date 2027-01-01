@@ -434,6 +434,9 @@ pub struct CodexFacts {
     pub codex_home: Option<String>,
     /// Refreshed tokens still need guarded publication to the imported Codex login.
     pub token_sync_pending: bool,
+    /// When a CLAUDE row's login ends for good, epoch milliseconds
+    /// ([`crate::base::config::login_ends_at`]). Here for the reason `banked_resets` is.
+    pub login_ends_at: Option<i64>,
 }
 
 impl AccountSnapshot {

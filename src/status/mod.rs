@@ -708,6 +708,9 @@ pub struct AccountStatus {
     /// Refreshed tokens still need guarded publication to the imported Codex login.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub token_sync_pending: bool,
+    /// [`CodexFacts::login_ends_at`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_ends_at_ms: Option<i64>,
 }
 
 /// Unix milliseconds for an instant, matching [`crate::now_ms`]'s unit.
@@ -911,6 +914,7 @@ impl StatusPayload {
                 login_error: a.codex.login_error.clone(),
                 codex_home: a.codex.codex_home.clone(),
                 token_sync_pending: a.codex.token_sync_pending,
+                login_ends_at_ms: a.codex.login_ends_at,
             })
             .collect();
         Self {
@@ -1068,6 +1072,7 @@ impl StatusPayload {
                         login_error: a.login_error,
                         codex_home: a.codex_home,
                         token_sync_pending: a.token_sync_pending,
+                        login_ends_at: a.login_ends_at_ms,
                     },
                 }
             })

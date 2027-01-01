@@ -363,6 +363,7 @@ pub fn probe(
         rate_limit_tier: None,
         seat_tier: None,
         plan_display_name: None,
+        login_terms: None,
         egress: crate::base::config::Egress::Local,
         egress_strict: false,
         codex_home: None,

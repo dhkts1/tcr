@@ -1,7 +1,7 @@
 //! `tcr cloud`: Claude cloud machines (claude.ai/code sessions) on any account signed in for it.
 //!
 //! A machine runs on Anthropic's side and is paid by the account that started it; nothing here
-//! goes through the proxy. An account is one that `tcr cloud login` saved, or the one Claude Code
+//! goes through the proxy. An account is one that `tcr login` or `tcr cloud login` signed in, or the one Claude Code
 //! is signed in with on this Mac ([`MacLogin`]), which is read and never saved.
 //!
 //! The work is split by what it acts on: [`machines`] lists, sends to, stops and closes machines,
@@ -30,17 +30,19 @@ use crate::clients::claude_code_login::read_login_for_launch;
 use crate::clients::cloud::{API_BASE, CloudClient, CloudError, CloudId};
 use crate::clients::mac_login::{MacAccount, MacLogin, MacLoginError};
 use crate::clients::oauth::{
-    OAuthError, Profile, TOKEN_ENDPOINT, Tokens, is_expiring_soon, refresh_access_token_at,
+    OAuthError, TOKEN_ENDPOINT, is_expired, is_expiring_soon, refresh_access_token_at,
 };
 use crate::stores::cloud::{
-    Action, ActionLine, CloudFile, CloudLogin, CloudStore, NoLogin, Outcome, SeenTask,
+    Action, ActionLine, CloudFile, CloudLogin, CloudStore, LockedCloud, NoLogin, Outcome, SeenTask,
     StartedMachine, places_key,
 };
+use crate::verbs::login::utc_day;
 
 mod launchers;
 mod log;
 mod look;
 mod machines;
+mod sign_in;
 mod start;
 #[cfg(test)]
 mod tests;
@@ -91,7 +93,7 @@ pub fn exit_code(why: &anyhow::Error) -> i32 {
     if let Some(coded) = why.downcast_ref::<Coded>() {
         return coded.code;
     }
-    if why.is::<DeadLogin>() || why.is::<NoLogin>() {
+    if why.is::<DeadLogin>() || why.is::<EndedLogin>() || why.is::<NoLogin>() {
         return LOGIN;
     }
     if let Some(why) = why.downcast_ref() {
@@ -177,6 +179,8 @@ impl Reply {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
     Saved,
+    /// `tcr login`: the login the pool serves messages with.
+    Pool,
     ThisMac,
 }
 
@@ -184,6 +188,7 @@ impl Source {
     const fn words(self) -> &'static str {
         match self {
             Self::Saved => "tcr cloud login",
+            Self::Pool => "tcr login",
             Self::ThisMac => "this Mac",
         }
     }
@@ -211,7 +216,10 @@ impl Account {
                 login.org_uuid.as_deref(),
                 login.org_name.as_deref(),
             ),
-            source: Source::Saved,
+            source: match login.pool_row {
+                Some(_) => Source::Pool,
+                None => Source::Saved,
+            },
         }
     }
 
@@ -251,9 +259,16 @@ pub struct Cloud {
 /// chooses its own account passes over one.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "Anthropic no longer accepts the cloud login '{0}': run `tcr cloud login` and sign in as it"
+    "Anthropic no longer accepts the cloud login '{0}': run `tcr cloud login --all`, which asks for \
+     every one that needs it, or `tcr cloud login` and sign in as it"
 )]
 struct DeadLogin(String);
+
+/// A login of the pool that has run out. Nothing renews one that ended; the proxy, while it runs,
+/// renews the others.
+#[derive(Debug, thiserror::Error)]
+#[error("the login of '{0}' has run out: run `tcr login --account {0}`")]
+struct EndedLogin(String);
 
 impl Cloud {
     /// The live API, and the logins beside `config_file`.
@@ -278,32 +293,6 @@ impl Cloud {
             stop_wait: Duration::from_secs(30),
             send_wait: Duration::from_secs(10),
         })
-    }
-
-    /// Sign an account in through the browser and save it for the other verbs.
-    pub async fn login(&self) -> anyhow::Result<Reply> {
-        let (tokens, profile) = crate::verbs::login::cloud_sign_in().await?;
-        let name = self.save_login(tokens, profile).await?;
-        Ok(Reply::of(format!("Saved the cloud login '{name}'.")))
-    }
-
-    async fn save_login(&self, tokens: Tokens, profile: Profile) -> anyhow::Result<String> {
-        let (Some(name), Some(account_uuid)) = (profile.email, profile.account_uuid) else {
-            bail!("Anthropic did not say whose login this is, so it was not saved; sign in again");
-        };
-        let refresh_token = tokens
-            .refresh_token
-            .context("the sign-in brought no refresh token")?;
-        let login = CloudLogin {
-            name,
-            account_uuid,
-            org_uuid: profile.org_uuid,
-            org_name: profile.org_name,
-            access_token: tokens.access_token,
-            refresh_token,
-            expires_at: tokens.expires_at_ms,
-        };
-        self.store.update(|file| file.save_login(login)).await
     }
 
     /// Every login, its machines, its starts in the past hour, and its limit if it is at one.
@@ -350,7 +339,7 @@ impl Cloud {
                 starts,
                 file.benched(&login.account_uuid, now)
                     .map_or_else(|| "-".to_string(), |until| clock(until, now)),
-                login.source.words().to_string(),
+                login_words(login, &file, now),
             ]);
         }
         let mut notes = fleet.notes();
@@ -429,13 +418,13 @@ impl Cloud {
     /// The machines of every login in `file`, for `tcr status`.
     async fn count_use(&self, file: &CloudFile, limit: Duration) -> CloudUse {
         let asked = file
-            .logins
-            .iter()
+            .usable()
+            .into_iter()
             .map(|login| self.sessions_within(file, &login.name, limit));
         let answers = join_all(asked).await;
         let mut cloud = CloudUse::default();
         let mut errors = Vec::new();
-        for (login, answer) in file.logins.iter().zip(answers) {
+        for (login, answer) in file.usable().into_iter().zip(answers) {
             match answer {
                 Ok(listing) => {
                     let (working, open) = machines::working_and_open(&listing.sessions);
@@ -547,7 +536,7 @@ impl Cloud {
     /// login is of the same one: that one is used then, because tcr can renew it.
     async fn find_mac(&self, file: &CloudFile) -> Result<Option<String>, MacLoginError> {
         match self.mac.account().await {
-            Ok(mac) if file.logins.iter().any(|login| is_saved_as(login, &mac)) => Ok(None),
+            Ok(mac) if file.usable().iter().any(|login| is_saved_as(login, &mac)) => Ok(None),
             Ok(mac) => {
                 self.take_mac(file, &mac);
                 Ok(self.mac_account.get().map(|mac| mac.name.clone()))
@@ -563,7 +552,8 @@ impl Cloud {
     fn take_mac(&self, file: &CloudFile, mac: &MacAccount) {
         let (org_uuid, org_name) = (mac.org_uuid.as_deref(), mac.org_name.as_deref());
         self.mac_account.get_or_init(|| {
-            let taken = file.logins.iter().map(|login| login.name.clone()).collect();
+            let usable = file.usable().into_iter();
+            let taken = usable.map(|login| login.name.clone()).collect();
             Account {
                 name: mint_name(&mac.email, org_name, org_uuid, &taken),
                 account_uuid: mac.account_uuid.clone(),
@@ -577,7 +567,7 @@ impl Cloud {
     /// The saved logins, then the one of this Mac if [`Self::logins`] has found it. It stands last
     /// so that a start, which takes the first of equals, prefers an account other than the Mac's.
     fn accounts_in(&self, file: &CloudFile) -> Vec<Account> {
-        let saved = file.logins.iter().map(|login| {
+        let saved = file.usable().into_iter().map(|login| {
             let mut one = Account::saved(login);
             if self.replaced.get() == Some(&one.name) {
                 one.source = Source::ThisMac;
@@ -705,10 +695,17 @@ impl Cloud {
         Some(client)
     }
 
-    /// The API as `login`, unless its token in `file` is about to expire.
+    /// The API as `login`, unless its token in `file` is about to expire and tcr can renew it here.
     fn fresh_client(&self, file: &CloudFile, login: &str) -> anyhow::Result<Option<CloudClient>> {
         let login = file.login(login)?;
-        let fresh = !is_expiring_soon(Some(login.expires_at), crate::now_ms());
+        if let Some(row) = &login.pool_row
+            && is_expired(Some(login.expires_at), crate::now_ms())
+        {
+            return Err(EndedLogin(row.clone()).into());
+        }
+        // Renewing a login of the pool is the proxy's work, and its refresh token is spent once.
+        let is_pools = login.pool_row.is_some();
+        let fresh = is_pools || !is_expiring_soon(Some(login.expires_at), crate::now_ms());
         Ok(fresh.then(|| CloudClient::new(&self.http, &self.api_base, &login.access_token)))
     }
 
@@ -736,6 +733,7 @@ impl Cloud {
         let tokens = match refresh_access_token_at(&self.http, &spent, &self.token_endpoint).await {
             Ok(tokens) => tokens,
             Err(OAuthError::AuthRejected { .. }) => {
+                mark_refused(&mut locked, login);
                 // Under the lock still, so that calls at the same time ask for one refresh.
                 let stand_in = self.stand_in(locked.file.login(login)?).await;
                 return stand_in.ok_or_else(|| DeadLogin(login.to_string()).into());
@@ -750,9 +748,37 @@ impl Cloud {
             row.access_token = tokens.access_token;
             row.refresh_token = tokens.refresh_token.unwrap_or(spent);
             row.expires_at = tokens.expires_at_ms;
+            // A renewed token is one of 8 hours, whatever the sign-in was.
+            row.long_lived = false;
         }
         locked.save()?;
         Ok(client)
+    }
+}
+
+/// Keep that Anthropic refused to renew `login`, for `tcr cloud login --all` to find. The caller
+/// says so itself, so a file that cannot be written is a warning.
+fn mark_refused(locked: &mut LockedCloud, login: &str) {
+    let row = locked.file.logins.iter_mut().find(|row| row.name == login);
+    let Some(row) = row.filter(|row| !row.refused) else {
+        return;
+    };
+    row.refused = false;
+    if let Err(why) = locked.save() {
+        eprintln!("[tcr] warning: the refused cloud login was not recorded: {why:#}");
+    }
+}
+
+/// The LOGIN cell of `login`: where it comes from, and by when to sign in again if that is soon.
+fn login_words(login: &Account, file: &CloudFile, now_ms: i64) -> String {
+    let words = login.source.words();
+    let tcrs = file.login(&login.name).ok();
+    let ends = tcrs
+        .filter(|_| login.source != Source::ThisMac)
+        .and_then(|login| login.ends_soon(now_ms));
+    match ends {
+        Some(ends) => format!("{words}, sign in again by {}", utc_day(ends)),
+        None => words.to_string(),
     }
 }
 
@@ -769,7 +795,7 @@ fn is_saved_as(login: &CloudLogin, mac: &MacAccount) -> bool {
 fn no_logins(why: &MacLoginError) -> anyhow::Error {
     let text = match why {
         MacLoginError::Absent => "no cloud login yet: sign in to Claude Code on this Mac, or run \
-                                  `tcr cloud login`"
+                                  `tcr login`, or `tcr cloud login --all` for the accounts tcr has"
             .to_string(),
         why => format!("no cloud login: {why}. Or run `tcr cloud login`"),
     };
@@ -801,7 +827,7 @@ async fn use_of(
         Ok(file) => file,
         Err(why) => return unknown(&why),
     };
-    if file.logins.is_empty() {
+    if file.usable().is_empty() {
         return None;
     }
     let now = crate::now_ms();

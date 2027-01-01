@@ -141,6 +141,44 @@ async fn add_account_request_carries_the_codex_home() {
     std::fs::remove_file(&path).ok();
 }
 
+/// A live add that says what its sign-in was granted lands that on the running row and in the
+/// file, as the file route does, and a later add that says nothing takes it away again: the
+/// terms are the credential's.
+#[tokio::test]
+async fn add_account_request_carries_the_login_terms() {
+    let (manager, path) = control_manager("login-terms", None);
+    let ends_at = crate::now_ms() + 3 * 24 * 60 * 60 * 1000;
+    let credential = format!(
+        r#""name":"carol@example.com","accountUuid":"55555555-5555-4555-8555-555555555555","accessToken":"at-carol","refreshToken":"rt-carol","expiresAt":{ends_at}"#
+    );
+    let terms = format!(
+        r#""loginTerms":{{"scopes":"user:inference user:sessions:claude_code","endsAt":{ends_at}}}"#
+    );
+    let add = async |body: String| {
+        let (status, _, answer) =
+            add_request(Arc::clone(&manager), Some(loopback_peer()), None, &body).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
+        account_in_file(&path, 2).expect("carol's entry")
+    };
+    let on_disk = add(format!("{{{credential},{terms}}}")).await;
+    assert_eq!(on_disk["loginTerms"]["endsAt"], ends_at);
+    let snapshot = manager.snapshot(OffsetDateTime::now_utc());
+    let carol = snapshot.accounts.last().unwrap();
+    assert_eq!(carol.codex.login_ends_at, Some(ends_at));
+
+    // The same account again, first with its terms and then without: both update the row.
+    let on_disk = add(format!("{{{credential},{terms}}}")).await;
+    assert_eq!(on_disk["loginTerms"]["endsAt"], ends_at);
+    let on_disk = add(format!("{{{credential}}}")).await;
+    assert!(on_disk.get("loginTerms").is_none(), "{on_disk}");
+    std::fs::remove_file(&path).ok();
+}
+
 /// An `apikey` account is refused here with a stamped 400, by the same rule
 /// `config::load` quarantines a file row by: tcr does not serve API-key
 /// accounts. Neither the live rotation nor the file changes.

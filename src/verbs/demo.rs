@@ -71,6 +71,7 @@ fn base(name: &str, priority: i64) -> AccountRuntime {
         access_token: "demo-access-token".to_string(),
         refresh_token: Some("demo-refresh-token".to_string()),
         expires_at_ms: Some(now + 3_600_000),
+        login_terms: None,
         status: AccountStatus::Active,
         quota: Quota::default(),
         // The demo's rows are presented as already-probed (`probe_status: Ok`), so

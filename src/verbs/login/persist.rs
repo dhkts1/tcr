@@ -433,7 +433,7 @@ pub(super) async fn finish_login(
 /// `finish_login_account` posts is a serialized `config::Account`, so the two
 /// serde fields put the plan on the wire without a second payload shape to
 /// keep in step. Pinned by `add_account_request_carries_the_plan_fields`.
-fn claude_login_row(name: &str, tokens: &Tokens, profile: &Profile) -> Account {
+pub(super) fn claude_login_row(name: &str, tokens: &Tokens, profile: &Profile) -> Account {
     Account {
         account_uuid: profile.account_uuid.clone(),
         org_uuid: profile.org_uuid.clone(),

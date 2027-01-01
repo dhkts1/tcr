@@ -836,3 +836,46 @@ fn status_prints_one_relogin_hint_per_signed_out_codex_row() {
         ]
     );
 }
+
+/// A Claude login that ends within a week says so under the fleet and in `--json`, with the day and
+/// the command; one that ends later, or has ended, or whose end nobody knows, says nothing.
+#[test]
+fn a_login_in_its_last_week_says_by_when_to_sign_in_again() {
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let now_ms = 1_800_000_000_000;
+    let ending = |name: &str, ends_at: Option<i64>| {
+        let mut row = claude_row(name, crate::records::stats::GateReason::Ok);
+        row.codex.login_ends_at = ends_at;
+        row
+    };
+    let snapshot = snapshot_of(vec![
+        ending("alice@example.com", Some(now_ms + 7 * DAY_MS)),
+        ending("bob@example.com", Some(now_ms + 7 * DAY_MS + 1)),
+        ending("carol@example.com", Some(now_ms)),
+        ending("dave@example.com", None),
+    ]);
+    assert_eq!(
+        sign_in_again_lines(&snapshot, now),
+        [
+            "[tcr] alice@example.com: sign in again by 2027-01-22 — tcr login --account \
+          alice@example.com"
+        ]
+    );
+    let rows = account_status_rows_at(
+        now,
+        &snapshot,
+        &[1.0; 4],
+        StatusSource::Live,
+        None,
+        false,
+        None,
+        &std::collections::BTreeMap::new(),
+        None,
+        None,
+    );
+    let by: Vec<Option<i64>> = rows.iter().map(|row| row.sign_in_again_by_ms).collect();
+    assert_eq!(by, [Some(now_ms + 7 * DAY_MS), None, None, None]);
+    let json = status_rows_json(rows);
+    assert_eq!(json.matches("signInAgainByMs").count(), 1);
+}

@@ -324,6 +324,7 @@ impl Manager {
                     account.access_token.clone_from(&matched.access_token);
                     account.refresh_token.clone_from(&matched.refresh_token);
                     account.expires_at_ms = matched.expires_at.map(oauth::normalize_expires_at);
+                    account.login_terms.clone_from(&matched.login_terms);
                     // The folder too. `login_error` is left as it is, as `status` is: a restored
                     // entry holds whatever tokens it held, and the next refresh decides.
                     account.codex_home.clone_from(&matched.codex_home);

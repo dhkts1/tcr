@@ -179,7 +179,7 @@ impl Cloud {
         let mut candidates = match launcher {
             Some(id) => vec![self.launcher_owner(id, account).await?.0],
             // Several to choose from, whatever the login of this Mac turns out to be.
-            None if account.is_none() && self.store.read()?.logins.len() > 1 => {
+            None if account.is_none() && self.store.read()?.usable().len() > 1 => {
                 let listed = self.fleet(None, Reach::Recent).await?;
                 if let Some(why) = &listed.no_mac {
                     self.tell(why);

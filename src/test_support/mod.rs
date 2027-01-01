@@ -61,6 +61,7 @@ impl Account {
             egress: Egress::Local,
             egress_strict: false,
             codex_home: None,
+            login_terms: None,
             extra: serde_json::Map::new(),
         }
     }

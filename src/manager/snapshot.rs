@@ -243,6 +243,7 @@ impl Manager {
                 let control_allowed_groups = groups::carried_in(&a.groups, &groups.control_allowed);
                 let codex = crate::records::stats::CodexFacts {
                     auto_reset: self.auto_reset_for(idx, now_ms),
+                    login_ends_at: a.login_ends_at(now_ms),
                     ..codex_snapshot_facts(a)
                 };
                 // A Codex row's weekly window: its live weekly reset, and the length its plan

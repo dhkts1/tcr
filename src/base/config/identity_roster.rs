@@ -139,6 +139,7 @@ impl Config {
             entry.refresh_token.clone_from(&for_disk.refresh_token);
             entry.expires_at = for_disk.expires_at;
             entry.codex_home.clone_from(&for_disk.codex_home);
+            entry.login_terms.clone_from(&for_disk.login_terms);
             entry.extra.remove(CODEX_SYNC_PENDING_KEY);
         });
         match resolved {

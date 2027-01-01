@@ -712,12 +712,30 @@ mod routing_cli_tests {
     }
 }
 
+/// A browser sign-in is for cloud machines too unless told, and no other kind has the choice.
+#[test]
+fn a_browser_login_covers_cloud_machines_unless_no_cloud() {
+    let no_cloud = |line: &str| match Cli::try_parse_from(line.split(' ')).map(|cli| cli.command) {
+        Ok(Some(Command::Login(args))) => Some(args.no_cloud),
+        _ => None,
+    };
+    assert_eq!(no_cloud("tcr login"), Some(false));
+    assert_eq!(no_cloud("tcr login --non-interactive"), Some(false));
+    assert_eq!(
+        no_cloud("tcr login --no-cloud --account alice@example.com"),
+        Some(true)
+    );
+    assert_eq!(no_cloud("tcr login --no-cloud --codex"), None);
+    assert_eq!(no_cloud("tcr login --no-cloud --token"), None);
+}
+
 /// `tcr cloud`: every form the docs give parses, `run` is `start`, and the forms that could
 /// close or start the wrong thing do not.
 #[test]
 fn the_cloud_verbs_parse_as_documented() {
     for line in [
         "tcr cloud login",
+        "tcr cloud login --all",
         "tcr cloud accounts",
         "tcr cloud machines --all --json",
         "tcr cloud start task --repo owner/one --repo owner/two",

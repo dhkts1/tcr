@@ -102,6 +102,48 @@ async fn errored_account_is_rechecked_and_recovers_when_its_refresh_succeeds() {
     );
 }
 
+/// A login for 30 days outlives its refresh token. At its end nothing is asked of the token
+/// endpoint; the account needs a sign-in, like any dead login, and a new login brings it back.
+/// Shortly before the end it serves on, and before that a refused token is still worth a refresh.
+#[tokio::test]
+async fn a_login_at_its_fixed_end_is_not_renewed_and_needs_a_sign_in() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let ending_at = |ends_at: i64| {
+        let mut alice = account("alice", 0);
+        alice.expires_at = Some(ends_at);
+        alice.login_terms = Some(config::LoginTerms {
+            scopes: "user:inference".to_string(),
+            ends_at: Some(ends_at),
+        });
+        build_manager_with_prober(
+            config_with(vec![alice]),
+            Arc::new(CountingRefresher {
+                calls: Arc::clone(&calls),
+            }),
+            Arc::new(NoProber),
+        )
+    };
+
+    let nearly = ending_at(crate::now_ms() + 60_000);
+    nearly.ensure_fresh(0).await;
+    assert_eq!(nearly.account_status(0), Some(AccountStatus::Active));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let ended = ending_at(crate::now_ms() - 1);
+    ended.ensure_fresh(0).await;
+    assert!(!ended.ensure_fresh_force(0).await);
+    assert_eq!(ended.account_status(0), Some(AccountStatus::Error));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let mut renewed = account("alice", 0);
+    renewed.access_token = "at-renewed".to_string();
+    ended.add_or_update_account(renewed);
+    assert_eq!(ended.account_status(0), Some(AccountStatus::Active));
+
+    let refused_early = ending_at(crate::now_ms() + 20 * 24 * 60 * 60 * 1000);
+    assert!(refused_early.ensure_fresh_force(0).await);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
 /// A GENUINELY dead credential must never reach `Active`. Its recovery refresh keeps
 /// being rejected, so it stays `Error` and the backoff doubles — which is why
 /// re-probing cannot "silently re-insert a dead account into rotation".

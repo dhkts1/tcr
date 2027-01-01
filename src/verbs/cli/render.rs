@@ -773,6 +773,7 @@ pub(super) fn account_status_rows_at(
                             .then(|| vec!["sevenDay".to_string()]),
                         banked_resets: a.codex.banked_resets.clone(),
                         auto_reset: a.codex.auto_reset.clone(),
+                        login_ends_at: a.codex.login_ends_at,
                         ..CodexFacts::default()
                     },
                     None,
@@ -1138,6 +1139,10 @@ pub(super) fn account_status_rows_at(
                 // Live only: the serving process asked the model selector. Absent offline
                 // and until the first probe answered.
                 access: a.access.clone(),
+                sign_in_again_by_ms: tcr_status_wire::sign_in_again_by(
+                    facts.login_ends_at,
+                    now.unix_timestamp() * 1000,
+                ),
             }
         })
         .collect()

@@ -85,6 +85,8 @@ pub struct AccountRuntime {
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at_ms: Option<i64>,
+    /// Mirrors [`config::Account::login_terms`].
+    pub login_terms: Option<config::LoginTerms>,
     pub status: AccountStatus,
     pub quota: Quota,
     /// Latched `true` the first time this account's 5h window was actually READ —
@@ -332,6 +334,27 @@ impl ResetTarget<'_> {
 }
 
 impl AccountRuntime {
+    /// When this Claude account's login ends for good ([`config::login_ends_at`]). `None` on a
+    /// Codex row, whose tokens outlive a day and are renewed all the same.
+    pub(in crate::manager) fn login_ends_at(&self, now_ms: i64) -> Option<i64> {
+        match self.provider {
+            crate::base::provider::Provider::Anthropic => config::login_ends_at(
+                self.login_terms.as_ref(),
+                self.refresh_token.is_some(),
+                self.expires_at_ms,
+                now_ms,
+            ),
+            crate::base::provider::Provider::Codex => None,
+        }
+    }
+
+    /// Whether the token held is the one its sign-in was granted until a fixed end. Its refresh
+    /// token is dead before it is, so at the end there is nothing left to renew.
+    pub(in crate::manager) fn holds_unrenewable_login(&self) -> bool {
+        let ends_at = self.login_terms.as_ref().and_then(|terms| terms.ends_at);
+        ends_at.is_some() && self.expires_at_ms >= ends_at
+    }
+
     pub(in crate::manager) fn from_config(account: &config::Account, http1_only: bool) -> Self {
         Self {
             name: account.name.clone(),
@@ -355,6 +378,7 @@ impl AccountRuntime {
             refresh_token: account.refresh_token.clone(),
             // Defensive normalize: a stored value in seconds becomes ms.
             expires_at_ms: account.expires_at.map(oauth::normalize_expires_at),
+            login_terms: account.login_terms.clone(),
             status: AccountStatus::Active,
             quota: Quota::default(),
             // Nothing restores the last known windows across a restart, so at boot

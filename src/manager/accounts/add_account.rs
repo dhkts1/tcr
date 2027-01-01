@@ -315,6 +315,7 @@ impl Manager {
                         row.access_token.clone_from(&account.access_token);
                         row.refresh_token.clone_from(&account.refresh_token);
                         row.expires_at_ms = account.expires_at.map(oauth::normalize_expires_at);
+                        row.login_terms.clone_from(&account.login_terms);
                         // F4: fresh credentials clear a stuck error — `eligible`
                         // hard-gates on `status == Error` — but do NOT clear a
                         // rate-limit hold. That hold expires on its own
@@ -452,6 +453,7 @@ impl Manager {
                             // from a delete has no file entry left, so the write appends this
                             // whole `target`, and the folder reaches the file only through it.
                             codex_home: row.codex_home.clone(),
+                            login_terms: row.login_terms.clone(),
                             extra: serde_json::Map::new(),
                         };
                         Resolution::Updated {

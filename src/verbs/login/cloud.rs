@@ -1,0 +1,113 @@
+//! Cloud machines in a login: what a finished sign-in is, the row of `tcr-cloud.json` it can
+//! become, and the account that keeps a longer login for messages.
+
+use super::*;
+
+/// A finished sign-in: the credential, whose it is, and what it was granted.
+pub(crate) struct SignedIn {
+    pub(crate) tokens: Tokens,
+    pub(crate) profile: Profile,
+    pub(crate) terms: config::LoginTerms,
+}
+
+/// The sign-in behind `tcr cloud login`. The caller saves it in `tcr-cloud.json`, never in the
+/// config.
+pub(crate) async fn cloud_sign_in() -> anyhow::Result<CloudLogin> {
+    let page = Page {
+        grant: CLOUD_GRANT,
+        hint: None,
+        on_enter: OnEnter::Nothing,
+    };
+    let SignedIn {
+        tokens,
+        profile,
+        terms,
+    } = sign_in(LIVE, page, LoginUi::Terminal, &mut |_| {}).await?;
+    cloud_login(None, tokens, profile, &terms)
+}
+
+/// The row of `tcr-cloud.json` a sign-in becomes, called `name`, or by its email without one.
+fn cloud_login(
+    name: Option<&str>,
+    tokens: Tokens,
+    profile: Profile,
+    terms: &config::LoginTerms,
+) -> anyhow::Result<CloudLogin> {
+    let name = name.map(str::to_string).or(profile.email);
+    let (Some(name), Some(account_uuid)) = (name, profile.account_uuid) else {
+        bail!("Anthropic did not say whose login this is, so it was not saved; sign in again");
+    };
+    Ok(CloudLogin {
+        name,
+        account_uuid,
+        org_uuid: profile.org_uuid,
+        org_name: profile.org_name,
+        access_token: tokens.access_token,
+        refresh_token: tokens
+            .refresh_token
+            .context("the sign-in brought no refresh token")?,
+        expires_at: tokens.expires_at_ms,
+        long_lived: terms.ends_at.is_some(),
+        refused: false,
+        pool_row: None,
+    })
+}
+
+/// The row of `config` that is this account and holds a login for messages which outlasts
+/// `tokens`. One that Anthropic no longer takes is not kept: signing in again is how it is mended.
+pub(super) async fn held_longer<'a>(
+    server: SignInServer<'_>,
+    config: &'a Config,
+    profile: &Profile,
+    tokens: &Tokens,
+) -> Option<&'a Account> {
+    let probe = crate::base::identity::probe(
+        crate::base::provider::Provider::Anthropic,
+        profile.email().unwrap_or_default(),
+        profile.account_uuid.clone(),
+        profile.org_uuid.clone(),
+        profile.org_name.clone(),
+    );
+    let row = config.identity_row(&probe)?;
+    let ends_at = row.expires_at.map(normalize_expires_at);
+    if ends_at <= Some(0) {
+        return None;
+    }
+    let client = crate::clients::oauth::account_read_client()?;
+    let asked = try_fetch_profile_at(&client, server.profile_url, &row.access_token).await;
+    match asked {
+        Err(ProfileFetchError::Status(401)) => Some(row),
+        // A setup token may not read profiles (403), and no answer says nothing about it.
+        Ok(_) | Err(ProfileFetchError::Status(_) | ProfileFetchError::Transport) => Some(row),
+    }
+}
+
+/// Save a sign-in for cloud machines alone, beside the longer login `row` holds. The sentence that
+/// says so.
+pub(super) async fn keep_for_messages(
+    config_path: &Path,
+    row: &Account,
+    tokens: Tokens,
+    profile: Profile,
+    terms: &config::LoginTerms,
+) -> anyhow::Result<String> {
+    let login = cloud_login(Some(&row.name), tokens, profile, terms)?;
+    let end = login.expires_at;
+    CloudStore::beside(config_path)
+        .update(|file| file.save_login(login))
+        .await?;
+    let kept = row.expires_at.map_or_default(normalize_expires_at);
+    Ok(format!(
+        "'{}' keeps its login for messages, which lasts until {}. The new one is for its cloud \
+         machines, until {}.",
+        row.name,
+        utc_day(kept),
+        utc_day(end)
+    ))
+}
+
+/// The day of `at_ms` in UTC, as `2027-01-31`.
+pub(crate) fn utc_day(at_ms: i64) -> String {
+    time::OffsetDateTime::from_unix_timestamp(at_ms / 1000)
+        .map_or_else(|_| "an unknown day".to_string(), |at| at.date().to_string())
+}

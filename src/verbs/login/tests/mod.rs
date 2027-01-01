@@ -225,6 +225,7 @@ mod account;
 mod admission;
 mod browser;
 mod claude_import;
+mod cloud;
 mod codex_import;
 mod login_ui;
 mod persist;

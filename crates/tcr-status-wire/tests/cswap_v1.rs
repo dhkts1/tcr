@@ -217,6 +217,7 @@ fn base(name: &str) -> AccountStatusRow {
         org_uuid: None,
         org_name: None,
         access: None,
+        sign_in_again_by_ms: None,
     }
 }
 
