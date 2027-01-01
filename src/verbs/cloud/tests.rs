@@ -1839,7 +1839,12 @@ fn only_launcher(id: &str) -> Only {
 
 /// Two launchers of one account with two finished machines and one.
 async fn two_launchers() -> Bench {
-    let bench = Bench::new(&[("alice", "a")]).await;
+    two_launchers_of_alice(&[("alice", "a")]).await
+}
+
+/// [`two_launchers`] among these logins.
+async fn two_launchers_of_alice(logins: &[(&str, &str)]) -> Bench {
+    let bench = Bench::new(logins).await;
     let done = |id: &str| idle(id, "review_ready");
     bench.launch(
         "alice",
@@ -1985,6 +1990,115 @@ async fn a_wait_for_a_launcher_is_for_its_machines_at_work() {
         at_work("idle");
     });
     assert_eq!(waited.unwrap().out, "cse_busy0001 finished\ndone");
+}
+
+/// The machines that are at work do not make up for one that is not and needs somebody.
+#[tokio::test]
+async fn a_wait_keeps_what_was_wrong_beside_the_machines_at_work() {
+    let bench = two_launchers().await;
+    let only = only_launcher("trig_one");
+    let cloud = bench.cloud();
+    let put = |id: &str, worker: &str| {
+        let mut row = session(id, "anthropic_cloud", worker, LATE);
+        row["trigger_id"] = json!("trig_one");
+        let mut world = bench.world();
+        let rows = world.sessions.get_mut("at-alice").unwrap();
+        rows.retain(|row| row["id"] != id);
+        rows.push(row);
+    };
+    put("cse_asks0001", "requires_action");
+    // With --any one that has finished is all that was asked for.
+    for (any, code) in [(false, 11), (true, 0)] {
+        put("cse_busy0001", "running");
+        let wait = cloud.wait(&[], Some(&only), None, any, Duration::from_secs(20), false);
+        let (waited, ()) = tokio::join!(wait, async {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            put("cse_busy0001", "idle");
+        });
+        let reply = waited.unwrap();
+        assert!(reply.out.contains("cse_busy0001 finished"), "{}", reply.out);
+        assert_eq!(reply.code, code, "any: {any}");
+    }
+}
+
+/// The list can lag behind what tcr has just done, and 0 would say that it is all over.
+#[tokio::test]
+async fn a_wait_right_after_a_start_or_a_send_does_not_say_that_nothing_is_at_work() {
+    let bench = two_launchers().await;
+    let cloud = bench.cloud();
+    let wait = async |only: Only| {
+        let soon = Duration::from_secs(20);
+        let waited = cloud.wait(&[], Some(&only), None, false, soon, false).await;
+        let reply = waited.unwrap();
+        (reply.code, reply.notes.join("\n"))
+    };
+    let (one, two) = (only_launcher("trig_one"), only_launcher("trig_two"));
+    cloud
+        .send(&id("cse_one00001"), "more", None, false)
+        .await
+        .unwrap();
+    let (code, notes) = wait(one.clone()).await;
+    assert_eq!(code, 1, "{notes}");
+    assert!(
+        notes.contains("cse_one00001") && !notes.contains("cse_one00002"),
+        "{notes}"
+    );
+    assert_eq!(wait(two.clone()).await, (0, String::new()));
+
+    // The fake puts no started machine on a list.
+    cloud
+        .start("x", &[repo("owner/three")], None, None, None, false)
+        .await
+        .unwrap();
+    for only in [
+        Only::Repo(repo("owner/three")),
+        only_launcher("trig_at-alice_2"),
+    ] {
+        let (code, notes) = wait(only).await;
+        assert_eq!(code, 1, "{notes}");
+        assert!(notes.contains("cse_from_at-alice"), "{notes}");
+    }
+    assert_eq!(wait(Only::Repo(repo("owner/two"))).await.0, 0);
+    assert_eq!(wait(two).await.0, 0);
+
+    let path = bench.dir.path().join("tcr-cloud-actions.jsonl");
+    let older: Vec<String> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let mut line: Value = serde_json::from_str(line).unwrap();
+            line["t"] = json!(line["t"].as_i64().unwrap() - 3 * 60_000);
+            line.to_string()
+        })
+        .collect();
+    std::fs::write(&path, older.join("\n")).unwrap();
+    assert_eq!(wait(one).await, (0, String::new()));
+    assert_eq!(wait(Only::Repo(repo("owner/three"))).await.0, 0);
+}
+
+/// A launcher is one account's, so no other can hold its machines.
+#[tokio::test]
+async fn a_wait_for_a_launcher_is_not_troubled_by_another_account() {
+    let bench = two_launchers_of_alice(&[("alice", "a"), ("bob", "b")]).await;
+    bench.world().broken.insert("at-bob".to_string());
+    let cloud = bench.cloud();
+    let wait = async |only: Only| {
+        let soon = Duration::from_secs(20);
+        let waited = cloud.wait(&[], Some(&only), None, false, soon, false).await;
+        waited.unwrap()
+    };
+    let reply = wait(only_launcher("trig_one")).await;
+    assert_eq!((reply.code, reply.notes), (0, Vec::new()));
+    assert_eq!(wait(Only::Repo(repo("owner/one"))).await.code, 1);
+    // Bob may be the one who has it.
+    assert_eq!(wait(only_launcher("trig_none")).await.code, 1);
+
+    bench.write_mac("at-mac", CLOUD_SCOPES, 1);
+    let cloud = bench.cloud();
+    let soon = Duration::from_secs(20);
+    let only = only_launcher("trig_one");
+    let waited = cloud.wait(&[], Some(&only), None, false, soon, false).await;
+    assert_eq!(waited.unwrap().code, 0);
 }
 
 /// Exit 10 says that a machine is gone, and a script starts its task again on that.
