@@ -56,7 +56,8 @@ async fn a_login_of_the_pool_is_used_and_stays_where_it_is() {
     let started = bench.cloud().start("x", &[], None, None, None, false).await;
     assert!(started.unwrap().out.contains("Account: alice"));
     assert!(!bench.calls_of("at-alice").is_empty());
-    assert!(!files_with(bench.dir.path(), "at-alice").contains(&"tcr-cloud.json".to_string()));
+    // The fake names its launchers by the access token, so look for the other one.
+    assert_eq!(files_with(bench.dir.path(), "rt-alice"), ["tcr.json"]);
 
     let store = CloudStore::beside(&bench.config());
     let limit = Duration::from_secs(5);
