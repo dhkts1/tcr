@@ -37,6 +37,7 @@ use crate::stores::cloud::{
     StartedMachine, places_key,
 };
 
+mod environments;
 mod launchers;
 mod log;
 mod look;
@@ -46,6 +47,7 @@ mod start;
 mod tests;
 mod wait;
 
+pub use environments::{BaseUrl, NewEnvironment, SecretHeader};
 pub use launchers::{NewLauncher, Repo};
 pub use machines::{MachineId, Only};
 

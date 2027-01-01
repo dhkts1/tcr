@@ -737,6 +737,8 @@ fn the_cloud_verbs_parse_as_documented() {
         "tcr cloud close --idle --repo owner/one --yes",
         "tcr cloud close --idle --yes",
         "tcr cloud environments",
+        "tcr cloud environment create --name pool --base-url https://relay.example.com --header-file -",
+        "tcr cloud environment use env_1 --account alice@example.com",
         "tcr cloud launcher list",
         "tcr cloud launcher create --repo owner/one --environment env_1",
         "tcr cloud launcher get trig_1",
@@ -764,6 +766,8 @@ fn the_cloud_verbs_parse_as_documented() {
         "tcr cloud start task --repo not-a-repo",
         "tcr cloud start task --repo owner/one --launcher trig_1",
         "tcr cloud stop ../cse_1/..",
+        "tcr cloud environment create --name pool --base-url http://relay.example.com --header-file -",
+        "tcr cloud environment create --name pool --base-url https://relay.example.com",
     ] {
         let argv: Vec<&str> = line.split(' ').collect();
         assert!(

@@ -51,6 +51,14 @@ struct World {
     /// Tokens of accounts with no GitHub connection: no launcher with a repository is saved there.
     /// The answer to one is this status and message.
     no_github: HashMap<String, (u16, &'static str)>,
+    /// What the route that says whether GitHub is linked answers to a token, if not yes.
+    github: HashMap<String, (u16, Value)>,
+    /// Environments by token, beside the two every account has.
+    environments: HashMap<String, Vec<Value>>,
+    /// What making an environment answers instead: a message with status 400.
+    refuses_environments: Option<&'static str>,
+    /// Whether the answer to making one leaves out its id.
+    hides_new_environments: bool,
     /// How many of the next event reads answer 429.
     too_fast: usize,
     /// Whether a stop is answered with a `control_response`.
@@ -70,6 +78,8 @@ struct World {
     refreshes: usize,
     /// `token METHOD path`, in order, and the body of each.
     calls: Vec<(String, Value)>,
+    /// The `anthropic-beta` each path was asked with last.
+    betas: HashMap<String, String>,
 }
 
 impl World {
@@ -127,6 +137,10 @@ impl World {
                 None => (401, json!({ "error": { "message": "unknown token" } })),
             };
         }
+        if path.starts_with("/api/oauth/organizations/") {
+            let linked = || (200, json!({ "is_authenticated": true }));
+            return self.github.get(token).cloned().unwrap_or_else(linked);
+        }
         // Ids are kept in files, where the token of this Mac's login must not turn up.
         let whose = if self.profiles.contains_key(token) {
             "mac"
@@ -135,13 +149,28 @@ impl World {
         };
         let parts: Vec<&str> = path.trim_start_matches("/v1/").split('/').collect();
         match (method, parts.as_slice()) {
-            ("GET", ["environment_providers"]) => (
-                200,
-                json!({ "environments": [
-                    { "environment_id": "env_1", "name": "Default", "kind": "anthropic_cloud", "state": "active" },
-                    { "environment_id": "env_0", "name": "Old", "kind": "anthropic_cloud", "state": "archived" },
-                ]}),
-            ),
+            ("GET", ["environment_providers"]) => {
+                let mut environments = vec![
+                    environment("env_1", "Default", "active"),
+                    environment("env_0", "Old", "archived"),
+                ];
+                environments.extend(self.environments.get(token).cloned().unwrap_or_default());
+                (200, json!({ "environments": environments }))
+            }
+            ("POST", ["environment_providers", "cloud", "create"]) => {
+                if let Some(message) = self.refuses_environments {
+                    return (400, json!({ "error": { "message": message } }));
+                }
+                let mine = self.environments.entry(token.to_string()).or_default();
+                let mut made = body.clone();
+                made["environment_id"] = json!(format!("env_new_{}", mine.len()));
+                made["state"] = json!("active");
+                mine.push(made.clone());
+                if self.hides_new_environments {
+                    made.as_object_mut().unwrap().remove("environment_id");
+                }
+                (200, made)
+            }
             ("GET", ["code", "sessions"]) => {
                 let data = self.listed(token, query);
                 let many = if query.contains("trigger_id=") {
@@ -295,6 +324,8 @@ async fn serve(State(world): State<Arc<Mutex<World>>>, request: Request) -> Resp
         .and_then(|value| value.strip_prefix("Bearer "))
         .unwrap_or_default()
         .to_string();
+    let beta = request.headers().get("anthropic-beta");
+    let beta = beta.map_or("", |value| value.to_str().unwrap()).to_string();
     let method = request.method().to_string();
     let path = request.uri().path().to_string();
     let query = request.uri().query().unwrap_or_default().to_string();
@@ -321,6 +352,7 @@ async fn serve(State(world): State<Arc<Mutex<World>>>, request: Request) -> Resp
         world
             .calls
             .push((format!("{token} {method} {path}"), body.clone()));
+        world.betas.insert(path.clone(), beta);
         if path == "/token" {
             world.refresh(&body)
         } else {
@@ -511,6 +543,11 @@ fn files_with(dir: &Path, secret: &str) -> Vec<String> {
 
 /// The launcher that started every machine [`session`] makes.
 const NIGHTLY: &str = "trig_nightly";
+
+/// An environment as the list gives it.
+fn environment(id: &str, name: &str, state: &str) -> Value {
+    json!({ "environment_id": id, "name": name, "kind": "anthropic_cloud", "state": state })
+}
 
 /// A session as the list gives it. `worker` is its `worker_status`. A machine is one that a
 /// launcher started; a Remote Control session has no launcher. An idle one has all its work done.
@@ -2467,16 +2504,8 @@ async fn a_machine_started_elsewhere_counts_in_the_table_and_in_the_choice() {
     recent["created_at"] = json!(now);
     bench.give("alice", vec![recent]);
 
-    let accounts = bench.cloud().accounts().await.unwrap();
-    let cells: Vec<Vec<&str>> = accounts
-        .out
-        .lines()
-        .skip(1)
-        .filter_map(|line| line.strip_suffix("tcr cloud login"))
-        .map(|line| line.split_whitespace().collect())
-        .collect();
     assert_eq!(
-        cells,
+        accounts_of(&bench).await,
         [
             ["alice", "1", "0", "1", "1", "-"],
             ["bob", "0", "0", "0", "0", "-"]
@@ -2511,13 +2540,16 @@ async fn a_machine_started_elsewhere_counts_in_the_table_and_in_the_choice() {
     assert!(line("bob").contains("  tcr  "), "{}", table.out);
 }
 
-/// The rows of `tcr cloud accounts`, in cells.
+/// The rows of `tcr cloud accounts`, in cells, up to the limit.
 async fn accounts_of(bench: &Bench) -> Vec<Vec<String>> {
     let reply = bench.cloud().accounts().await.unwrap();
     let rows = reply.out.lines().skip(1);
     let rows = rows.filter_map(|line| line.strip_suffix("tcr cloud login"));
-    rows.map(|line| line.split_whitespace().map(str::to_string).collect())
-        .collect()
+    rows.map(|line| {
+        let cells = line.split_whitespace().take(6);
+        cells.map(str::to_string).collect()
+    })
+    .collect()
 }
 
 /// Machines whose helpers run fill the organization as working ones do.
@@ -2630,6 +2662,231 @@ async fn an_organization_that_had_no_place_is_the_last_to_get_a_start() {
     assert!(reply.out.contains("Account: alice"), "{}", reply.out);
     let notes = reply.notes.join("\n");
     assert!(notes.contains("may have to wait for a place"), "{notes}");
+}
+
+// --- environments ------------------------------------------------------------------------
+
+const RELAY_KEY: &str = "made-up-relay-key-0001";
+
+fn relay(name: &str) -> NewEnvironment {
+    NewEnvironment {
+        name: name.to_string(),
+        base_url: "https://relay.example.com/tcr/".parse().unwrap(),
+        header: SecretHeader::read(&format!("X-Relay-Key: {RELAY_KEY}\n")).unwrap(),
+    }
+}
+
+/// The header is a key: Anthropic gets it once, and no output and no file of tcr's has it.
+#[tokio::test]
+async fn an_environment_is_made_with_the_header_and_shows_it_nowhere() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    let cloud = bench.cloud();
+    let made = cloud.create_environment(relay("pool"), None).await.unwrap();
+    assert!(made.out.contains("env_new_0"), "{}", made.out);
+    let create = "/v1/environment_providers/cloud/create";
+    {
+        let world = bench.world();
+        let call = format!("at-alice POST {create}");
+        let (_, body) = world.calls.iter().find(|(made, _)| *made == call).unwrap();
+        assert_eq!(
+            *body,
+            json!({
+                "name": "pool", "kind": "anthropic_cloud",
+                "description": "Made by tcr. Model calls go to relay.example.com.",
+                "config": {
+                    "environment_type": "anthropic", "cwd": "/home/user", "init_script": null,
+                    "environment": {
+                        "ANTHROPIC_BASE_URL": "https://relay.example.com/tcr",
+                        "ANTHROPIC_CUSTOM_HEADERS": format!("X-Relay-Key: {RELAY_KEY}"),
+                    },
+                    "languages": [],
+                    "network_config": {
+                        "allowed_hosts": ["relay.example.com"], "allow_default_hosts": true,
+                    },
+                },
+            })
+        );
+        assert_eq!(world.betas[create], "ccr-byoc-2025-07-29");
+    }
+    let table = cloud.environments(None, false).await.unwrap();
+    let used: Vec<&str> = table
+        .out
+        .lines()
+        .filter(|line| line.ends_with("  here"))
+        .collect();
+    assert_eq!(used.len(), 1, "{}", table.out);
+    assert!(used[0].starts_with("env_new_0"), "{}", table.out);
+
+    let listed = cloud.environments(None, true).await.unwrap();
+    assert!(listed.out.contains("ANTHROPIC_CUSTOM_HEADERS"));
+    for shown in [&made.out, &table.out, &listed.out] {
+        assert!(!shown.contains(RELAY_KEY), "{shown}");
+    }
+    assert_eq!(
+        files_with(bench.dir.path(), RELAY_KEY),
+        Vec::<String>::new()
+    );
+
+    // None can be deleted, so one that may be there already is not made again.
+    let again = cloud.create_environment(relay("pool"), None).await;
+    assert!(again.unwrap_err().to_string().contains("env_new_0"));
+    assert_eq!(bench.world().posts().len(), 1);
+
+    bench.world().hides_new_environments = true;
+    let found = cloud.create_environment(relay("two"), None).await.unwrap();
+    assert!(found.out.contains("env_new_1"), "{}", found.out);
+}
+
+#[tokio::test]
+async fn an_error_that_repeats_a_piece_of_the_header_is_kept_back() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    let refused = async |message: &'static str| {
+        bench.world().refuses_environments = Some(message);
+        let made = bench.cloud().create_environment(relay("pool"), None).await;
+        format!("{:#}", made.unwrap_err())
+    };
+    let why = refused("bad variable 'X-Relay-Key: made-up-relay-…'").await;
+    assert!(why.contains("HTTP 400"), "{why}");
+    assert!(!why.contains("made-up"), "{why}");
+    let why = refused("the name is taken").await;
+    assert!(why.contains("the name is taken"), "{why}");
+}
+
+#[test]
+fn an_address_or_a_header_that_cannot_be_meant_is_refused_without_quoting_it() {
+    for bad in [
+        "relay.example.com",
+        "http://relay.example.com",
+        "https://key@example.com",
+        "https://relay.example.com?key=1",
+        "https://relay.example.com#key",
+    ] {
+        assert!(bad.parse::<BaseUrl>().is_err(), "{bad}");
+    }
+    for bad in [
+        "",
+        "hidden-value",
+        "X-Key:",
+        "hidden value: x",
+        "X-Key: hidden-value\nX-Other: hidden-value",
+        "X-Key: hidden\u{7}value",
+    ] {
+        let Err(why) = SecretHeader::read(bad) else {
+            panic!("{bad:?} must not read");
+        };
+        assert!(!format!("{why:#}").contains("hidden"), "{why:#}");
+    }
+}
+
+/// The launcher `start` keeps in another environment has the account pay, so it is not used once
+/// one is chosen.
+#[tokio::test]
+async fn a_start_uses_a_launcher_in_the_environment_chosen_for_the_account() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    let cloud = bench.cloud();
+    let start = async || {
+        let started = cloud.start("x", &[], None, None, None, false).await;
+        started.unwrap();
+        let world = bench.world();
+        let (run, _) = world.calls.last().unwrap();
+        run.clone()
+    };
+    let run = |number: usize| format!("at-alice POST /v1/code/triggers/trig_at-alice_{number}/run");
+    assert_eq!(start().await, run(0));
+    cloud.create_environment(relay("pool"), None).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(start().await, run(1));
+    }
+    let environment = bench.world().launchers["at-alice"][1]["session_request"]["environment_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(environment, "env_new_0");
+
+    let id = |id: &str| id.parse::<CloudId>().unwrap();
+    cloud.use_environment(&id("env_1"), None).await.unwrap();
+    assert_eq!(start().await, run(0));
+    let old = cloud.use_environment(&id("env_0"), None).await.unwrap_err();
+    assert!(
+        old.to_string().contains("no active environment env_0"),
+        "{old}"
+    );
+    assert_eq!(start().await, run(0), "the choice stays");
+}
+
+/// Else the account would pay for what was to be paid elsewhere.
+#[tokio::test]
+async fn a_start_does_not_fall_back_when_the_chosen_environment_is_gone() {
+    let bench = Bench::new(&[("alice", "a")]).await;
+    let cloud = bench.cloud();
+    cloud.create_environment(relay("pool"), None).await.unwrap();
+    bench.world().environments.get_mut("at-alice").unwrap()[0]["state"] = json!("archived");
+    let started = cloud.start("x", &[], None, None, None, false).await;
+    let why = format!("{:#}", started.unwrap_err());
+    assert!(
+        why.contains("env_new_0") && why.contains("env_1  Default"),
+        "{why}"
+    );
+    assert!(!bench.world().launchers.contains_key("at-alice"), "{why}");
+}
+
+/// That login is in no file of tcr's, and its choice has to last.
+#[tokio::test]
+async fn the_choice_of_an_environment_is_kept_for_the_macs_login_too() {
+    let bench = Bench::new(&[]).await;
+    bench.sign_in_mac("at-mac", "c", "org-c");
+    let made = bench.cloud().create_environment(relay("pool"), None).await;
+    made.unwrap();
+    let started = bench.cloud().start("x", &[], None, None, None, false).await;
+    started.unwrap();
+    let launcher = bench.world().launchers["at-mac"][0].clone();
+    assert_eq!(launcher["session_request"]["environment_id"], "env_new_0");
+}
+
+#[tokio::test]
+async fn accounts_shows_github_and_the_environment_of_new_launchers_and_fails_for_neither() {
+    let bench = Bench::new(&[("alice", "a"), ("bob", "b")]).await;
+    bench.sign_in_mac("at-mac", "c", "org-c");
+    {
+        let mut world = bench.world();
+        let not_linked = json!({ "is_authenticated": false });
+        world.github.insert("at-bob".to_string(), (200, not_linked));
+        let refusal = json!({ "error": { "message": "not for you" } });
+        world.github.insert("at-mac".to_string(), (401, refusal));
+        let second = vec![environment("env_2", "Second", "active")];
+        world.environments.insert("at-bob".to_string(), second);
+    }
+    let cloud = bench.cloud();
+    let made = cloud.create_environment(relay("pool"), Some("alice")).await;
+    made.unwrap();
+    let reply = cloud.accounts().await.unwrap();
+    assert_eq!((reply.code, reply.notes.len()), (0, 0));
+    let rows: Vec<String> = reply
+        .out
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    for (row, end) in [
+        (1, "- linked pool tcr cloud login"),
+        (2, "- not linked none chosen tcr cloud login"),
+        (3, "- ? Default this Mac"),
+    ] {
+        assert!(rows[row].ends_with(end), "{}", reply.out);
+    }
+    let path = "/api/oauth/organizations/org-c/sync/github/auth";
+    assert_eq!(bench.world().betas[path], "oauth-2025-04-20");
+    // That 401 is about GitHub. The login is still good.
+    assert_eq!(bench.mac_reads(), 1);
+    cloud.environments(Some("carol"), false).await.unwrap();
+}
+
+/// One for the launchers, one for each of the two and one for the plain list, then one for GitHub
+/// and one for the environments.
+#[tokio::test]
+async fn accounts_costs_two_requests_an_account_beside_its_lists() {
+    let bench = two_launchers().await;
+    bench.cloud().accounts().await.unwrap();
+    assert_eq!(bench.world().calls.len(), 6);
 }
 
 // --- sign-ins and status -----------------------------------------------------------------
