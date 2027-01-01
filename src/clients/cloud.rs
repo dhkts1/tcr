@@ -87,7 +87,7 @@ impl CloudError {
     }
 
     fn is_login_refused(&self) -> bool {
-        matches!(self, Self::Refused { status: 401, .. })
+        matches!(self, Self::Refused { status: 401, .. }) && !self.is_github_missing()
     }
 
     /// A 401 to the login of this Mac, with `why` nothing more can be done about it here.
