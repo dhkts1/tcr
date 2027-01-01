@@ -19,7 +19,7 @@ fn pkce_challenge_matches_rfc7636_vector() {
 fn login_flow_produces_verifier_and_state() {
     // The oauth2-built flow yields a non-empty verifier and CSRF state, and
     // an authorize URL rooted at Claude's endpoint.
-    let flow = build_login_flow("http://localhost:12345/callback", None).unwrap();
+    let flow = build_login_flow(POOL_GRANT, "http://localhost:12345/callback", None).unwrap();
     assert!(!flow.verifier.is_empty());
     assert!(!flow.state.is_empty());
     assert!(flow.auth_url.starts_with(AUTHORIZE_URL));
@@ -129,7 +129,7 @@ async fn machine_mode_emits_browser_then_waiting_and_completes_on_the_callback()
     let mut sink = |event: LoginEvent<'_>| {
         collected.lock().expect("sink mutex").push(event.line());
     };
-    let authorized = authorize_and_wait(None, LoginUi::Machine, &mut sink)
+    let authorized = authorize_and_wait(POOL_GRANT, None, LoginUi::Machine, &mut sink)
         .await
         .expect("the fake callback must settle the login");
     browser.await.expect("fake browser task");
@@ -310,10 +310,57 @@ fn exchange_body_with_year_long_expires_in_yields_year_out_expiry() {
 /// no-network assertion pattern in `src/clients/warmer.rs`.
 #[test]
 fn exchange_request_body_carries_year_long_expires_in() {
-    let body = exchange_request_body("a-code", "a-verifier", "a-state", "https://cb");
+    let body = exchange_request_body(POOL_GRANT, "a-code", "a-verifier", "a-state", "https://cb");
     assert_eq!(body["expires_in"], LOGIN_TOKEN_LIFETIME_SECS);
     assert_eq!(body["grant_type"], "authorization_code");
     assert_eq!(body["code"], "a-code");
+}
+
+/// The pool login sends exactly this body and these scopes. A second grant shares its code, so
+/// the whole of both is pinned here: a key that appears, goes or changes fails.
+#[test]
+fn the_pool_login_sends_exactly_what_it_always_sent() {
+    let body = exchange_request_body(POOL_GRANT, "a-code", "a-verifier", "a-state", "https://cb");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "code": "a-code",
+            "state": "a-state",
+            "grant_type": "authorization_code",
+            "client_id": "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+            "redirect_uri": "https://cb",
+            "code_verifier": "a-verifier",
+            "expires_in": 31_536_000,
+        })
+    );
+    assert_eq!(
+        scope_on_the_authorize_url(POOL_GRANT),
+        "user:inference user:profile user:file_upload"
+    );
+}
+
+/// The cloud login asks for the session scope and sends no `expires_in` at all: the token
+/// endpoint answers 400 to the two together.
+#[test]
+fn the_cloud_login_asks_for_the_session_scope_and_no_lifetime() {
+    let body = exchange_request_body(CLOUD_GRANT, "a-code", "a-verifier", "a-state", "https://cb");
+    assert!(body.get("expires_in").is_none(), "{body}");
+    assert_eq!(body["code"], "a-code");
+    assert_eq!(
+        scope_on_the_authorize_url(CLOUD_GRANT),
+        "user:inference user:profile user:file_upload user:sessions:claude_code"
+    );
+}
+
+/// The decoded `scope` parameter of the authorize URL `grant` builds.
+fn scope_on_the_authorize_url(grant: LoginGrant) -> String {
+    let url = build_login_flow(grant, "http://localhost:12345/callback", None)
+        .unwrap()
+        .auth_url;
+    let (_, query) = url.split_once('?').unwrap();
+    form_urlencoded::parse(query.as_bytes())
+        .find(|(key, _)| key == "scope")
+        .map_or_default(|(_, value)| value.into_owned())
 }
 
 /// The three scopes the token endpoint refuses a custom `expires_in` for
@@ -381,7 +428,7 @@ fn resolve_callback_rejects_oauth_error() {
 fn authorize_url_carries_required_params() {
     // The oauth2-built authorize URL must carry every required OAuth param
     // plus Claude's non-standard `code=true`.
-    let url = build_login_flow("http://localhost:12345/callback", None)
+    let url = build_login_flow(POOL_GRANT, "http://localhost:12345/callback", None)
         .unwrap()
         .auth_url;
     assert!(url.starts_with(AUTHORIZE_URL));
@@ -399,9 +446,13 @@ fn authorize_url_carries_required_params() {
 
 #[test]
 fn authorize_url_carries_login_hint_when_given() {
-    let url = build_login_flow("http://localhost:12345/callback", Some("alice@example.com"))
-        .unwrap()
-        .auth_url;
+    let url = build_login_flow(
+        POOL_GRANT,
+        "http://localhost:12345/callback",
+        Some("alice@example.com"),
+    )
+    .unwrap()
+    .auth_url;
     assert!(url.contains("login_hint=alice%40example.com"));
 }
 
