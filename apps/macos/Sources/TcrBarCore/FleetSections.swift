@@ -1,5 +1,5 @@
-/// The panel's account list, cut into real sections: a state band, then a group
-/// heading inside it, then the rows.
+/// The panel's account list, cut into real sections: one per named group, and
+/// one per state band for the accounts in no group.
 ///
 /// This reverses a decision the group plan made three times.
 /// `docs/plans/account-groups-plan.md:44-55` (decision \#4, "Row chips, not list
@@ -14,12 +14,13 @@
 /// the price of not inventing a fact about which group an account "really"
 /// belongs to.
 ///
-/// The second decision, also Gil's and also explicit: **state is the outer
-/// level, group orders within it.** A group whose accounts are in different
-/// states is therefore split across bands and its heading appears more than
-/// once. That is truthful — a half-spent group is not one thing — and it is the
-/// direct consequence of the panel existing to answer "what can serve me right
-/// now", which is the same premise ``Fleet/rowsInDisplayOrder`` sorts on.
+/// The second decision, also Gil's: **a named group is one section, whatever
+/// state its accounts are in.** Until 2027-01-01 it was cut by state, so one
+/// group drew up to three boxes far apart; Gil: "can you remove the split
+/// between parked and not parked? it separates the group and it's annoying".
+/// State orders the rows inside the section, and the section sits where its
+/// best row's state puts it. Only the accounts in no group are still cut by
+/// state.
 ///
 /// Everything here is pure: a `Fleet` in, an array out, no view state and
 /// nothing read from the environment. It lives in the library rather than in
@@ -27,7 +28,9 @@
 /// `TcrBarCore` only, so a view-private helper is a helper nothing can test,
 /// and grouping/ordering is exactly the kind of rule that silently drifts.
 
-/// The outer level of the list: what an account can do for you right now.
+import Foundation
+
+/// What an account can do for you right now.
 ///
 /// Three bands, and the membership test is deliberately NOT
 /// ``Account/displayOrder``. That key has seven values and answers "how far
@@ -93,7 +96,7 @@ public enum FleetBand: Int, CaseIterable, Equatable, Sendable, Comparable {
     }
 }
 
-/// The inner level: one group, or the absence of one.
+/// What a section is of: one group, or the absence of one.
 ///
 /// `ungrouped` is a case rather than an empty string because the two are not
 /// the same kind of thing and a string would let a group actually NAMED
@@ -161,9 +164,9 @@ public struct FleetSectionRow: Identifiable, Equatable, Sendable {
     public let account: Account
     /// The group heading this row sits under.
     public let group: FleetGroupKey
-    /// The band this row sits under. Derived from `account`, carried anyway so
-    /// a caller holding a single row never has to re-derive it and cannot
-    /// derive it differently.
+    /// This row's own state, which in a named group need not be its section's.
+    /// Derived from `account`, carried anyway so a caller holding a single row
+    /// never has to re-derive it and cannot derive it differently.
     public let band: FleetBand
     /// True when this row is the identity-bound control account
     /// (`tcr control --show`, via `ControlAccountController`).
@@ -201,6 +204,8 @@ public struct FleetSectionRow: Identifiable, Equatable, Sendable {
 
 /// One heading and the rows under it.
 public struct FleetSection: Identifiable, Equatable, Sendable {
+    /// The best state any row here is in, which places the section in the list.
+    /// In the sections of accounts in no group it is every row's state.
     public let band: FleetBand
     public let group: FleetGroupKey
     /// Already ordered — the caller renders these in array order and derives
@@ -231,19 +236,18 @@ public struct FleetSection: Identifiable, Equatable, Sendable {
     /// array.
     public var title: String { group.title }
 
-    /// Same construction rule as ``FleetSectionRow/id``, one level up: a group
-    /// appears in more than one band whenever its accounts are in different
-    /// states, so the band IS part of a section's identity even though it is
-    /// not part of a row's.
+    /// Same construction rule as ``FleetSectionRow/id``, one level up. A named
+    /// group's identity leaves the band out, so its box stays the same box when
+    /// an account in it changes state. The accounts in no group draw one section
+    /// per band, so there the band is what tells them apart.
     ///
     /// A Codex section's identity leads with `codex`: a group holding accounts
     /// of both providers is drawn once in each list, and the two boxes sit in
-    /// one `ForEach`, where a shared identity paints one onto the other. A
-    /// Claude section keeps the identity it always had.
+    /// one `ForEach`, where a shared identity paints one onto the other.
     public var id: String {
-        provider == .codex
-            ? "codex\u{1F}\(band.rawValue)\u{1F}\(group.token)"
-            : "\(band.rawValue)\u{1F}\(group.token)"
+        let kind = group == .ungrouped ? "\(band.rawValue)" : "group"
+        let id = "\(kind)\u{1F}\(group.token)"
+        return provider == .codex ? "codex\u{1F}\(id)" : id
     }
 
     /// The key an operator's open group is stored under. The Claude box keeps
@@ -296,11 +300,10 @@ public struct FleetSection: Identifiable, Equatable, Sendable {
     /// its own: see the drawing rule's full reasoning on ``outlineColor``.
     public var isOutlined: Bool { outlineColor != nil }
 
-    /// True for a NAMED group every one of whose rows landed in
+    /// True for a NAMED group every one of whose rows is in
     /// ``FleetBand/parked`` — which, by ``FleetBand/init(_:)``, means every
-    /// row here is either `disabled` or ``Account/isParkedByGroup``. A
-    /// section is per-(band, group), so this needs no per-row check: the
-    /// section's own `band` already speaks for all of them.
+    /// row here is either `disabled` or ``Account/isParkedByGroup``. Parked is
+    /// the last band, so a section whose best row is parked holds no other.
     ///
     /// `.ungrouped` is never wholly parked, even when every row in it
     /// happens to be — there is no group name to legend it with and nothing
@@ -308,32 +311,25 @@ public struct FleetSection: Identifiable, Equatable, Sendable {
     /// any other ungrouped section.
     public var isWhollyParked: Bool { band == .parked && group != .ungrouped }
 
-    /// "HENRY-TOKEN · PARKED · 5" — the legend `FleetView.groupHeading(_:)`
-    /// draws on an outlined section's own stroke, top-left, in place of the
-    /// old stacked band-heading-over-group-heading pair. The group name,
-    /// uppercased; `· PARKED` exactly when ``isWhollyParked`` — the one place
-    /// that word still survives once the per-row pill is dropped inside such
-    /// a group (`AccountRow.suppressParkedPill`); then always `· <row
-    /// count>`. Lives here, not in the view, for the same reason every other
-    /// formatter in this codebase does: a live section's legend and a
-    /// wholly-parked one's are a fact about the model, testable without
-    /// SwiftUI.
+    /// How many rows are in the live band.
+    private var liveCount: Int { rows.filter { $0.band == .live }.count }
+
+    /// The legend drawn on a group's stroke, the name uppercased:
     ///
-    /// A LIVE named group takes `· ACTIVE` in the same slot `· PARKED`
-    /// occupies, per `docs/design/panel-tabs-mockup.html`'s own two legends
-    /// ("HENRY-TOKEN · PARKED · 5", "ORCHARD · ACTIVE · 6"). The word earns
-    /// its line once a group can be COLLAPSED: a one-line summary hides
-    /// whether the accounts behind it are serving traffic or held out of
-    /// rotation, and that is the first thing an operator reads a group for.
+    ///  - `HENRY-TOKEN · PARKED · 5` when every account is parked;
+    ///  - `ORCHARD · ACTIVE · 6` when every account is in the live band;
+    ///  - `ORCHARD · 3 OF 6 ACTIVE` otherwise.
+    ///
+    /// The mixed form names no state but active. Counting the spent and the
+    /// parked apart (`· 30 · 10 SPENT · 10 PARKED`) runs past the box's edge
+    /// under a 17-letter name, and each row, or the tally of a closed group,
+    /// says which state it is in. `FleetSectionsTests` measures the widest case.
     public var legendText: String {
-        var text = title.uppercased()
-        if isWhollyParked {
-            text += " · PARKED"
-        } else if band == .live, group != .ungrouped {
-            text += " · ACTIVE"
-        }
-        text += " · \(rows.count)"
-        return text
+        let name = title.uppercased()
+        guard group != .ungrouped else { return "\(name) · \(rows.count)" }
+        if isWhollyParked { return "\(name) · PARKED · \(rows.count)" }
+        if liveCount == rows.count { return "\(name) · ACTIVE · \(rows.count)" }
+        return "\(name) · \(liveCount) OF \(rows.count) ACTIVE"
     }
 
     /// Per-bucket counts for the rows inside this section, in the same fixed
@@ -360,12 +356,21 @@ public struct FleetSection: Identifiable, Equatable, Sendable {
         }
     }
 
+    /// The tallies a closed group has to draw beside its summary line: ``breakdown``,
+    /// less the `ok` count when the legend already counts the active accounts
+    /// (`3 OF 6 ACTIVE`). ``closedLine(_:pillsAfter:)`` decides which of them fit.
+    public var collapsedTallies: [FleetTally] {
+        liveCount == rows.count ? breakdown : breakdown.filter { $0.kind != .ok }
+    }
+
     /// `"2 refused"`: one of ``breakdown``'s tallies, in this section's words.
     ///
     /// A Codex row is refused by ChatGPT, not rejected by Anthropic, so a Codex
-    /// box says the word its own lines and cards say. Every other tally, and
-    /// every tally of a Claude box, is ``FleetTally/label``.
+    /// box says the word its own lines and cards say. An account out of rotation
+    /// is counted as `parked`, the word its own line says, in a box of either
+    /// provider. Every other tally is ``FleetTally/label``.
     public func tallyLabel(_ tally: FleetTally) -> String {
+        if tally.kind == .disabled { return "\(tally.count) parked" }
         if provider == .codex, tally.kind == .rejected { return "\(tally.count) refused" }
         return tally.label
     }
@@ -395,11 +400,46 @@ public struct FleetSection: Identifiable, Equatable, Sendable {
     /// place of its cards (`docs/design/panel-tabs-mockup.html`, the ORCHARD
     /// group). The spend clause is dropped entirely when ``todaySpend`` is
     /// `nil`; an unpriced group reads "6 accounts", never "$0.00 today".
+    ///
+    /// A mixed group with a spend reads "$8.42 today" alone: its legend and the
+    /// button under the line both give the count, and its pills need the room.
     public var collapsedSummaryLine: String {
         let noun = rows.count == 1 ? "account" : "accounts"
-        guard let spend = todaySpend else { return "\(rows.count) \(noun)" }
-        return "\(rows.count) \(noun) · \(QuotaFormat.usd(spend)) today"
+        guard let spendText else { return "\(rows.count) \(noun)" }
+        return liveCount == rows.count ? "\(rows.count) \(noun) · \(spendText)" : spendText
     }
+
+    /// `"$8.42 today"`, or `nil` when there is no spend to print.
+    private var spendText: String? {
+        todaySpend.map { "\(QuotaFormat.usd($0)) today" }
+    }
+
+    /// What a closed group's line draws in the width `m` gives it, so that its
+    /// text, and the money in it, is never cut. When the whole line does not fit,
+    /// the account count goes first, then the pills in ``foldOrder``, one at a
+    /// time. `pillsAfter` are the pills the view draws after the tallies
+    /// (`Control`), which always stay.
+    public func closedLine(_ m: ClosedGroupLine.Metrics, pillsAfter: [String] = [])
+        -> ClosedGroupLine
+    {
+        var line = ClosedGroupLine(text: collapsedSummaryLine, tallies: collapsedTallies)
+        func fits() -> Bool {
+            m.width(text: line.text, pills: line.tallies.map(tallyLabel) + pillsAfter) <= m.room
+        }
+        if !fits(), let spendText { line.text = spendText }
+        for kind in Self.foldOrder where !fits() {
+            line.tallies.removeAll { $0.kind == kind }
+        }
+        return line
+    }
+
+    /// The order a closed group's pills give way in. The active states go first:
+    /// the legend already counts those accounts. Of the rest, `parked` is the
+    /// operator's own doing and `spent` is not, so `spent` goes last. A state that
+    /// keeps the group open (``collapsesByDefault``) never reaches this line.
+    private static let foldOrder: [FleetTally.Kind] = [
+        .near, .unknown, .unmeasured, .ok, .disabled, .spent,
+    ]
 
     /// "$12.30 today · worst 5h 18% · 7d 62% · fable 40%" — the FIRST of a
     /// wholly-parked section's own two header lines
@@ -455,25 +495,24 @@ public struct FleetSection: Identifiable, Equatable, Sendable {
     }
 
     /// True when this section should default to ONE summary line instead of a
-    /// card per account: a named, live group of four or more whose rows all
-    /// still serve traffic.
+    /// line per account: a named group of four or more, not wholly parked, with
+    /// no account the operator has to act on.
     ///
-    /// **`near` does NOT block this, and `spent`/`rejected`/needs-re-login do.**
-    /// The mockup's own collapsed group tallies "5 OK · 1 NEAR" on its summary
-    /// line, so a near row is not hidden by collapsing — it is named in
-    /// ``breakdown`` right there. A row an operator has to act on now is a
-    /// different matter: a dead credential or an account out of tokens needs
-    /// the card, its reset countdown and its menu, so one of those keeps the
-    /// whole group open. An unreachable Codex account is one too: its remedy
-    /// is to take it out of this very group. Four is the mockup's own smallest
-    /// collapsed group (six) rounded down to where a group stops being readable
-    /// at a glance; below it the cards cost less height than the summary saves.
+    /// **Running out of tokens or being parked does not open the group, and a
+    /// dead credential does.** Every account counts toward the four whatever its
+    /// state, and a `near`, spent or parked one is counted in the
+    /// legend or on the line itself, so an account changing between those states moves
+    /// nothing else in the panel (Gil's rule). A rejected, unreachable or
+    /// signed-out account needs its own line and menu, so one of those keeps the
+    /// whole group open. Four is the mockup's own smallest collapsed group (six)
+    /// rounded down to where a group stops being readable at a glance; below it
+    /// the lines cost less height than the summary saves.
     public var collapsesByDefault: Bool {
-        guard case .named = group, band == .live, rows.count >= 4 else { return false }
+        guard case .named = group, !isWhollyParked, rows.count >= 4 else { return false }
         return !rows.contains { row in
             switch FleetTally.Kind(account: row.account) {
-            case .spent, .needsRelogin, .rejected, .unreachable: return true
-            case .ok, .near, .unknown, .unmeasured, .disabled: return false
+            case .needsRelogin, .rejected, .unreachable: return true
+            case .ok, .near, .spent, .unknown, .unmeasured, .disabled: return false
             }
         }
     }
@@ -535,34 +574,33 @@ extension Array where Element == FleetSection {
 }
 
 extension Fleet {
-    /// The whole account list as ordered sections: band, then group, then rows.
+    /// The whole account list as ordered sections.
     ///
-    /// Ordering, top to bottom: ``FleetBand/live``, ``FleetBand/outOfTokens``,
-    /// ``FleetBand/parked``; within a band, group sections alphabetically with
-    /// ``FleetGroupKey/ungrouped`` last; within a section, accounts by name.
+    /// A named group is one section and the accounts in no group are one per
+    /// state. Sections run by their best row's state (``FleetBand/live``,
+    /// ``FleetBand/outOfTokens``, ``FleetBand/parked``), then alphabetically
+    /// with ``FleetGroupKey/ungrouped`` last. Rows run by state, then by name.
     ///
     /// **By name, not by ``Account/displayOrder``**, and that is a real
     /// difference from ``rowsInDisplayOrder``: inside one band the remaining
     /// `displayOrder` spread is small and sorting by it would reorder a group's
     /// rows on every poll as quotas drift, which reads as flicker in a list
-    /// whose headings are stable. The state question is answered by the band
-    /// the section is in; within a section the operator is looking a name up,
-    /// not ranking.
+    /// whose headings are stable. Inside one state the operator is looking a
+    /// name up, not ranking.
     ///
-    /// `controlName` pins the control account to the front **of each section it
-    /// appears in**, not to the front of the list the way
+    /// `controlName` pins the control account to the front **of its own state in
+    /// each section it appears in**, not to the front of the list the way
     /// ``rowsInDisplayOrder(pinning:)`` does. A global pin cannot survive
     /// sectioning: hoisting the control row above the first band heading would
     /// put a row outside every group it is in and outside the state band it
     /// belongs to, which is the "primary group" fiction under another name. It
-    /// stays reachable instead — first row of its own section(s), and flagged
+    /// stays reachable instead — first of its state in its own section(s), and flagged
     /// by ``FleetSectionRow/isControl`` so the view can mark it wherever it
     /// lands. `nil` — no control account, or a build that cannot ask — orders
     /// everything strictly by name.
     ///
-    /// An account in two groups yields two rows. A group whose accounts differ
-    /// in state yields one section per band. Neither is de-duplicated; see this
-    /// file's own header for the override that makes that correct.
+    /// An account in two groups yields two rows, and they are not de-duplicated;
+    /// see this file's own header for the override that makes that correct.
     ///
     /// Every row, whatever its provider, as ``FleetSection/provider`` explains:
     /// this is the legacy panel's list, and the Accounts tab's for a fleet with
@@ -580,11 +618,12 @@ extension FleetSection {
     public static func sections(
         of accounts: [Account], provider: Provider, pinning controlName: String?
     ) -> [FleetSection] {
-        // One entry per (band, group, account). An account in N groups
+        // One entry per (section, account). An account in N groups
         // contributes N of them — the duplication IS the feature, so it happens
         // here, at the point where membership is read, rather than being undone
         // later by anything that looks like de-duplication.
-        var buckets: [FleetBand: [FleetGroupKey: [FleetSectionRow]]] = [:]
+        var groups: [String: [FleetSectionRow]] = [:]
+        var loose: [FleetBand: [FleetSectionRow]] = [:]
         for account in accounts {
             let band = FleetBand(account)
             // `nil` and `[]` collapse here, and only here — see
@@ -606,30 +645,101 @@ extension FleetSection {
             // duplicate SwiftUI identity rather than the deliberate duplication
             // across DIFFERENT headings above.
             for key in Set(keys) {
-                buckets[band, default: [:]][key, default: []].append(row(key))
+                switch key {
+                case .named(let name): groups[name, default: []].append(row(key))
+                case .ungrouped: loose[band, default: []].append(row(key))
+                }
             }
         }
 
-        // Empty bands and empty groups are never emitted: the loop walks what
-        // the fleet actually produced, not `FleetBand.allCases`, so a fleet with
-        // nothing spent draws no "Out of tokens" heading over nothing.
-        return buckets.keys.sorted().flatMap { band -> [FleetSection] in
-            let groups = buckets[band] ?? [:]
-            return groups.keys.sorted().map { key in
-                FleetSection(
-                    band: band, group: key, rows: sortRows(groups[key] ?? []), provider: provider)
-            }
+        // Empty bands are never emitted: the loop walks what the fleet actually
+        // produced, not `FleetBand.allCases`, so a fleet with nothing spent draws
+        // no "Out of tokens" heading over nothing.
+        let named = groups.map { name, rows in
+            FleetSection(
+                band: rows.reduce(.parked) { min($0, $1.band) }, group: .named(name), rows: sortRows(rows),
+                provider: provider)
         }
+        let ungrouped = loose.map { band, rows in
+            FleetSection(
+                band: band, group: .ungrouped, rows: sortRows(rows), provider: provider)
+        }
+        return (named + ungrouped).sorted { ($0.band, $0.group) < ($1.band, $1.group) }
     }
 
-    /// By name, with the control account first. A single `sorted(by:)` on the
-    /// pair rather than a partition, because the pin here is inside one section
-    /// and there is no pre-existing relative order to preserve — unlike
-    /// ``Fleet/rowsInDisplayOrder(pinning:)``, whose input is already sorted on
-    /// three keys it must not disturb.
+    /// By state, then by name, with the control account first in its state. A
+    /// single `sorted(by:)` on the triple rather than a partition, because the
+    /// pin here is inside one section and there is no pre-existing relative order
+    /// to preserve — unlike ``Fleet/rowsInDisplayOrder(pinning:)``, whose input is
+    /// already sorted on three keys it must not disturb.
     private static func sortRows(_ rows: [FleetSectionRow]) -> [FleetSectionRow] {
         rows.sorted {
-            ($0.isControl ? 0 : 1, $0.account.name) < ($1.isControl ? 0 : 1, $1.account.name)
+            ($0.band, $0.isControl ? 0 : 1, $0.account.name)
+                < ($1.band, $1.isControl ? 0 : 1, $1.account.name)
+        }
+    }
+}
+
+/// The line a closed group draws in place of its accounts: its text, and the
+/// tallies drawn as pills at the right.
+public struct ClosedGroupLine: Equatable, Sendable {
+    public fileprivate(set) var text: String
+    public fileprivate(set) var tallies: [FleetTally]
+
+    /// The sizes a panel draws the line at. Each panel passes its own tokens, so
+    /// what is measured is what is drawn.
+    public struct Metrics: Equatable, Sendable {
+        /// The width inside the group's box.
+        public let room: CGFloat
+        public let textSize: CGFloat
+        /// The least space between the text and the first pill.
+        public let pillsGap: CGFloat
+        /// The space between two pills.
+        public let pillGap: CGFloat
+        public let pillSize: CGFloat
+        public let pillTracking: CGFloat
+        public let pillPaddingH: CGFloat
+
+        public init(
+            room: CGFloat, textSize: CGFloat, pillsGap: CGFloat, pillGap: CGFloat,
+            pillSize: CGFloat, pillTracking: CGFloat, pillPaddingH: CGFloat
+        ) {
+            self.room = room
+            self.textSize = textSize
+            self.pillsGap = pillsGap
+            self.pillGap = pillGap
+            self.pillSize = pillSize
+            self.pillTracking = pillTracking
+            self.pillPaddingH = pillPaddingH
+        }
+
+        /// The width `text` and `pills`, uppercased as a pill draws them, take.
+        /// Each piece is rounded up, as layout may round it.
+        public func width(text: String, pills: [String]) -> CGFloat {
+            let words = AccountLineFit.textWidth(text, size: textSize, weight: .regular)
+                .rounded(.up)
+            guard !pills.isEmpty else { return words }
+            let boxes = pills.map { pill -> CGFloat in
+                let label = pill.uppercased()
+                let drawn =
+                    AccountLineFit.textWidth(label, size: pillSize, weight: .bold)
+                    + pillTracking * CGFloat(label.count)
+                return drawn.rounded(.up) + 2 * pillPaddingH
+            }
+            return words + pillsGap + boxes.reduce(0, +) + pillGap * CGFloat(pills.count - 1)
+        }
+    }
+}
+
+extension Array where Element == FleetSectionRow {
+    /// A section's rows in the order the Accounts tab draws them: in each state
+    /// the lines, then the cards (`isCard`). Per state, so a live account drawn
+    /// as a card still comes before the spent and the parked ones. The tab and
+    /// its strip both read this.
+    public func inDrawOrder(isCard: (FleetSectionRow) -> Bool) -> [FleetSectionRow] {
+        FleetBand.allCases.flatMap { band -> [FleetSectionRow] in
+            let rows = filter { $0.band == band }
+            return rows.filter { !isCard($0) } + rows.filter(isCard)
         }
     }
 }

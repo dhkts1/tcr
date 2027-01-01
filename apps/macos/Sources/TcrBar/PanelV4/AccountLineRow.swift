@@ -171,14 +171,19 @@ struct AccountLineRow<MenuItems: View>: View {
 /// `.wline`: an account that is waiting, out of tokens or parked. The dot, the
 /// name, how much of the week is used, and when it is back.
 struct WaitingLineRow<MenuItems: View>: View {
-    let account: Account
-    let band: FleetBand
+    let row: FleetSectionRow
     let now: Date
-    var isControl: Bool = false
     var snapshotMode: Bool = false
     /// See ``AccountLineRow/namesProvider``.
     var namesProvider: Bool = false
+    /// The live lines' name column, when this line shares a box with them. It
+    /// then takes their height, gap and name column, so the line an account
+    /// draws after it stops being live is the same size as the one before.
+    /// `nil` in a box of waiting lines alone.
+    var liveNameWidth: CGFloat? = nil
     @ViewBuilder var menu: () -> MenuItems
+
+    private var account: Account { row.account }
 
     var body: some View {
         Group {
@@ -200,15 +205,15 @@ struct WaitingLineRow<MenuItems: View>: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(
             account.cardSummaryLabel(
-                now: now, isControl: isControl, namesProvider: namesProvider)
+                now: now, isControl: row.isControl, namesProvider: namesProvider)
         )
         .modifier(LineValue(value: CodexCardFacts.lineValue(account, now: now)))
         .accessibilityHint("Opens this account's actions.")
     }
 
     private var content: some View {
-        HStack(spacing: V4.waitLineGap) {
-            LineDot(color: band == .parked ? Tok.mute : LineColor.dot(account))
+        HStack(spacing: liveNameWidth == nil ? V4.waitLineGap : V4.liveLineGap) {
+            LineDot(color: row.band == .parked ? Tok.mute : LineColor.dot(account))
             Text(AccountName.localPart(account.name))
                 .font(V4.font(V4.nameSize, .semibold))
                 .foregroundStyle(Tok.ink)
@@ -216,7 +221,7 @@ struct WaitingLineRow<MenuItems: View>: View {
                 // The middle, for the reason the live line's name is cut
                 // there: the end of a name is what tells two apart.
                 .truncationMode(.middle)
-                .frame(minWidth: V4.waitNameMinWidth, alignment: .leading)
+                .frame(minWidth: liveNameWidth ?? V4.waitNameMinWidth, alignment: .leading)
             if let middle = account.waitingLineText {
                 Text(middle)
                     .font(V4.font(V4.muteSize))
@@ -224,7 +229,7 @@ struct WaitingLineRow<MenuItems: View>: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
-            if let signal = account.waitingLineSignal(in: band, now: now) {
+            if let signal = row.waitingSignal(now: now) {
                 (Text(signal.text).foregroundColor(LineColor.tone(signal.tone))
                     + ResetBadge.text(account))
                     .font(V4.font(V4.lineSignalSize))
@@ -238,7 +243,7 @@ struct WaitingLineRow<MenuItems: View>: View {
                     .fixedSize()
             }
         }
-        .frame(minHeight: V4.waitRowHeight)
+        .frame(minHeight: liveNameWidth == nil ? V4.waitRowHeight : V4.lineRowHeight)
         .contentShape(Rectangle())
     }
 }

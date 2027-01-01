@@ -276,9 +276,9 @@ final class AccountLineTests: XCTestCase {
         XCTAssertEqual(keptOpen.ids, ["gone@example.com"])
     }
 
-    /// A kept-open row cuts the box in its own place; no kept-open row leaves
-    /// one run, the box exactly as before.
-    func testLineRunsCutAtEachKeptOpenRow() {
+    /// A card cuts the box in its own place; no card leaves one run, the box
+    /// exactly as before.
+    func testLineRunsCutAtEachCard() {
         let rows = ["a", "b", "c", "d"].map {
             FleetSectionRow(
                 account: lineAccount("\($0)@example.com"), group: .ungrouped, band: .live,
@@ -286,8 +286,37 @@ final class AccountLineTests: XCTestCase {
         }
         XCTAssertEqual(rows.lineRuns { _ in false }, [.lines(rows)])
         let cut = rows.lineRuns { $0.account.name == "b@example.com" }
-        XCTAssertEqual(cut, [.lines([rows[0]]), .keptOpen(rows[1]), .lines([rows[2], rows[3]])])
-        XCTAssertEqual(rows.lineRuns { $0.account.name == "a@example.com" }.first, .keptOpen(rows[0]))
+        XCTAssertEqual(cut, [.lines([rows[0]]), .card(rows[1]), .lines([rows[2], rows[3]])])
+        XCTAssertEqual(rows.lineRuns { $0.account.name == "a@example.com" }.first, .card(rows[0]))
+    }
+
+    /// A group's lines come before its cards within each state, so a live account
+    /// drawn as a card is not pushed under the spent and the parked ones.
+    func testACardFollowsTheLinesOfItsOwnState() {
+        let rows = Fleet(accounts: [
+            lineAccount("alice@example.com", groups: ["dev"]),
+            lineAccount("bob@example.com", groups: ["dev"]),
+            lineAccount("carol@example.com", disabled: true, groups: ["dev"]),
+            lineAccount("dana@example.com", disabled: true, groups: ["dev"]),
+        ]).sectionsInDisplayOrder().flatMap(\.rows)
+        let cards = ["alice@example.com", "carol@example.com"]
+        XCTAssertEqual(
+            rows.inDrawOrder { cards.contains($0.account.name) }.map(\.account.name),
+            ["bob@example.com", "alice@example.com", "dana@example.com", "carol@example.com"])
+    }
+
+    /// A spent account with no countdown says so on its own line in a group,
+    /// whose box has no OUT OF TOKENS heading. Under that heading, outside a
+    /// group, the line stays as it was.
+    func testASpentLineWithNoCountdownSaysSoInAGroup() {
+        func signal(_ groups: [String]?, status: String = "active") -> String? {
+            Fleet(accounts: [
+                lineAccount("frank@example.com", status: status, quotaState: .spent, groups: groups)
+            ]).sectionsInDisplayOrder().first?.rows.first?.waitingSignal(now: now)?.text
+        }
+        XCTAssertEqual(signal(["dev"]), "out of tokens")
+        XCTAssertEqual(signal(["dev"], status: "error"), "re-login", "a dead login is not a wait")
+        XCTAssertNil(signal(nil))
     }
 
     // MARK: - Codex lines
