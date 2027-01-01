@@ -15,6 +15,10 @@ use std::process::Command;
 /// The directories a launch may find system tools in, and no developer-installed ones.
 const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
+/// Where a launch keeps its handoff socket, under its scratch `HOME`: the real
+/// directory is shared by every proxy this user runs.
+pub(crate) const RESTART_DIR: &str = "restart";
+
 /// The built `tcr` with the baseline environment over `home`.
 pub(crate) fn tcr(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_tcr"));
@@ -41,4 +45,5 @@ pub(crate) fn isolate<'a>(command: &'a mut Command, home: &Path) -> &'a mut Comm
             home.join("no-claude-code-login.json"),
         )
         .env("TCR_NO_KEYCHAIN", "1")
+        .env(tcr::stores::restart::DIR_TEST_ENV, home.join(RESTART_DIR))
 }

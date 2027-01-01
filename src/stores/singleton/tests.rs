@@ -996,7 +996,13 @@ fn the_stand_down_message_carries_the_marker_tcrbar_greps_for() {
         "apps/macos ServerController.incumbentMarkers greps for \
              {tcrbar_greps_for:?}: {message}"
     );
-    assert!(message.contains("4242"), "names the incumbent: {message}");
+    // TcrBar also reads the pid out of this line, to tell its own orphaned proxy
+    // from a stranger's: `incumbentPid` in `OrphanedProxy.swift`. Spelled out for
+    // the same reason as the marker.
+    assert!(
+        message.contains("another proxy holds :3456 (pid 4242) "),
+        "OrphanedProxy.incumbentPid parses this wording: {message}"
+    );
     assert!(
         message.contains("--replace"),
         "names the override: {message}"

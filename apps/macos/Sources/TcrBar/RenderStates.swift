@@ -94,6 +94,10 @@ enum RenderStates {
             // proxy running, as a reader's own panel would be. `01-healthy`
             // itself stays unsupervised; see `supervisedScenes`.
             ("01b-healthy-running", .loaded(fleet(healthyJSON)), false, nil),
+            // `01-healthy`'s fleet beside a proxy from an earlier TcrBar that could
+            // not be handed over. Only the server state differs, so a height
+            // that differs from `01-healthy` is the panel moving when it appears.
+            ("01j-handoff-unavailable", .loaded(fleet(healthyJSON)), false, nil),
             ("01c-divergent-windows", .loaded(fleet(divergentWindowsJSON)), false, nil),
             ("01d-unmeasured-window-proof", .loaded(fleet(unmeasuredWindowJSON)), false, nil),
             ("01e-plan-labels", .loaded(fleet(planLabelsJSON)), false, nil),
@@ -1254,9 +1258,7 @@ enum RenderStates {
                 // depend on what is running on the machine doing the render,
                 // not on the layout. Pinned, never spawned:
                 // `ServerController.harness(pinned:)` signals nothing.
-                server: supervisedScenes.contains(scene.name)
-                    ? ServerController.harness(pinned: .supervising(pid: 4242))
-                    : ServerController(),
+                server: serverFixture(for: scene.name),
                 loginItem: LoginItem(),
                 accounts: AccountController(),
                 control: ControlAccountController(pinned: scene.control),
@@ -3812,6 +3814,31 @@ enum RenderStates {
     /// scene 17 by the numbers line alone.
     private static let supervisedScenes: Set<String> =
         parityScenes.union(["01b-healthy-running"]).union(heatScenes.keys)
+
+    /// The server state a scene is drawn with. Pinned or idle, never spawned.
+    @MainActor
+    private static func serverFixture(for sceneName: String) -> ServerController {
+        if supervisedScenes.contains(sceneName) {
+            return .harness(pinned: .supervising(pid: 4242))
+        }
+        if sceneName == "01j-handoff-unavailable" {
+            return .harness(
+                pinned: ServerController.classifyExit(
+                    intent: .takeover, exitCode: 1, stderr: handoffUnavailableStderr))
+        }
+        return ServerController()
+    }
+
+    /// What `tcr server --replace` prints when the running proxy's handoff
+    /// socket file is gone (`src/stores/restart.rs`, `request_listener`).
+    private static let handoffUnavailableStderr = """
+        Error: tcr-handoff-unavailable: could not connect to the incumbent listener handoff \
+        endpoint; stop it explicitly, or use --replace if it runs tcr 1.2.17 or newer and \
+        handoff is enabled; no process was signalled
+
+        Caused by:
+            No such file or directory (os error 2)
+        """
 
     /// The poll time every scene's header shows. "updated … ago" is measured
     /// against the real clock, so a poll pinned to `referenceDate` read

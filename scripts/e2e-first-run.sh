@@ -42,6 +42,9 @@ pass() { echo "PASS: $*"; }
 # must see NO login, so the variable names a file that does not exist yet; the
 # fake login is written there before case 2.
 export TCR_CLAUDE_CODE_CREDENTIALS="$CREDENTIALS"
+# The handoff socket's directory is per user, not per HOME, and holds the sockets
+# of the developer's real proxies. This run keeps its own.
+export TCR_TEST_RESTART_DIR="$HOME/restart"
 
 # The server never boots on 3456, the default port a live proxy on a developer
 # Mac holds. TCR_E2E_PORT=<port> picks one; unset, the script asks the kernel

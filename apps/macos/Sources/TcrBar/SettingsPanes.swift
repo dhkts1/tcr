@@ -194,7 +194,7 @@ struct GeneralSettingsPane: View {
         if let fleet = poller.state.loadedFleet, let sha = fleet.serverSha {
             facts.append("server \(sha)\(fleet.serverDirty ? "-dirty" : "")")
         }
-        facts.append(server.summary)
+        facts.append(server.panelSentence(serving: poller.state.loadedFleet != nil))
         return facts.joined(separator: " · ")
     }
 
@@ -1033,7 +1033,9 @@ struct UpdatesSettingsPane: View {
 
             Section {
                 LabeledContent("Server on 127.0.0.1:3456") {
-                    Text(server.summary).foregroundStyle(Tok.inkDim).lineLimit(2)
+                    Text(server.panelSentence(serving: poller.state.loadedFleet != nil))
+                        .foregroundStyle(Tok.inkDim).lineLimit(2)
+                        .help(server.summary)
                 }
                 LabeledContent("Command-line tcr") {
                     Text(installedCliPath).font(.caption).foregroundStyle(Tok.inkDim)

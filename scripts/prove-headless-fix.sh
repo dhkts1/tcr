@@ -20,6 +20,9 @@ set -u
 TCR="$1"
 PORT="$2"
 CONFIG=/tmp/tcr-empty-config.json
+# Not the per-user directory that holds the real proxies' handoff sockets.
+TCR_TEST_RESTART_DIR=$(mktemp -d /tmp/tcr-prove-restart.XXXXXX)
+export TCR_TEST_RESTART_DIR
 printf '{"accounts":[],"proxy":{"port":%s}}\n' "$PORT" > "$CONFIG"
 
 run() {

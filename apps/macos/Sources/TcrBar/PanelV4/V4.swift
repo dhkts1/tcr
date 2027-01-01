@@ -562,6 +562,9 @@ enum V4 {
     static var toolRowStatSize: CGFloat { compact ? 10 : 11 }
     static let monoSize: CGFloat = 12
     static let footerSize: CGFloat = 12.5
+    /// The server sentence's slot: two lines as SwiftUI draws them at
+    /// `footerSize`, 15 pt each, which is also the height of the button beside it.
+    static let serverSentenceHeight: CGFloat = 30
 
     // MARK: - Motion
 

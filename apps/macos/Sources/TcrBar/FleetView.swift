@@ -1197,8 +1197,8 @@ struct FleetView: View {
                 // The Accounts tab draws this sentence inside `v4Actions`,
                 // beside "Take over port…"; the other tabs, which draw no
                 // server buttons, keep it on a line of its own.
-                if !server.state.isOurChild, tab != .accounts {
-                    serverSummaryText
+                if server.drawsServerRow, tab != .accounts {
+                    serverSentenceText
                 }
                 v4FooterAwakeQuit
             }
@@ -1207,16 +1207,17 @@ struct FleetView: View {
 
     /// What the server is doing, when it is not TcrBar's own child.
     ///
-    /// Only when something is off. `.supervising` says "Supervised by TcrBar
-    /// (pid N)", which the row of controls right above it already says by
-    /// offering "Stop server" — a footer line that repeats the state of the
-    /// button beside it is a line the mockup's footer does not have and does
-    /// not need.
-    private var serverSummaryText: some View {
-        Text(server.summary)
+    /// Only when something is off (``ServerController/drawsServerRow``):
+    /// "Supervised by TcrBar (pid N)" is what "Stop server" right above already
+    /// says. Two lines tall whatever it says, so the panel does not move when one
+    /// sentence replaces another; what `tcr` printed is the hover help.
+    private var serverSentenceText: some View {
+        Text(server.panelSentence(serving: poller.state.loadedFleet != nil))
             .font(V4.font(V4.footerSize))
             .foregroundStyle(Tok.mute)
             .fixedSize(horizontal: false, vertical: true)
+            .frame(minHeight: V4.serverSentenceHeight)
+            .help(server.summary)
     }
 
     /// "Check for updates", the footer line's link beside the version (the
@@ -1381,11 +1382,9 @@ struct FleetView: View {
             // and the button are one fact about the proxy, and on a row of
             // their own each left the other's side empty, so the not-supervised
             // footer ran to four rows where the footer mockup draws two.
-            // Baselines, not centres: a long refusal wraps, and the button
-            // stays beside its first line.
-            if !server.state.isOurChild {
-                HStack(alignment: .firstTextBaseline, spacing: V4.buttonGap) {
-                    serverSummaryText
+            if server.drawsServerRow {
+                HStack(spacing: V4.buttonGap) {
+                    serverSentenceText
                     Spacer(minLength: 0)
                     V4Button(
                         title: "Take over port…",
@@ -1395,6 +1394,7 @@ struct FleetView: View {
                     ) { confirmTakeover() }
                     // The sentence wraps; the button never truncates for it.
                     .fixedSize()
+                    .disabled(server.state.isOurChild)
                 }
             }
         }
@@ -4146,7 +4146,7 @@ struct FleetView: View {
                 // runs were two different sizes/roles (`Tok.secondaryFont`
                 // 11pt/dim, `Tok.detailDigitFont` 10pt/faint). Literal per
                 // the tokens-parity fence.
-                Text(server.summary)
+                Text(server.panelSentence(serving: poller.state.loadedFleet != nil))
                     .font(Tok.freshnessFont)
                     .foregroundStyle(Tok.inkFaint)
                     .fixedSize(horizontal: false, vertical: true)

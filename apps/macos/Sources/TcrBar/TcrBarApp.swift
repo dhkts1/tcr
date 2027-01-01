@@ -212,7 +212,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // kept here because deleting the flag would otherwise delete the reason
         // it existed with it.
         //
-        // Safe by construction either way: this is `start()`, which spawns
+        // Safe by construction either way: this is `startAtLaunch()`, which spawns
         // `tcr server --headless --no-replace` (`ServerController.safeArguments`).
         // Standing down rather than disturbing a proxy that is already serving is
         // `tcr`'s default; `--no-replace` only restates it for an older binary.
@@ -220,7 +220,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // on startup trying to put a TUI on a pipe.
         if shell.preference.startServerAtLaunch {
             // The first launch after an UPDATE takes the port; every other
-            // launch stands down to an incumbent. When TcrBar quits for an
+            // launch takes back only a proxy an earlier TcrBar left running, and
+            // stands down to anybody else's. When TcrBar quits for an
             // update it stops its own child, so normally nothing holds the port
             // and the two are the same spawn. The case this exists for is a
             // proxy that outlived the old app — one it never supervised, or
@@ -235,7 +236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
                 shell.server.startTakingOverPort()
             } else {
-                shell.server.start()
+                shell.server.startAtLaunch()
             }
         }
         // Same shape, same place, same once-per-process guarantee: re-take the
