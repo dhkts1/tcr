@@ -12,4 +12,9 @@ ignore = [
     # is never compiled. Every other path uses 5.1.0, which is patched. Drops out with the move
     # to tailscale 0.7, whose API changed (see the pin's comment in Cargo.toml).
     "RUSTSEC-2026-0620",
+    # eventsource-stream 0.2.3: a panic when a stream opens with a UTF-8 byte order mark. No fixed
+    # release exists. tcr's one use, `parse_sse_usage` in `src/proxy/mod.rs`, takes the mark off
+    # first (`without_leading_bom`), so the parser never sees one. Drop both with the first
+    # release that has the fix.
+    "RUSTSEC-2026-0733",
 ]
