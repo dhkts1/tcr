@@ -6,7 +6,7 @@
 //!
 //! The header is a key. It goes to Anthropic in the one request that makes the environment and
 //! nowhere else: tcr does not print, log or save it, and the client keeps back an error that
-//! repeats it.
+//! repeats it. What a machine prints is another matter: its log can show its variables.
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -18,7 +18,7 @@ use reqwest::header::HeaderName;
 use serde_json::{Value, json};
 
 use super::{Cloud, Reply, id_at, list, one_line, row, table};
-use crate::clients::cloud::{CloudClient, CloudId};
+use crate::clients::cloud::{CloudClient, CloudError, CloudId};
 use crate::stores::cloud::CloudFile;
 
 const LIST: &str = "/v1/environment_providers";
@@ -150,14 +150,13 @@ impl Setup {
 }
 
 impl Cloud {
-    /// `tcr cloud environments`: those a machine can start in, and the one new launchers use. The
-    /// variables in them can be keys, so `json` shows their names only.
+    /// `tcr cloud environments`: those a machine can start in, and the one new launchers use. What
+    /// is set in them can be a key, so `json` does not show it.
     pub async fn environments(&self, account: Option<&str>, json: bool) -> anyhow::Result<Reply> {
         let login = self.one_login(account).await?;
-        let mut body = self.client_for(&login).await?.get(LIST).await?;
+        let body = self.client_for(&login).await?.get(LIST).await?;
         if json {
-            hide_variables(&mut body);
-            return Reply::json(&body);
+            return Reply::json(&without_secrets(body));
         }
         let environments = read(&body);
         let preferred = self.preferred(&login)?;
@@ -372,17 +371,64 @@ pub(super) async fn environment_for(
         Choice::Nowhere => Err(anyhow!(
             "this account has no active cloud environment: open https://claude.ai/code as it once"
         )),
-        // Another one could have the account pay for what the person wants paid elsewhere.
-        Choice::Lost(id) => Err(anyhow!(
-            "the environment chosen for this account, {id}, is not active any more; choose with \
-             `tcr cloud environment use ID` one of:\n{}",
-            lines(&environments)
-        )),
+        Choice::Lost(id) => Err(lost(id, &environments)),
         Choice::Open => Err(anyhow!(
             "this account has several environments; choose one with `tcr cloud environment use ID`, \
              or make the launcher with `tcr cloud launcher create --environment ID`:\n{}",
             lines(&environments)
         )),
+    }
+}
+
+/// Another one could have the account pay for what the person wants paid elsewhere.
+fn lost(chosen: &CloudId, environments: &[Environment]) -> anyhow::Error {
+    anyhow!(
+        "the environment chosen for this account, {chosen}, is not active any more; choose with \
+         `tcr cloud environment use ID` one of:\n{}",
+        lines(environments)
+    )
+}
+
+/// The environments of one account, as a start needs them.
+pub(super) struct Places(Result<Vec<Environment>, CloudError>);
+
+impl Places {
+    pub(super) async fn ask(client: &CloudClient) -> Self {
+        let answer = client.get(LIST).await.map(|body| read(&body));
+        if let Err(why) = &answer {
+            tracing::warn!(error = %why, "the environments of a cloud account were not read");
+        }
+        Self(answer)
+    }
+
+    /// Refuse when `chosen` is not active, or that was not learned.
+    pub(super) fn require(self, chosen: &CloudId) -> anyhow::Result<Self> {
+        let environments = self.0?;
+        match Choice::of(&environments, Some(chosen)) {
+            Choice::In(_) => Ok(Self(Ok(environments))),
+            _ => Err(lost(chosen, &environments)),
+        }
+    }
+
+    /// Where a machine of a launcher in `environment` runs, and whether that is as `chosen`.
+    pub(super) fn describe(
+        &self,
+        environment: Option<&CloudId>,
+        chosen: Option<&CloudId>,
+    ) -> String {
+        let name = |id: &CloudId| {
+            let mut known = self.0.iter().flatten();
+            known
+                .find(|one| one.id == *id)
+                .map_or_else(|| id.to_string(), |one| one_line(&one.name, 60))
+        };
+        let which = match chosen {
+            None => "none is chosen".to_string(),
+            Some(chosen) if environment == Some(chosen) => "the chosen one".to_string(),
+            Some(chosen) => format!("not the chosen one, {}", name(chosen)),
+        };
+        let place = environment.map_or_else(|| "not known".to_string(), name);
+        format!("{place} ({which})")
     }
 }
 
@@ -408,13 +454,19 @@ fn lines(environments: &[Environment]) -> String {
     lines.join("\n")
 }
 
-/// Put `[hidden]` for the value of every variable that an `environment` in `body` sets.
-fn hide_variables(body: &mut Value) {
+/// `body` with `[hidden]` for what an environment sets: the value of each variable, and the script
+/// that runs first.
+pub(super) fn without_secrets(mut body: Value) -> Value {
+    hide_secrets(&mut body);
+    body
+}
+
+fn hide_secrets(body: &mut Value) {
     match body {
         Value::Object(fields) => {
             for (key, value) in fields {
                 match value {
-                    value if key != "environment" => hide_variables(value),
+                    value if key != "environment" && key != "init_script" => hide_secrets(value),
                     Value::Object(variables) => {
                         for variable in variables.values_mut() {
                             *variable = json!("[hidden]");
@@ -425,7 +477,7 @@ fn hide_variables(body: &mut Value) {
                 }
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(hide_variables),
+        Value::Array(items) => items.iter_mut().for_each(hide_secrets),
         _ => {}
     }
 }

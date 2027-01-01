@@ -10,8 +10,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::anyhow;
+use futures::future::join;
 use serde_json::{Value, json};
 
+use super::environments::Places;
 use super::launchers::{Repo, read_launcher};
 use super::machines::{Fleet, Reach};
 use super::{
@@ -120,6 +122,8 @@ enum Try {
     Started {
         id: CloudId,
         body: Value,
+        /// [`Places::describe`] of its environment.
+        environment: String,
     },
     /// Its launcher or its account is at its limit until then.
     Limited {
@@ -223,7 +227,11 @@ impl Cloud {
                 self.record(Action::Start, &login, machine, outcome).await;
             }
             match result {
-                Ok(Try::Started { id, body }) => {
+                Ok(Try::Started {
+                    id,
+                    body,
+                    environment,
+                }) => {
                     if reserved.full {
                         notes.push(format!(
                             "the organization of {login} had too many machines at work a few \
@@ -231,11 +239,13 @@ impl Cloud {
                         ));
                     }
                     let out = if json {
-                        notes.push(format!("started on {login}"));
+                        notes.push(format!("started on {login}, in environment {environment}"));
                         serde_json::to_string_pretty(&body)?
                     } else {
                         format!(
-                            "Account: {login}\nMachine: {id}\nWatch:   {}",
+                            "Account: {login}\nEnvironment: {environment}\nMachine: {id}\n\
+                             Watch:   {}\nIt waits for a place while its organization has too many \
+                             machines at work; `tcr cloud machines` shows that.",
                             machines::link(&id)
                         )
                     };
@@ -363,13 +373,20 @@ impl Cloud {
     ) -> anyhow::Result<Try> {
         let login = reserved.login.as_str();
         let client = self.client_for(login).await?;
-        let launcher = if let Some(id) = launcher {
-            read_launcher(&client, id).await?
-        } else {
-            let preferred = self.preferred(login)?;
-            self.kept_launcher(&client, repos, preferred.as_ref())
-                .await?
+        let chosen = self.preferred(login)?;
+        let chosen = chosen.as_ref();
+        let found = async {
+            match launcher {
+                Some(id) => read_launcher(&client, id).await,
+                None => self.kept_launcher(&client, repos, chosen).await,
+            }
         };
+        let (found, mut places) = join(found, Places::ask(&client)).await;
+        // A launcher the person named runs where it runs, and the answer says where.
+        if let (None, Some(chosen)) = (launcher, chosen) {
+            places = places.require(chosen)?;
+        }
+        let launcher = found?;
         let file = self.store.read()?;
         if let Some(until_ms) = file.benched(launcher.id.as_str(), crate::now_ms()) {
             return Ok(Try::Limited {
@@ -409,7 +426,12 @@ impl Cloud {
                 if let Err(why) = saved {
                     eprintln!("[tcr] warning: {id} runs, but tcr did not note it: {why:#}");
                 }
-                Ok(Try::Started { id, body })
+                let environment = places.describe(launcher.environment.as_ref(), chosen);
+                Ok(Try::Started {
+                    id,
+                    body,
+                    environment,
+                })
             }
             Err(CloudError::Refused {
                 status: 429,

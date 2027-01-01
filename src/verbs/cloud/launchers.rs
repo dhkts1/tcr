@@ -12,7 +12,7 @@ use std::str::FromStr;
 use anyhow::{Context as _, anyhow, bail};
 use serde_json::{Value, json};
 
-use super::environments::environment_for;
+use super::environments::{environment_for, without_secrets};
 use super::{Cloud, Reply, about_launcher, id_at, list, one_line, row, table};
 use crate::clients::cloud::{CloudClient, CloudError, CloudId};
 
@@ -62,9 +62,9 @@ pub(super) struct Launcher {
     pub(super) name: String,
     enabled: bool,
     /// `None` when the answer does not say.
-    pub(super) repos: Option<BTreeSet<Repo>>,
+    repos: Option<BTreeSet<Repo>>,
     /// Where its machines run. `None` when the answer does not say.
-    environment: Option<CloudId>,
+    pub(super) environment: Option<CloudId>,
     /// How many connectors it has; `None` when the answer does not say.
     connectors: Option<usize>,
 }
@@ -77,10 +77,8 @@ impl Launcher {
             id: id_at(body, "id")?,
             name: body["name"].as_str().unwrap_or_default().to_string(),
             enabled: body["enabled"] == true,
-            repos: repos_in(&body["session_request"]["config"]["sources"])
-                .or_else(|| repos_in(&body["job_config"]["ccr"]["session_context"]["sources"])),
-            environment: id_at(&body["session_request"], "environment_id")
-                .or_else(|| id_at(&body["job_config"]["ccr"], "environment_id")),
+            repos: repos_in(&body["session_request"]["config"]["sources"]),
+            environment: id_at(&body["job_config"]["ccr"], "environment_id"),
             connectors: body["mcp_connections"].as_array().map(Vec::len),
         })
     }
@@ -98,6 +96,24 @@ impl Launcher {
             None => Err(anyhow!(
                 "Anthropic's answer does not say whether launcher {} has connectors, so it was \
                  not started",
+                self.id
+            )),
+        }
+    }
+
+    /// Refuse a launcher that does not name `chosen`, the environment the account's machines are to
+    /// run in: in another one somebody else pays for them.
+    fn must_be_in(&self, chosen: &CloudId) -> anyhow::Result<()> {
+        match &self.environment {
+            Some(is) if is == chosen => Ok(()),
+            Some(is) => Err(anyhow!(
+                "launcher {} runs its machines in environment {is}, and not in {chosen} as it is \
+                 to, so it is not used",
+                self.id
+            )),
+            None => Err(anyhow!(
+                "Anthropic's answer does not say whether launcher {} runs its machines in \
+                 environment {chosen} as it is to, so it is not used",
                 self.id
             )),
         }
@@ -136,9 +152,7 @@ pub(super) fn repos_in(sources: &Value) -> Option<BTreeSet<Repo>> {
 
 /// The repository of one entry of `sources`.
 fn repo_of(source: &Value) -> Option<Repo> {
-    let url = source["url"]
-        .as_str()
-        .or_else(|| source["git_repository"]["url"].as_str())?;
+    let url = source["url"].as_str()?;
     let path = url.strip_prefix("https://github.com/")?;
     path.strip_suffix(".git").unwrap_or(path).parse().ok()
 }
@@ -171,7 +185,7 @@ impl Cloud {
         let client = self.client_for(&self.one_login(account).await?).await?;
         let body = client.get("/v1/code/triggers").await?;
         if json {
-            return Reply::json(&body);
+            return Reply::json(&without_secrets(body));
         }
         let launchers: Vec<Launcher> = list(&body, "data")
             .iter()
@@ -235,6 +249,9 @@ impl Cloud {
         let Some(kept) = find_kept(&client, &repos, wanted).await? else {
             return launcher_reply(&create_on(&client, new, preferred).await?, json);
         };
+        if let Some(wanted) = wanted {
+            kept.must_be_in(wanted)?;
+        }
         let path = format!("/v1/code/triggers/{}", kept.id);
         let mut reply = launcher_reply(&client.get(&path).await?, json)?;
         reply.notes.push(format!(
@@ -270,12 +287,17 @@ impl Cloud {
             }
         }
         let launcher = kept.context("the new launcher does not read back")?;
-        if launcher.connectors == Some(0) {
-            return Ok(launcher);
+        let launcher = if launcher.connectors == Some(0) {
+            launcher
+        } else {
+            // tcr made it, so what it still has came with a create whose second call never landed.
+            clear_connectors(client, &launcher.id).await?;
+            read_launcher(client, &launcher.id).await?
+        };
+        if let Some(chosen) = preferred {
+            launcher.must_be_in(chosen)?;
         }
-        // tcr made it, so what it still has came with a create whose second call never landed.
-        clear_connectors(client, &launcher.id).await?;
-        read_launcher(client, &launcher.id).await
+        Ok(launcher)
     }
 
     /// Which login has launcher `id`, and the launcher. Each login in turn is asked, since an id
@@ -316,6 +338,7 @@ async fn create_on(
     preferred: Option<&CloudId>,
 ) -> anyhow::Result<Value> {
     let repos: BTreeSet<Repo> = new.repos.into_iter().collect();
+    let wanted = new.environment.clone().or_else(|| preferred.cloned());
     let environment = match new.environment {
         Some(environment) => environment,
         None => environment_for(client, preferred).await?,
@@ -352,7 +375,12 @@ async fn create_on(
         Launcher::read(&created).context("Anthropic's answer to the create names no launcher")?;
     clear_connectors(client, &launcher.id).await?;
     let path = format!("/v1/code/triggers/{}", launcher.id);
-    Ok(client.get(&path).await?)
+    let body = client.get(&path).await?;
+    if let Some(wanted) = wanted {
+        let launcher = Launcher::read(&body).context("the new launcher does not read back")?;
+        launcher.must_be_in(&wanted)?;
+    }
+    Ok(body)
 }
 
 fn is_not_found(why: &anyhow::Error) -> bool {
@@ -364,7 +392,7 @@ fn is_not_found(why: &anyhow::Error) -> bool {
 
 fn launcher_reply(body: &Value, json: bool) -> anyhow::Result<Reply> {
     if json {
-        return Reply::json(body);
+        return Reply::json(&without_secrets(body.clone()));
     }
     let launcher = Launcher::read(body).context("Anthropic's answer names no launcher")?;
     Ok(Reply::of(launcher_table(&[launcher])))
@@ -388,7 +416,8 @@ async fn clear_connectors(client: &CloudClient, id: &CloudId) -> anyhow::Result<
 }
 
 /// The kept launcher for `repos` in this account's list, read whole. With `environment` it is the
-/// one there: the machines of another would be paid for by somebody else.
+/// one there, or else one that does not say where it is: the caller refuses that, and a second one
+/// beside it could not be told from it or be deleted.
 async fn find_kept(
     client: &CloudClient,
     repos: &BTreeSet<Repo>,
@@ -400,26 +429,22 @@ async fn find_kept(
         .iter()
         .filter_map(Launcher::read)
         .filter(|launcher| launcher.name == name);
+    let mut unplaced = None;
     for listed in named {
         let launcher = read_launcher(client, &listed.id).await?;
         // Somebody may have edited its repositories since.
         let fits = launcher.repos.as_ref().is_none_or(|has| has == repos);
-        let is_there = match (environment, &launcher.environment) {
-            (Some(wanted), Some(is)) => wanted == is,
-            // Another one could not be told from it either, and none can be deleted.
-            (Some(wanted), None) => {
-                eprintln!(
-                    "[tcr] warning: Anthropic does not say whether launcher {} is in {wanted}, the \
-                     environment chosen for this account",
-                    launcher.id
-                );
-                true
-            }
-            (None, _) => true,
-        };
-        if fits && is_there {
-            return Ok(Some(launcher));
+        if !fits {
+            continue;
         }
+        match (environment, &launcher.environment) {
+            (Some(wanted), Some(is)) if wanted != is => {}
+            (Some(_), None) => unplaced = unplaced.or(Some(launcher)),
+            _ => return Ok(Some(launcher)),
+        }
+    }
+    if unplaced.is_some() {
+        return Ok(unplaced);
     }
     if body["has_more"] == true {
         bail!(
